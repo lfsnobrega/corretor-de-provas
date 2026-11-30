@@ -2441,6 +2441,10 @@ def init_db():
     if "assinantes_json" not in cols_ocorr:
         # Profissionais que assinam o documento (lista de {nome, cargo}) — 22/10/2026.
         conn.execute("ALTER TABLE ocorrencias_alunos ADD COLUMN assinantes_json TEXT")
+    if "grupo_id" not in cols_ocorr:
+        # Mesma ocorrência registrada para VÁRIOS alunos (30/11/2026): cada aluno tem o seu
+        # próprio registro (na pasta dele) e todos compartilham o mesmo grupo_id.
+        conn.execute("ALTER TABLE ocorrencias_alunos ADD COLUMN grupo_id INTEGER")
     if "assinatura_aluno" not in cols_ocorr:
         # Linha de assinatura do(a) aluno(a) no documento passa a ser OPCIONAL (24/11/2026,
         # Felipe). Padrão 0 = sem a linha (vale também para os registros antigos).
@@ -3112,7 +3116,7 @@ async def auth_middleware(request: Request, call_next):
             "/", "/administrativo/afastamentos/novo", "/administrativo/afastamentos", "/trocar-senha",
             "/orientacao/ocorrencias/novo", "/orientacao/ocorrencias",
         }
-        eh_documento_ocorrencia = path.startswith("/orientacao/ocorrencias/") and path.endswith("/documento")
+        eh_documento_ocorrencia = path.startswith("/orientacao/ocorrencias/") and (path.endswith("/documento") or path.startswith("/orientacao/ocorrencias/aluno/"))
         eh_dispensar_aviso = path.startswith("/avisos/") and path.endswith("/dispensar")
         if path not in rotas_permitidas_orientacao and not eh_documento_ocorrencia and not eh_dispensar_aviso and path not in ONBOARDING_ISENTAS:
             return RedirectResponse("/orientacao/ocorrencias/novo", status_code=303)
@@ -6076,6 +6080,102 @@ def _assinantes_widget_html(conn, assinantes_iniciais):
                .replace("__INICIAIS__", json.dumps(iniciais, ensure_ascii=False).replace("</", "<\\/")))
 
 
+def _envolvidos_widget_html(conn, excluir_ids=None) -> str:
+    """Bloco 'Outros alunos envolvidos (opcional)' (30/11/2026): escolhe turma → aluno →
+    Adicionar. Cada aluno escolhido recebe o SEU registro (mesmo conteúdo), na pasta dele."""
+    turmas = conn.execute("SELECT id, nome, ano_letivo FROM turmas ORDER BY ano_letivo DESC, nome").fetchall()
+    alunos = conn.execute("SELECT id, turma_id, nome FROM alunos WHERE COALESCE(status,'ativo')='ativo' ORDER BY nome").fetchall()
+    por_turma = {}
+    for a in alunos:
+        por_turma.setdefault(str(a["turma_id"]), []).append({"id": a["id"], "nome": a["nome"]})
+    nomes_turma = {str(t["id"]): t["nome"] for t in turmas}
+    opts = "".join(f'<option value="{t["id"]}">{html.escape(t["nome"])} ({t["ano_letivo"]})</option>' for t in turmas)
+    tpl = """
+    <fieldset id="env-box" style="margin-top:14px;">
+        <legend>👥 Outros alunos envolvidos <span style="font-weight:400; color:var(--text-muted);">(opcional)</span></legend>
+        <p style="font-size:12px; color:var(--text-muted); margin:0 0 8px;">Adicione aqui os outros alunos que participaram. <strong>Cada um recebe o seu próprio
+        registro</strong>, com o mesmo conteúdo, que fica na pasta de cada aluno (e pode ser impresso separadamente).</p>
+        <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:flex-end;">
+            <label style="flex:1 1 180px; margin:0;">Turma<select id="env-turma"><option value="">— turma —</option>__OPTS__</select></label>
+            <label style="flex:2 1 240px; margin:0;">Aluno<select id="env-aluno"><option value="">— escolha a turma —</option></select></label>
+            <button type="button" class="btn" id="env-add">➕ Adicionar</button>
+        </div>
+        <div id="env-lista" style="display:flex; flex-wrap:wrap; gap:6px; margin-top:10px;"></div>
+    </fieldset>
+    <script>
+    (function(){
+      var DADOS = __DADOS__, TURMAS = __TURMAS__, EXCLUIR = __EXCLUIR__;
+      var selT = document.getElementById('env-turma'), selA = document.getElementById('env-aluno'), lista = document.getElementById('env-lista');
+      function escolhidos(){ return Array.prototype.map.call(lista.querySelectorAll('input[name=alunos_extras]'), function(i){ return +i.value; }); }
+      function principal(){ var p = document.getElementById('sel-aluno-ocorrencia'); return p ? +p.value : 0; }
+      selT.addEventListener('change', function(){
+        var l = (DADOS[selT.value] || []).slice().sort(function(a,b){ return a.nome.localeCompare(b.nome,'pt-BR'); });
+        selA.innerHTML = '<option value="">— selecione —</option>' + l.map(function(a){ return '<option value="'+a.id+'">'+a.nome.replace(/</g,'&lt;')+'</option>'; }).join('');
+      });
+      document.getElementById('env-add').addEventListener('click', function(){
+        var id = +selA.value; if(!id) return;
+        if(escolhidos().indexOf(id) >= 0 || EXCLUIR.indexOf(id) >= 0 || id === principal()){ alert('Este aluno já está no registro.'); return; }
+        var nome = selA.options[selA.selectedIndex].text, turma = TURMAS[selT.value] || '';
+        var chip = document.createElement('span');
+        chip.style.cssText = 'display:inline-flex; align-items:center; gap:6px; background:var(--accent-bg, #eff6ff); border:1px solid var(--accent-border, #bfdbfe); border-radius:14px; padding:3px 10px; font-size:13px;';
+        chip.innerHTML = '<input type="hidden" name="alunos_extras" value="'+id+'">' + nome.replace(/</g,'&lt;') + ' <small style="color:var(--text-muted);">(' + turma + ')</small>'
+          + ' <button type="button" title="Remover" style="border:none; background:none; cursor:pointer; font-size:15px; color:var(--red, #b91c1c); padding:0;">×</button>';
+        chip.querySelector('button').addEventListener('click', function(){ chip.remove(); });
+        lista.appendChild(chip);
+        selA.value = '';
+      });
+    })();
+    </script>"""
+    return (tpl.replace("__OPTS__", opts)
+               .replace("__DADOS__", json.dumps(por_turma, ensure_ascii=False).replace("</", "<\\/"))
+               .replace("__TURMAS__", json.dumps(nomes_turma, ensure_ascii=False).replace("</", "<\\/"))
+               .replace("__EXCLUIR__", json.dumps(sorted(int(x) for x in (excluir_ids or [])))))
+
+
+def _ocorr_grupo(conn, ocorrencia_id: int) -> list:
+    """Registros do mesmo grupo (inclui o próprio): [{id, aluno_id, aluno_nome, turma_nome}]."""
+    r = conn.execute("SELECT grupo_id FROM ocorrencias_alunos WHERE id = ?", (ocorrencia_id,)).fetchone()
+    if not r or not r["grupo_id"]:
+        return []
+    return [dict(x) for x in conn.execute("""
+        SELECT oc.id, oc.aluno_id, al.nome AS aluno_nome, t.nome AS turma_nome
+        FROM ocorrencias_alunos oc JOIN alunos al ON al.id = oc.aluno_id LEFT JOIN turmas t ON t.id = al.turma_id
+        WHERE oc.grupo_id = ? ORDER BY al.nome""", (r["grupo_id"],)).fetchall()]
+
+
+def _ocorr_copiar_para_alunos(conn, origem_id: int, aluno_ids, prof_id) -> list:
+    """Cria, para cada aluno, um registro igual ao 'origem' (mesmo grupo). Devolve os ids novos."""
+    o = conn.execute("SELECT * FROM ocorrencias_alunos WHERE id = ?", (origem_id,)).fetchone()
+    if not o:
+        return []
+    grupo = o["grupo_id"] or origem_id
+    if not o["grupo_id"]:
+        conn.execute("UPDATE ocorrencias_alunos SET grupo_id = ? WHERE id = ?", (grupo, origem_id))
+    ja = {x["aluno_id"] for x in conn.execute("SELECT aluno_id FROM ocorrencias_alunos WHERE grupo_id = ? OR id = ?", (grupo, origem_id)).fetchall()}
+    novos = []
+    for aid in aluno_ids:
+        if aid in ja or not conn.execute("SELECT 1 FROM alunos WHERE id = ?", (aid,)).fetchone():
+            continue
+        cur = conn.execute("""INSERT INTO ocorrencias_alunos (aluno_id, tipo, data_ocorrencia, descricao, encaminhamento, criado_por_professor_id,
+                              natureza_registro, outro_aluno_envolvido, natureza_ato, medida_disciplinar, assinantes_json, assinatura_aluno, grupo_id)
+                              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                           (aid, o["tipo"], o["data_ocorrencia"], o["descricao"], o["encaminhamento"], prof_id, o["natureza_registro"],
+                            o["outro_aluno_envolvido"], o["natureza_ato"], o["medida_disciplinar"], o["assinantes_json"],
+                            o["assinatura_aluno"] if "assinatura_aluno" in o.keys() else 0, grupo))
+        novos.append(cur.lastrowid)
+        ja.add(aid)
+    return novos
+
+
+def _ids_validos(lista) -> list:
+    out = []
+    for x in lista or []:
+        x = str(x).strip()
+        if x.isdigit() and int(x) not in out:
+            out.append(int(x))
+    return out[:40]
+
+
 @app.get("/orientacao/ocorrencias/novo", response_class=HTMLResponse)
 def form_nova_ocorrencia(request: Request, aluno_id: Optional[str] = None):
     prof = get_current_professor(request)
@@ -6087,6 +6187,7 @@ def form_nova_ocorrencia(request: Request, aluno_id: Optional[str] = None):
     alunos_todos = conn.execute("SELECT id, turma_id, nome FROM alunos ORDER BY nome").fetchall()
     _eu = conn.execute("SELECT nome, cargo FROM professores WHERE id=?", (prof["id"],)).fetchone()
     assinantes_html = _assinantes_widget_html(conn, [{"nome": _eu["nome"], "cargo": _eu["cargo"] or ""}] if _eu else [])
+    envolvidos_html = _envolvidos_widget_html(conn)
     conn.close()
     opts_turmas = "".join(f'<option value="{t["id"]}" data-nome="{t["nome"]}">{t["nome"]} ({t["ano_letivo"]})</option>' for t in turmas)
     opts_tipo = "".join(f'<option value="{k}">{v}</option>' for k, v in TIPOS_OCORRENCIA.items())
@@ -6180,6 +6281,7 @@ def form_nova_ocorrencia(request: Request, aluno_id: Optional[str] = None):
             <label>Encaminhamento (opcional)
                 <textarea name="encaminhamento" rows="3" placeholder="Providências tomadas, conversa com responsáveis, etc."></textarea>
             </label>
+            {envolvidos_html}
             {assinantes_html}
             <label style="display:flex; align-items:center; gap:8px; margin-top:10px; font-weight:400;">
                 <input type="checkbox" name="assinatura_aluno" value="1" style="width:auto; margin:0;"> Incluir linha de assinatura do(a) aluno(a) no documento <span style="color:var(--text-muted); font-size:12px;">(opcional)</span>
@@ -6248,7 +6350,8 @@ async def criar_ocorrencia(request: Request, aluno_id: int = Form(...), tipo: st
                             encaminhamento: str = Form(""), natureza_registro: str = Form("ocorrencia"),
                             outro_aluno_envolvido: str = Form(""), natureza_ato: str = Form(""),
                             medida_disciplinar: str = Form(""), assinatura_aluno: str = Form(""),
-                            assin_nome: List[str] = Form([]), assin_cargo: List[str] = Form([])):
+                            assin_nome: List[str] = Form([]), assin_cargo: List[str] = Form([]),
+                            alunos_extras: List[str] = Form([])):
     prof = get_current_professor(request)
     if not _pode_ver_ocorrencias(prof):
         return RedirectResponse("/", status_code=303)
@@ -6275,14 +6378,27 @@ async def criar_ocorrencia(request: Request, aluno_id: int = Form(...), tipo: st
           natureza_registro, outro_aluno_envolvido.strip() or None, natureza_ato.strip() or None, medida_disciplinar.strip() or None,
           json.dumps(_assinantes_normalizar(assin_nome, assin_cargo), ensure_ascii=False), 1 if assinatura_aluno else 0))
     ocorrencia_id = cursor.lastrowid
+    extras = [a for a in _ids_validos(alunos_extras) if a != aluno_id]
+    if extras:
+        _ocorr_copiar_para_alunos(conn, ocorrencia_id, extras, prof["id"])
+    grupo = _ocorr_grupo(conn, ocorrencia_id)
     conn.commit()
     conn.close()
 
     label_natureza = "Ocorrência" if natureza_registro == "ocorrencia" else "Atendimento"
     tipo_str = f' · Tipo: <strong>{TIPOS_OCORRENCIA[tipo]}</strong>' if tipo else ""
+    outros_html = ""
+    if len(grupo) > 1:
+        outros_html = ('<div class="card" style="padding:12px 16px; margin-top:12px;"><strong>👥 Registro feito para '
+                       f'{len(grupo)} alunos</strong> — cada um com o seu documento:<ul style="margin:8px 0 0 18px;">'
+                       + "".join(f'<li>{html.escape(g["aluno_nome"])} <span style="color:var(--text-muted);">({html.escape(g["turma_nome"] or "")})</span> · '
+                                 f'<a href="/orientacao/ocorrencias/{g["id"]}/documento" target="_blank">🖨️ documento</a> · '
+                                 f'<a href="/orientacao/ocorrencias/aluno/{g["aluno_id"]}">📁 pasta</a></li>' for g in grupo)
+                       + '</ul></div>')
     content = f"""
         <div class="page-header"><h1>✅ {label_natureza} registrada(o)</h1></div>
         <p>Aluno: <strong>{aluno["nome"]}</strong>{tipo_str} · Data: {_fmt_data_br(data_ocorrencia)}</p>
+        {outros_html}
         <div class="page-actions" style="margin-top:16px;">
             <a href="/orientacao/ocorrencias/{ocorrencia_id}/documento" class="btn btn-primary" target="_blank">🖨️ Gerar documento formatado</a>
             <a href="/orientacao/ocorrencias" class="btn">Ver todos os registros</a>
@@ -6293,7 +6409,7 @@ async def criar_ocorrencia(request: Request, aluno_id: int = Form(...), tipo: st
 
 
 @app.get("/orientacao/ocorrencias", response_class=HTMLResponse)
-def listar_ocorrencias(request: Request, turma_id: Optional[str] = None, tipo: Optional[str] = None):
+def listar_ocorrencias(request: Request, turma_id: Optional[str] = None, tipo: Optional[str] = None, nome: str = ""):
     prof = get_current_professor(request)
     if not _pode_ver_ocorrencias(prof):
         return RedirectResponse("/", status_code=303)
@@ -6320,8 +6436,17 @@ def listar_ocorrencias(request: Request, turma_id: Optional[str] = None, tipo: O
         JOIN alunos al ON al.id = oc.aluno_id
         JOIN turmas t ON t.id = al.turma_id
         WHERE 1=1 {where_sql}
-        ORDER BY oc.data_ocorrencia DESC
+        ORDER BY oc.data_ocorrencia DESC, oc.id DESC
     """, params).fetchall()
+    nome = (nome or "").strip()[:80]
+    if nome:
+        _b = _nome_comparavel(nome)
+        registros = [r for r in registros if _b in _nome_comparavel(r["aluno_nome"])]
+    # Nomes dos outros alunos de cada grupo (registro feito para vários alunos) — 30/11/2026.
+    _grupos = {}
+    for g in conn.execute("""SELECT oc.grupo_id, oc.id, al.nome FROM ocorrencias_alunos oc JOIN alunos al ON al.id = oc.aluno_id
+                             WHERE oc.grupo_id IS NOT NULL""").fetchall():
+        _grupos.setdefault(g["grupo_id"], []).append((g["id"], g["nome"]))
 
     # Estatística por tipo — respeitando os mesmos filtros de turma (mas não o de tipo,
     # senão o gráfico sempre mostraria só uma barra) — 28/08/2026.
@@ -6378,10 +6503,13 @@ def listar_ocorrencias(request: Request, turma_id: Optional[str] = None, tipo: O
                     f'<form method="post" action="/orientacao/ocorrencias/{r["id"]}/excluir" style="display:inline;" onsubmit="return confirm(\'Excluir esse registro de ocorrência?\');">'
                     f'<button type="submit" class="btn" style="padding:3px 8px; font-size:11px; color:var(--red); border-color:var(--red);">🗑️</button></form>'
                 )
+            _outros = [n for i, n in _grupos.get(r["grupo_id"], []) if i != r["id"]] if r["grupo_id"] else []
+            _selo = (f' <span title="Também envolvidos: {html.escape(", ".join(_outros), quote=True)}" style="background:var(--accent-bg, #eff6ff); '
+                     f'color:var(--accent, #1d4ed8); font-size:10px; padding:1px 6px; border-radius:8px; cursor:help; white-space:nowrap;">👥 +{len(_outros)}</span>') if _outros else ""
             linhas += f"""<tr>
-                <td style="padding:8px;">{r["aluno_nome"]}</td>
+                <td style="padding:8px;"><a href="/orientacao/ocorrencias/aluno/{r["aluno_id"]}" title="Abrir a pasta do aluno">{html.escape(r["aluno_nome"])}</a>{_selo}</td>
                 <td style="padding:8px;">{r["turma_nome"]}</td>
-                <td style="padding:8px;">{TIPOS_OCORRENCIA.get(r["tipo"], r["tipo"])}</td>
+                <td style="padding:8px;">{TIPOS_OCORRENCIA.get(r["tipo"], r["tipo"]) or ("Atendimento" if r["natureza_registro"] == "atendimento" else "—")}</td>
                 <td style="padding:8px;">{_fmt_data_br(r["data_ocorrencia"])}</td>
                 <td style="padding:8px; font-size:12px; color:var(--text-muted); max-width:260px;">{(r["descricao"][:80] + "…") if len(r["descricao"]) > 80 else r["descricao"]}</td>
                 <td style="padding:8px; white-space:nowrap;">{acoes_html}</td>
@@ -6395,7 +6523,8 @@ def listar_ocorrencias(request: Request, turma_id: Optional[str] = None, tipo: O
             <div>
                 <div style="display:flex; justify-content:space-between; align-items:flex-end; flex-wrap:wrap; gap:12px; margin-bottom:14px;">
                     <a href="/orientacao/ocorrencias/novo" class="btn btn-primary">+ Nova ocorrência</a>
-                    <form method="get" style="display:flex; gap:10px; margin:0;">
+                    <form method="get" style="display:flex; gap:10px; margin:0; flex-wrap:wrap; align-items:flex-end;">
+                        <label style="margin:0;">🔎 Aluno <input type="search" name="nome" value="{html.escape(nome, quote=True)}" placeholder="nome do aluno" style="width:170px;"></label>
                         <label style="margin:0;">Turma <select name="turma_id" onchange="this.form.submit();">{opts_turmas}</select></label>
                         <label style="margin:0;">Tipo <select name="tipo" onchange="this.form.submit();">{opts_tipo_filtro}</select></label>
                     </form>
@@ -6419,6 +6548,69 @@ def listar_ocorrencias(request: Request, turma_id: Optional[str] = None, tipo: O
         </div>
     """
     return HTMLResponse(render_page("Ocorrências Disciplinares", content, active="ocorrencias"))
+
+
+@app.get("/orientacao/ocorrencias/aluno/{aluno_id}", response_class=HTMLResponse)
+def pasta_ocorrencias_aluno(request: Request, aluno_id: int):
+    """Pasta do aluno (30/11/2026): todas as ocorrências e atendimentos dele, inclusive os
+    registros feitos junto com outros alunos."""
+    prof = get_current_professor(request)
+    if not _pode_ver_ocorrencias(prof):
+        return RedirectResponse("/", status_code=303)
+    pode_editar = _pode_editar_ocorrencias(prof)
+    conn = get_db()
+    al = conn.execute("""SELECT al.*, t.nome AS turma_nome, t.ano_letivo FROM alunos al LEFT JOIN turmas t ON t.id = al.turma_id
+                         WHERE al.id = ?""", (aluno_id,)).fetchone()
+    if not al:
+        conn.close()
+        return RedirectResponse("/orientacao/ocorrencias", status_code=303)
+    regs = conn.execute("SELECT * FROM ocorrencias_alunos WHERE aluno_id = ? ORDER BY data_ocorrencia DESC, id DESC", (aluno_id,)).fetchall()
+    grupos = {}
+    for r in regs:
+        if r["grupo_id"]:
+            grupos[r["id"]] = [g for g in _ocorr_grupo(conn, r["id"]) if g["aluno_id"] != aluno_id]
+    conn.close()
+    n_oc = sum(1 for r in regs if (r["natureza_registro"] or "ocorrencia") == "ocorrencia")
+    n_at = len(regs) - n_oc
+    cards = ""
+    for r in regs:
+        eh_oc = (r["natureza_registro"] or "ocorrencia") == "ocorrencia"
+        titulo = (TIPOS_OCORRENCIA.get(r["tipo"], r["tipo"]) or "Ocorrência") if eh_oc else "Atendimento"
+        extras = []
+        if r["natureza_ato"]:
+            extras.append(f'Natureza: {NATUREZA_ATO.get(r["natureza_ato"], r["natureza_ato"])}')
+        if r["medida_disciplinar"]:
+            extras.append(f'Medida: {html.escape(r["medida_disciplinar"])}')
+        outros = grupos.get(r["id"]) or []
+        outros_html = ('<div style="font-size:12px; margin-top:6px;">👥 Junto com: '
+                       + ", ".join(f'<a href="/orientacao/ocorrencias/aluno/{g["aluno_id"]}">{html.escape(g["aluno_nome"])}</a> ({html.escape(g["turma_nome"] or "")})' for g in outros)
+                       + '</div>') if outros else ""
+        acoes = f'<a href="/orientacao/ocorrencias/{r["id"]}/documento" class="btn" style="padding:3px 8px; font-size:11px;" target="_blank">🖨️ Documento</a> '
+        if pode_editar:
+            acoes += (f'<a href="/orientacao/ocorrencias/{r["id"]}/editar" class="btn" style="padding:3px 8px; font-size:11px;">✏️</a> '
+                      f'<form method="post" action="/orientacao/ocorrencias/{r["id"]}/excluir?volta=pasta" style="display:inline;" '
+                      f'onsubmit="return confirm(\'Excluir o registro DESTE aluno? (Os registros dos outros alunos envolvidos continuam.)\');">'
+                      f'<button type="submit" class="btn" style="padding:3px 8px; font-size:11px; color:var(--red);">🗑️</button></form>')
+        cards += f"""
+        <div class="card" style="padding:12px 16px; margin-bottom:10px; border-left:4px solid {'var(--red, #b91c1c)' if eh_oc else 'var(--accent, #2563eb)'};">
+            <div style="display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+                <div><strong>{_fmt_data_br(r["data_ocorrencia"])} · {html.escape(titulo)}</strong>
+                    <div style="font-size:12px; color:var(--text-muted);">{" · ".join(extras)}</div></div>
+                <div style="white-space:nowrap;">{acoes}</div>
+            </div>
+            <div style="font-size:13px; margin-top:6px; white-space:pre-wrap;">{html.escape(r["descricao"] or "")}</div>
+            {f'<div style="font-size:12px; margin-top:6px; color:var(--text-muted);"><strong>Encaminhamento:</strong> {html.escape(r["encaminhamento"])}</div>' if r["encaminhamento"] else ""}
+            {outros_html}
+        </div>"""
+    if not cards:
+        cards = '<div class="card" style="padding:20px; text-align:center; color:var(--text-muted);">Nenhum registro para este aluno.</div>'
+    content = f"""
+        <div class="page-header"><h1>📁 {html.escape(al["nome"])}</h1>
+            <p class="subtitle">Turma {html.escape(al["turma_nome"] or "—")} ({al["ano_letivo"] or ""}) · {n_oc} ocorrência(s) · {n_at} atendimento(s) ·
+            <a href="/orientacao/ocorrencias">← todos os registros</a></p></div>
+        <div style="margin-bottom:12px;"><a href="/orientacao/ocorrencias/novo?aluno_id={aluno_id}" class="btn btn-primary">+ Novo registro para este aluno</a></div>
+        {cards}"""
+    return HTMLResponse(render_page(f"Pasta — {al['nome']}", content, active="ocorrencias"))
 
 
 @app.get("/orientacao/ocorrencias/{ocorrencia_id}/documento", response_class=HTMLResponse)
@@ -6464,6 +6656,12 @@ def documento_ocorrencia(request: Request, ocorrencia_id: int):
         linhas_tabela += f'<tr><td style="color:#555; padding:3px 0;">Tipo</td><td>{TIPOS_OCORRENCIA.get(r["tipo"], r["tipo"])}</td></tr>'
     if "outro_aluno_envolvido" in r.keys() and r["outro_aluno_envolvido"]:
         linhas_tabela += f'<tr><td style="color:#555; padding:3px 0;">Outro aluno envolvido</td><td>{r["outro_aluno_envolvido"]}</td></tr>'
+    _conn_g = get_db()
+    _outros = [g for g in _ocorr_grupo(_conn_g, ocorrencia_id) if g["id"] != ocorrencia_id]
+    _conn_g.close()
+    if _outros:
+        linhas_tabela += ('<tr><td style="color:#555; padding:3px 0; vertical-align:top;">Outros alunos envolvidos</td><td>'
+                          + "; ".join(f'{html.escape(g["aluno_nome"])} ({html.escape(g["turma_nome"] or "")})' for g in _outros) + '</td></tr>')
     if "natureza_ato" in r.keys() and r["natureza_ato"]:
         linhas_tabela += f'<tr><td style="color:#555; padding:3px 0;">Natureza do ato</td><td>{NATUREZA_ATO.get(r["natureza_ato"], r["natureza_ato"])}</td></tr>'
     if "medida_disciplinar" in r.keys() and r["medida_disciplinar"]:
@@ -6542,9 +6740,21 @@ def form_editar_ocorrencia(request: Request, ocorrencia_id: int):
         JOIN alunos al ON al.id = oc.aluno_id WHERE oc.id = ?
     """, (ocorrencia_id,)).fetchone()
     assinantes_html = _assinantes_widget_html(conn, _assinantes_carregar(r["assinantes_json"]) if r else [])
+    grupo = _ocorr_grupo(conn, ocorrencia_id) if r else []
+    envolvidos_html = _envolvidos_widget_html(conn, [g["aluno_id"] for g in grupo] + ([r["aluno_id"]] if r else []))
     conn.close()
     if not r:
         return HTMLResponse(render_page("Erro", '<div class="empty">Ocorrência não encontrada.</div>', active=""))
+    outros = [g for g in grupo if g["id"] != ocorrencia_id]
+    grupo_html = ""
+    if outros:
+        grupo_html = ('<div class="card" style="padding:12px 16px; margin-bottom:12px; border-left:4px solid var(--accent);">'
+                      f'👥 Este registro também foi feito para: '
+                      + ", ".join(f'<a href="/orientacao/ocorrencias/{g["id"]}/editar">{html.escape(g["aluno_nome"])}</a> ({html.escape(g["turma_nome"] or "")})' for g in outros)
+                      + '<label style="display:flex; gap:8px; align-items:center; margin:8px 0 0; font-weight:600;">'
+                      '<input type="checkbox" name="aplicar_grupo" value="1" checked style="width:auto; margin:0;"> '
+                      f'Aplicar estas alterações também aos registros dos outros {len(outros)} aluno(s)</label>'
+                      '<div style="font-size:12px; color:var(--text-muted); margin-top:2px;">Para tirar um aluno do grupo, abra a pasta dele e exclua o registro dele.</div></div>')
 
     opts_tipo = '<option value="">— nenhum —</option>' + "".join(f'<option value="{k}"{" selected" if r["tipo"]==k else ""}>{v}</option>' for k, v in TIPOS_OCORRENCIA.items())
     opts_natureza_ato = '<option value="">— nenhuma —</option>' + "".join(f'<option value="{k}"{" selected" if r["natureza_ato"]==k else ""}>{v}</option>' for k, v in NATUREZA_ATO.items())
@@ -6553,6 +6763,7 @@ def form_editar_ocorrencia(request: Request, ocorrencia_id: int):
     content = f"""
         <div class="page-header"><h1>✏️ Editar Registro — {r["aluno_nome"]}</h1></div>
         <form action="/orientacao/ocorrencias/{ocorrencia_id}/editar" method="post">
+            {grupo_html}
             <label>Natureza do registro
                 <select name="natureza_registro">
                     <option value="ocorrencia"{" selected" if natureza_registro_atual=="ocorrencia" else ""}>Ocorrência disciplinar</option>
@@ -6574,6 +6785,7 @@ def form_editar_ocorrencia(request: Request, ocorrencia_id: int):
             </div>
             <label>Descrição<textarea name="descricao" rows="6" required>{r["descricao"]}</textarea></label>
             <label>Encaminhamento<textarea name="encaminhamento" rows="3">{r["encaminhamento"] or ""}</textarea></label>
+            {envolvidos_html}
             {assinantes_html}
             <label style="display:flex; align-items:center; gap:8px; margin-top:10px; font-weight:400;">
                 <input type="checkbox" name="assinatura_aluno" value="1" style="width:auto; margin:0;"{" checked" if ("assinatura_aluno" in r.keys() and r["assinatura_aluno"]) else ""}> Incluir linha de assinatura do(a) aluno(a) no documento <span style="color:var(--text-muted); font-size:12px;">(opcional)</span>
@@ -6593,7 +6805,8 @@ async def salvar_edicao_ocorrencia(request: Request, ocorrencia_id: int, tipo: s
                                     encaminhamento: str = Form(""), natureza_registro: str = Form("ocorrencia"),
                                     outro_aluno_envolvido: str = Form(""), natureza_ato: str = Form(""),
                                     medida_disciplinar: str = Form(""), assinatura_aluno: str = Form(""),
-                                    assin_nome: List[str] = Form([]), assin_cargo: List[str] = Form([])):
+                                    assin_nome: List[str] = Form([]), assin_cargo: List[str] = Form([]),
+                                    alunos_extras: List[str] = Form([]), aplicar_grupo: str = Form("")):
     prof = get_current_professor(request)
     if not _pode_editar_ocorrencias(prof):
         return RedirectResponse("/", status_code=303)
@@ -6602,14 +6815,22 @@ async def salvar_edicao_ocorrencia(request: Request, ocorrencia_id: int, tipo: s
     tipo_final = tipo if tipo in TIPOS_OCORRENCIA else ""
     natureza_ato_final = natureza_ato if natureza_ato in NATUREZA_ATO else None
     conn = get_db()
-    conn.execute("""UPDATE ocorrencias_alunos SET tipo=?, data_ocorrencia=?, descricao=?, encaminhamento=?,
-                     natureza_registro=?, outro_aluno_envolvido=?, natureza_ato=?, medida_disciplinar=?,
-                     assinantes_json=?, assinatura_aluno=?, atualizado_em=CURRENT_TIMESTAMP WHERE id=?""",
-                 (tipo_final, data_ocorrencia, descricao.strip(), encaminhamento.strip() or None,
-                  natureza_registro, outro_aluno_envolvido.strip() or None, natureza_ato_final,
-                  medida_disciplinar.strip() or None,
-                  json.dumps(_assinantes_normalizar(assin_nome, assin_cargo), ensure_ascii=False),
-                  1 if assinatura_aluno else 0, ocorrencia_id))
+    # Registros que recebem as alterações: este e, se marcado, os dos outros alunos do grupo.
+    alvos = [ocorrencia_id]
+    if aplicar_grupo:
+        alvos = [g["id"] for g in _ocorr_grupo(conn, ocorrencia_id)] or [ocorrencia_id]
+    for alvo in alvos:
+        conn.execute("""UPDATE ocorrencias_alunos SET tipo=?, data_ocorrencia=?, descricao=?, encaminhamento=?,
+                         natureza_registro=?, outro_aluno_envolvido=?, natureza_ato=?, medida_disciplinar=?,
+                         assinantes_json=?, assinatura_aluno=?, atualizado_em=CURRENT_TIMESTAMP WHERE id=?""",
+                     (tipo_final, data_ocorrencia, descricao.strip(), encaminhamento.strip() or None,
+                      natureza_registro, outro_aluno_envolvido.strip() or None, natureza_ato_final,
+                      medida_disciplinar.strip() or None,
+                      json.dumps(_assinantes_normalizar(assin_nome, assin_cargo), ensure_ascii=False),
+                      1 if assinatura_aluno else 0, alvo))
+    extras = _ids_validos(alunos_extras)
+    if extras:
+        _ocorr_copiar_para_alunos(conn, ocorrencia_id, extras, prof["id"])
     conn.commit()
     conn.close()
     return RedirectResponse("/orientacao/ocorrencias", status_code=303)
@@ -6621,8 +6842,12 @@ def excluir_ocorrencia(request: Request, ocorrencia_id: int):
     if not _pode_editar_ocorrencias(prof):
         return RedirectResponse("/", status_code=303)
     conn = get_db()
+    _al = conn.execute("SELECT aluno_id FROM ocorrencias_alunos WHERE id = ?", (ocorrencia_id,)).fetchone()
     conn.execute("DELETE FROM ocorrencias_alunos WHERE id = ?", (ocorrencia_id,))
     conn.commit()
+    if _al and request.query_params.get("volta") == "pasta":
+        conn.close()
+        return RedirectResponse(f"/orientacao/ocorrencias/aluno/{_al['aluno_id']}", status_code=303)
     conn.close()
     return RedirectResponse("/orientacao/ocorrencias", status_code=303)
 
