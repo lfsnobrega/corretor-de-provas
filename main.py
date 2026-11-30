@@ -6217,7 +6217,7 @@ def form_nova_ocorrencia(request: Request, aluno_id: Optional[str] = None):
             <h1>📋 Novo Registro — Orientação Educacional</h1>
             <p class="subtitle">Registrado por: <strong>{prof["nome"]}</strong> · depois é possível gerar o documento formatado com o cabeçalho da escola pra impressão ou PDF.</p>
         </div>
-        <form action="/orientacao/ocorrencias/novo" method="post">
+        <form action="/orientacao/ocorrencias/novo" method="post" onsubmit="var b=this.querySelector('button[type=submit]'); if(b.dataset.enviado){{return false;}} b.dataset.enviado='1'; b.textContent='Gravando…'; b.style.opacity='.6'; return true;">
             <fieldset>
                 <legend>Isso é uma ocorrência disciplinar ou um atendimento?</legend>
                 <label style="display:flex; align-items:center; gap:8px; padding:10px; border:1px solid var(--border); border-radius:6px; margin-bottom:8px; cursor:pointer;">
@@ -6371,6 +6371,21 @@ async def criar_ocorrencia(request: Request, aluno_id: int = Form(...), tipo: st
         conn.close()
         return HTMLResponse(render_page("Erro", '<div class="page-header"><h1>Erro</h1></div><p>Aluno não encontrado.</p><a href="/orientacao/ocorrencias/novo" class="btn">Voltar</a>', active="ocorrencias-novo"))
 
+    # Clique repetido no "Registrar" (30/11/2026): se o MESMO registro (aluno, data, tipo,
+    # descrição) acabou de ser gravado, não grava de novo — só completa os alunos que faltarem.
+    ja_existia = conn.execute("""
+        SELECT id FROM ocorrencias_alunos
+        WHERE aluno_id = ? AND data_ocorrencia = ? AND COALESCE(tipo,'') = ? AND COALESCE(natureza_registro,'ocorrencia') = ?
+          AND TRIM(descricao) = ? AND criado_em >= datetime('now', '-30 minutes')
+        ORDER BY id LIMIT 1""", (aluno_id, data_ocorrencia, tipo, natureza_registro, descricao.strip())).fetchone()
+    if ja_existia:
+        ocorrencia_id = ja_existia["id"]
+        extras = [a for a in _ids_validos(alunos_extras) if a != aluno_id]
+        if extras:
+            _ocorr_copiar_para_alunos(conn, ocorrencia_id, extras, prof["id"])
+        conn.commit()
+        conn.close()
+        return RedirectResponse(f"/orientacao/ocorrencias/aluno/{aluno_id}?aviso=ja_registrado", status_code=303)
     cursor = conn.execute("""
         INSERT INTO ocorrencias_alunos (aluno_id, tipo, data_ocorrencia, descricao, encaminhamento, criado_por_professor_id, natureza_registro, outro_aluno_envolvido, natureza_ato, medida_disciplinar, assinantes_json, assinatura_aluno)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -6438,6 +6453,7 @@ def listar_ocorrencias(request: Request, turma_id: Optional[str] = None, tipo: O
         WHERE 1=1 {where_sql}
         ORDER BY oc.data_ocorrencia DESC, oc.id DESC
     """, params).fetchall()
+    _n_dup = sum(len(d["ids"]) - 1 for d in _ocorr_duplicados(conn)) if pode_editar else 0
     nome = (nome or "").strip()[:80]
     if nome:
         _b = _nome_comparavel(nome)
@@ -6519,6 +6535,8 @@ def listar_ocorrencias(request: Request, turma_id: Optional[str] = None, tipo: O
         <div class="page-header">
             <h1>📋 Ocorrências Disciplinares</h1>
         </div>
+        {(f'<div style="background:#fff7ed; color:#9a3412; border:1px solid #fdba74; padding:10px 14px; border-radius:6px; margin-bottom:12px; font-size:13px;">'
+          f'⚠️ Há <strong>{_n_dup}</strong> registro(s) gravado(s) em duplicidade. <a href="/orientacao/ocorrencias/duplicados"><strong>Ver e remover</strong></a></div>') if _n_dup else ""}
         <div style="display:grid; grid-template-columns: 2fr 1fr; gap:20px; align-items:start;">
             <div>
                 <div style="display:flex; justify-content:space-between; align-items:flex-end; flex-wrap:wrap; gap:12px; margin-bottom:14px;">
@@ -6550,8 +6568,74 @@ def listar_ocorrencias(request: Request, turma_id: Optional[str] = None, tipo: O
     return HTMLResponse(render_page("Ocorrências Disciplinares", content, active="ocorrencias"))
 
 
+def _ocorr_duplicados(conn) -> list:
+    """Conjuntos de registros IGUAIS do mesmo aluno (mesma data, tipo, natureza e descrição).
+    Devolve [{aluno_nome, turma_nome, data, tipo, ids:[...]}] — o 1º id (mais antigo) é o que fica."""
+    linhas = conn.execute("""
+        SELECT oc.aluno_id, oc.data_ocorrencia, COALESCE(oc.tipo,'') AS tipo, COALESCE(oc.natureza_registro,'ocorrencia') AS nat,
+               TRIM(oc.descricao) AS d, GROUP_CONCAT(oc.id) AS ids, COUNT(*) AS n, al.nome AS aluno_nome, t.nome AS turma_nome
+        FROM ocorrencias_alunos oc JOIN alunos al ON al.id = oc.aluno_id LEFT JOIN turmas t ON t.id = al.turma_id
+        GROUP BY oc.aluno_id, oc.data_ocorrencia, COALESCE(oc.tipo,''), COALESCE(oc.natureza_registro,'ocorrencia'), TRIM(oc.descricao)
+        HAVING COUNT(*) > 1
+        ORDER BY t.nome, al.nome""").fetchall()
+    return [{"aluno_nome": r["aluno_nome"], "turma_nome": r["turma_nome"], "data": r["data_ocorrencia"],
+             "tipo": TIPOS_OCORRENCIA.get(r["tipo"], r["tipo"]) or ("Atendimento" if r["nat"] == "atendimento" else "—"),
+             "ids": sorted(int(x) for x in str(r["ids"]).split(","))} for r in linhas]
+
+
+@app.get("/orientacao/ocorrencias/duplicados", response_class=HTMLResponse)
+def ocorrencias_duplicados(request: Request, msg: str = ""):
+    prof = get_current_professor(request)
+    if not _pode_editar_ocorrencias(prof):
+        return RedirectResponse("/orientacao/ocorrencias", status_code=303)
+    conn = get_db()
+    dups = _ocorr_duplicados(conn)
+    conn.close()
+    sobra = sum(len(d["ids"]) - 1 for d in dups)
+    linhas = "".join(f'<tr style="border-top:1px solid var(--border);"><td style="padding:6px 8px;">{html.escape(d["aluno_nome"])}</td>'
+                     f'<td style="padding:6px 8px;">{html.escape(d["turma_nome"] or "")}</td><td style="padding:6px 8px;">{_fmt_data_br(d["data"])}</td>'
+                     f'<td style="padding:6px 8px;">{html.escape(d["tipo"])}</td><td style="padding:6px 8px; text-align:center;">{len(d["ids"])}</td>'
+                     f'<td style="padding:6px 8px; text-align:center; color:var(--red); font-weight:600;">{len(d["ids"]) - 1}</td></tr>' for d in dups)
+    msg_html = f'<div style="background:#ecfdf5; color:#047857; border:1px solid #10b981; padding:10px 14px; border-radius:6px; margin-bottom:12px; font-size:13px;">{html.escape(msg)}</div>' if msg else ""
+    if dups:
+        corpo = f"""
+        <div class="card" style="padding:12px 16px; margin-bottom:12px; display:flex; flex-wrap:wrap; gap:10px; justify-content:space-between; align-items:center;">
+            <div><strong>{len(dups)}</strong> aluno(s) com registro repetido · <strong>{sobra}</strong> cópia(s) a mais.
+            <div style="font-size:12px; color:var(--text-muted);">Fica o registro <strong>mais antigo</strong> de cada aluno; as cópias iguais (mesma data, tipo e descrição) são apagadas.</div></div>
+            <form method="post" action="/orientacao/ocorrencias/duplicados" onsubmit="return confirm('Apagar as {sobra} cópia(s) repetida(s)? Fica 1 registro de cada aluno.');">
+                <button type="submit" class="btn btn-primary">🧹 Remover as {sobra} cópia(s)</button></form>
+        </div>
+        <div style="overflow-x:auto;"><table style="width:100%; border-collapse:collapse; font-size:13px;">
+            <thead><tr style="background:var(--bg-subtle);"><th style="padding:6px 8px; text-align:left;">Aluno</th><th style="padding:6px 8px; text-align:left;">Turma</th>
+            <th style="padding:6px 8px; text-align:left;">Data</th><th style="padding:6px 8px; text-align:left;">Tipo</th><th style="padding:6px 8px;">Registros iguais</th>
+            <th style="padding:6px 8px;">A remover</th></tr></thead><tbody>{linhas}</tbody></table></div>"""
+    else:
+        corpo = '<div class="card" style="padding:20px; text-align:center; color:var(--text-muted);">✅ Nenhum registro repetido.</div>'
+    content = f"""
+        <div class="page-header"><h1>🧹 Registros repetidos</h1>
+            <p class="subtitle">Registros gravados mais de uma vez para o mesmo aluno (ex.: botão “Registrar” clicado várias vezes). <a href="/orientacao/ocorrencias">← voltar</a></p></div>
+        {msg_html}{corpo}"""
+    return HTMLResponse(render_page("Registros repetidos", content, active="ocorrencias"))
+
+
+@app.post("/orientacao/ocorrencias/duplicados")
+def ocorrencias_duplicados_limpar(request: Request):
+    prof = get_current_professor(request)
+    if not _pode_editar_ocorrencias(prof):
+        return RedirectResponse("/orientacao/ocorrencias", status_code=303)
+    conn = get_db()
+    apagados = 0
+    for d in _ocorr_duplicados(conn):
+        for i in d["ids"][1:]:
+            conn.execute("DELETE FROM ocorrencias_alunos WHERE id = ?", (i,))
+            apagados += 1
+    conn.commit()
+    conn.close()
+    return RedirectResponse("/orientacao/ocorrencias/duplicados?msg=" + urllib.parse.quote(f"{apagados} cópia(s) repetida(s) removida(s)."), status_code=303)
+
+
 @app.get("/orientacao/ocorrencias/aluno/{aluno_id}", response_class=HTMLResponse)
-def pasta_ocorrencias_aluno(request: Request, aluno_id: int):
+def pasta_ocorrencias_aluno(request: Request, aluno_id: int, aviso: str = ""):
     """Pasta do aluno (30/11/2026): todas as ocorrências e atendimentos dele, inclusive os
     registros feitos junto com outros alunos."""
     prof = get_current_professor(request)
@@ -6608,6 +6692,9 @@ def pasta_ocorrencias_aluno(request: Request, aluno_id: int):
         <div class="page-header"><h1>📁 {html.escape(al["nome"])}</h1>
             <p class="subtitle">Turma {html.escape(al["turma_nome"] or "—")} ({al["ano_letivo"] or ""}) · {n_oc} ocorrência(s) · {n_at} atendimento(s) ·
             <a href="/orientacao/ocorrencias">← todos os registros</a></p></div>
+        {('<div style="background:#fff7ed; color:#9a3412; border:1px solid #fdba74; padding:10px 14px; border-radius:6px; margin-bottom:12px; font-size:13px;">'
+          'Este registro <strong>já tinha sido gravado</strong> há poucos minutos (o botão foi clicado mais de uma vez) — '
+          'não foi criada outra cópia.</div>') if aviso == "ja_registrado" else ""}
         <div style="margin-bottom:12px;"><a href="/orientacao/ocorrencias/novo?aluno_id={aluno_id}" class="btn btn-primary">+ Novo registro para este aluno</a></div>
         {cards}"""
     return HTMLResponse(render_page(f"Pasta — {al['nome']}", content, active="ocorrencias"))
@@ -6762,7 +6849,7 @@ def form_editar_ocorrencia(request: Request, ocorrencia_id: int):
     natureza_registro_atual = r["natureza_registro"] if "natureza_registro" in r.keys() else "ocorrencia"
     content = f"""
         <div class="page-header"><h1>✏️ Editar Registro — {r["aluno_nome"]}</h1></div>
-        <form action="/orientacao/ocorrencias/{ocorrencia_id}/editar" method="post">
+        <form action="/orientacao/ocorrencias/{ocorrencia_id}/editar" method="post" onsubmit="var b=this.querySelector('button[type=submit]'); if(b.dataset.enviado){{return false;}} b.dataset.enviado='1'; b.textContent='Gravando…'; b.style.opacity='.6'; return true;">
             {grupo_html}
             <label>Natureza do registro
                 <select name="natureza_registro">
