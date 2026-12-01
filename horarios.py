@@ -2407,7 +2407,7 @@ def _select_prof(nome_campo: str, atual: Optional[int], sugeridos: list, todos_p
 
 
 @router.get("/horarios/configuracao/atribuicoes", response_class=HTMLResponse)
-def config_atribuicoes(request: Request, ano: str = "", msg: str = ""):
+def config_atribuicoes(request: Request, ano: str = "", msg: str = "", volta: str = ""):
     import json as _json
     prof, negado = _exige_gestao(request)
     if negado:
@@ -2425,6 +2425,7 @@ def config_atribuicoes(request: Request, ano: str = "", msg: str = ""):
     for p in profs:
         p["curto"] = curtos[p["id"]]
     por_id = {p["id"]: p for p in profs}
+    volta_i = _volta_id(volta)
 
     if not turmas:
         conteudo = _cabecalho_config("🔗 Quem dá cada aula", "", "atribuicoes", ano_i) + \
@@ -2467,8 +2468,8 @@ def config_atribuicoes(request: Request, ano: str = "", msg: str = ""):
     conteudo = _cabecalho_config(
         "🔗 Quem dá cada aula", "Para cada turma, escolha o professor de cada componente. A lista mostra primeiro quem informou aquela disciplina na coleta; "
         "“outro professor…” abre a lista completa.", "atribuicoes", ano_i,
-        _msg_box("Atribuições salvas." if msg == "ok" else "")) + f"""
-        <form method="post" action="/horarios/configuracao/atribuicoes?ano={ano_i}">
+        _msg_box("Atribuições salvas." if msg == "ok" else "") + _aviso_volta_versao(volta_i, ano_i)) + f"""
+        <form method="post" action="/horarios/configuracao/atribuicoes?ano={ano_i}{f'&amp;volta={volta_i}' if volta_i else ''}">
             <div class="card" style="padding:14px 16px;">
                 <h2 style="margin:0 0 4px; font-size:15px;">💻 Professor de Educação Digital por turno</h2>
                 <p style="margin:0 0 10px; font-size:12px; color:var(--text-muted);">Acompanha os blocos de Língua Portuguesa (6º/7º) e Álgebra (8º/9º), com a turma dividida e metade no Laboratório — quinzenal.</p>
@@ -2478,7 +2479,8 @@ def config_atribuicoes(request: Request, ano: str = "", msg: str = ""):
             {tabelas}
             <div class="page-actions" style="margin-top:14px; position:sticky; bottom:0; background:var(--bg, #fff); padding:10px 0;">
                 <button type="submit" class="btn btn-primary">💾 Salvar atribuições</button>
-                <a href="/horarios/configuracao/viabilidade?ano={ano_i}" class="btn">🔎 Ver viabilidade</a>
+                {f'<button type="submit" name="ir" value="versao" class="btn btn-primary" style="background:#0f766e; border-color:#0f766e;">💾 Salvar e voltar à versão #{volta_i}</button>' if volta_i else ''}
+                <a href="/horarios/configuracao/viabilidade?ano={ano_i}{f'&amp;volta={volta_i}' if volta_i else ''}" class="btn">🔎 Ver viabilidade</a>
             </div>
         </form>
         {_JS_ATRIB % {"todos": todos_json}}"""
@@ -2486,7 +2488,7 @@ def config_atribuicoes(request: Request, ano: str = "", msg: str = ""):
 
 
 @router.post("/horarios/configuracao/atribuicoes")
-async def config_atribuicoes_salvar(request: Request, ano: str = ""):
+async def config_atribuicoes_salvar(request: Request, ano: str = "", volta: str = ""):
     prof, negado = _exige_gestao(request)
     if negado:
         return negado
@@ -2523,7 +2525,10 @@ async def config_atribuicoes_salvar(request: Request, ano: str = ""):
             conn.execute("DELETE FROM horario_ed_professores WHERE ano_letivo = ? AND turno = ?", (ano_i, k))
     conn.commit()
     conn.close()
-    return RedirectResponse(f"/horarios/configuracao/atribuicoes?ano={ano_i}&msg=ok", status_code=303)
+    volta_i = _volta_id(volta)
+    if volta_i and form.get("ir") == "versao":
+        return RedirectResponse(f"/horarios/geracao/versao/{volta_i}?msg=atrib", status_code=303)
+    return RedirectResponse(f"/horarios/configuracao/atribuicoes?ano={ano_i}&msg=ok" + (f"&volta={volta_i}" if volta_i else ""), status_code=303)
 
 
 # ---------- Viabilidade ----------
@@ -2655,7 +2660,7 @@ def _analisar_viabilidade(conn, ano: int) -> dict:
 
 
 @router.get("/horarios/configuracao/viabilidade", response_class=HTMLResponse)
-def config_viabilidade(request: Request, ano: str = ""):
+def config_viabilidade(request: Request, ano: str = "", volta: str = ""):
     prof, negado = _exige_gestao(request)
     if negado:
         return negado
@@ -2776,7 +2781,7 @@ def config_viabilidade(request: Request, ano: str = ""):
         </details>"""
 
     conteudo = (_cabecalho_config("🔎 Viabilidade", "Confere se a conta fecha antes de gerar. Não monta o horário — só aponta o que certamente impediria um horário de existir.",
-                                  "viabilidade", ano_i) + topo + card_turmas + card_ed + card_prof + card_sem
+                                  "viabilidade", ano_i, _aviso_volta_versao(_volta_id(volta), ano_i)) + topo + card_turmas + card_ed + card_prof + card_sem
                 + _viabilidade_editor_html(an, ano_i))
     return _pagina(request, "Viabilidade do horário", conteudo, "horarios-config")
 
@@ -3839,6 +3844,44 @@ def _botao_gerar_de_novo(versao_id: int, gerando: bool = False, classe: str = "b
             f'<button type="submit" class="{classe}" style="{estilo}" title="{dica}">{texto}</button></form>')
 
 
+def _volta_id(volta) -> int:
+    """Número da versão de onde a gestão veio (parâmetro ?volta=N), ou 0."""
+    v = str(volta or "").strip()
+    return int(v) if v.isdigit() else 0
+
+
+def _aviso_volta_versao(volta: int, ano: int = 0) -> str:
+    """Faixa no topo de Atribuições/Viabilidade quando a gestão chegou pela tela de uma versão."""
+    if not volta:
+        return ""
+    return (f'<div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap; background:#eff6ff; border:1px solid #93c5fd; '
+            f'color:#1e3a8a; padding:10px 14px; border-radius:8px; margin-bottom:14px; font-size:13px;">'
+            f'<span>↩️ Você veio da <strong>versão #{volta}</strong> do horário. Faça as trocas, salve e volte para gerar de novo.</span>'
+            f'<span style="flex:1;"></span>'
+            f'<a href="/horarios/geracao/versao/{volta}" class="btn" style="margin:0;">↩️ Voltar à versão #{volta}</a></div>')
+
+
+def _barra_ajustes_html(versao_id: int, ano: int) -> str:
+    """Barra da tela da versão: ajustar disponibilidade, trocar professores e gerar de novo
+    sem sair da tela (pedido do Felipe, 12/2026)."""
+    return f"""
+        <div class="card hg-nao-imprimir" style="padding:12px 16px; margin-bottom:14px; border:1px solid #93c5fd; background:#f8fbff;">
+            <div style="font-weight:700; font-size:14px; margin-bottom:2px;">🛠️ Ajustar e gerar de novo</div>
+            <div style="font-size:12px; color:var(--text-muted); margin-bottom:10px;">
+                Mexa na disponibilidade (abre aqui mesmo, por cima do horário) ou troque quem dá cada aula; depois clique em
+                <strong>Gerar horário de novo</strong> — o gerador lê tudo como estiver no momento.</div>
+            <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">
+                <button type="button" class="btn" onclick="hsDisp(0, '', '')"
+                    title="Abre o painel com a disponibilidade de todos os professores para editar">✏️ Disponibilidade dos professores</button>
+                <a href="/horarios/configuracao/atribuicoes?ano={ano}&amp;volta={versao_id}" class="btn"
+                    title="Trocar o professor de uma turma/componente (com botão para voltar a esta versão)">🔗 Quem dá cada aula</a>
+                <a href="/horarios/configuracao/viabilidade?ano={ano}&amp;volta={versao_id}" class="btn"
+                    title="Confere se a conta fecha com os ajustes feitos">🔎 Viabilidade</a>
+                {_botao_gerar_de_novo(versao_id)}
+            </div>
+        </div>"""
+
+
 _CSS_PAINEL_DISP = """
 <style>
 dialog.hs-disp { width:min(1240px, 97vw); max-height:92vh; overflow:auto; border:none; border-radius:10px; padding:0; box-shadow:0 20px 60px rgba(0,0,0,.4); }
@@ -3868,6 +3911,12 @@ dialog.hs-disp::backdrop { background: rgba(15,23,42,.35); }
 .hp-dica { font-size:13px; margin-bottom:6px; }
 .hp-prof .hd-mini .hd-bl { width:40px; height:22px; font-size:10px; font-weight:700; }
 .hp-prof.hp-foco .hd-mini .hd-bl { width:56px; height:26px; font-size:11px; }
+/* o CSS geral do sistema estica tabelas e pinta a linha sob o mouse — no quadro da janela não */
+dialog.hs-disp table.hd-grade { width:auto !important; border-collapse:separate !important; display:table !important; white-space:normal !important; }
+dialog.hs-disp .hd-grade th, dialog.hs-disp .hd-grade td { border-bottom:none !important; padding:0 2px; background:transparent; text-transform:none; letter-spacing:0; }
+dialog.hs-disp .hd-grade tr:hover td { background:transparent; }
+dialog.hs-disp .hd-grade tr:hover td.hd-bl.v1, dialog.hs-disp .hd-grade td.hd-bl.v1 { background:#16a34a !important; }
+dialog.hs-disp .hd-grade tr:hover td.hd-bl.v2, dialog.hs-disp .hd-grade td.hd-bl.v2 { background:#7c3aed !important; }
 </style>
 """
 
@@ -4180,7 +4229,10 @@ _CSS_GRADE = """
 .hg-so-imprimir { display: none; }
 .hg-cartoes { display: grid; grid-template-columns: repeat(auto-fill, minmax(420px, 1fr)); gap: 14px; }
 .hg-cartao { border: 1px solid var(--border, #e2e8f0); border-radius: 8px; padding: 10px; break-inside: avoid; background: var(--bg, #fff); }
-.hg-cartao h3 { margin: 0 0 6px; font-size: 14px; }
+.hg-cartao h3 { margin: 0 0 6px; font-size: 14px; display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
+.hg-edita { margin-left:auto; font-size:12px; font-weight:600; padding:3px 9px; border-radius:6px; cursor:pointer;
+    border:1px solid #93c5fd; background:#eff6ff; color:#1d4ed8; font-family:inherit; }
+.hg-edita:hover { background:#dbeafe; }
 @media print {
   .sidebar, .mobile-topbar, .hg-nao-imprimir, .page-actions { display: none !important; }
   .hg-so-imprimir { display: block !important; }
@@ -4214,8 +4266,9 @@ def _conjunto_fora(fora: list) -> set:
 
 
 def _render_corpo_horario(aulas, ed_info: dict, ed_anos: dict, fora_set: set, horas: dict, turmas_db: dict,
-                          ver: str, base_aulas=()) -> str:
-    """Grades por turma, por professor ou do Laboratório. Usada pela versão e pelo horário final."""
+                          ver: str, base_aulas=(), editar: bool = False) -> str:
+    """Grades por turma, por professor ou do Laboratório. Usada pela versão e pelo horário final.
+    editar=True (tela da versão): cada professor ganha o botão ✏️ que abre a disponibilidade dele."""
     ano_da_turma = {}
     for a in list(aulas) + list(base_aulas):
         t = turmas_db.get(a["turma_id"])
@@ -4281,7 +4334,10 @@ def _render_corpo_horario(aulas, ed_info: dict, ed_anos: dict, fora_set: set, ho
             n_blocos = f"{n_blocos} blocos"
             if inteiros["profs_dois_turnos"]:
                 n_blocos += f' · dia inteiro em {inteiros["dias_inteiros"]} de {inteiros["dias_inteiros_possiveis"]} possível(is)'
-            cartoes += f'<div class="hg-cartao"><h3>{_e(nome)} <span style="font-weight:400; font-size:12px; color:var(--text-muted);">· {n_blocos}</span></h3>{grades}</div>'
+            botao = (f'<button type="button" class="hg-nao-imprimir hg-edita" onclick="hsDisp({int(pid)}, \'\', \'\')" '
+                     f'title="Abrir a disponibilidade de {_e(nome)} para ajustar">✏️ Disponibilidade</button>'
+                     if editar and pid else "")
+            cartoes += f'<div class="hg-cartao"><h3>{_e(nome)} <span style="font-weight:400; font-size:12px; color:var(--text-muted);">· {n_blocos}</span>{botao}</h3>{grades}</div>'
         corpo = f'<div class="hg-cartoes">{cartoes}</div>'
     elif ver == "laboratorio":
         blocos_lab = ""
@@ -4315,7 +4371,7 @@ def _render_corpo_horario(aulas, ed_info: dict, ed_anos: dict, fora_set: set, ho
 
 
 @router.get("/horarios/geracao/versao/{versao_id}", response_class=HTMLResponse)
-def geracao_versao(request: Request, versao_id: int, ver: str = "turmas"):
+def geracao_versao(request: Request, versao_id: int, ver: str = "turmas", msg: str = ""):
     prof, negado = _exige_gestao(request)
     if negado:
         return negado
@@ -4380,7 +4436,10 @@ def geracao_versao(request: Request, versao_id: int, ver: str = "turmas"):
         interrompida = (v["mensagem"] or "").startswith(("Interrompida", "Cancelada"))
         conteudo = _cabecalho_config(f"{'⏹' if interrompida else '❌'} Versão #{versao_id}", "", "geracao", ano_i) + \
             _msg_box(_e(v["mensagem"] or "Erro."), erro=not interrompida) + \
-            f'<div style="display:flex; gap:10px; flex-wrap:wrap;">{_botao_gerar_de_novo(versao_id)}<a href="/horarios/geracao?ano={ano_i}" class="btn">← Voltar</a></div>'
+            _msg_box("✅ Atribuições salvas. Clique em <strong>Gerar horário de novo</strong> para o gerador usar as trocas." if msg == "atrib" else "") + \
+            _CSS_FORM + _CSS_SUGESTOES + _barra_ajustes_html(versao_id, ano_i) + \
+            f'<div style="display:flex; gap:10px; flex-wrap:wrap;"><a href="/horarios/geracao?ano={ano_i}" class="btn">← Voltar às versões</a></div>' + \
+            _caixa_sugestoes_html(f"Horário {ano_i} — versão #{versao_id}", "", ano_i, versao_id)
         return _pagina(request, "Versão do horário", conteudo, "horarios-geracao")
 
     aulas = conn.execute("SELECT * FROM horario_aulas WHERE versao_id = ? ORDER BY turma_nome, dia, bloco", (versao_id,)).fetchall()
@@ -4469,13 +4528,18 @@ def geracao_versao(request: Request, versao_id: int, ver: str = "turmas"):
                     <div style="font-size:13px; color:var(--text-muted); margin-top:4px;">{obs_fim}</div>
                     <div style="margin-top:10px;">{_botao_gerar_de_novo(versao_id, classe="btn")}</div>
                 </div>
-            </div>"""
+            </div>
+            {_caixa_sugestoes_html(f"Horário {ano_i} — versão #{versao_id}", "", ano_i, versao_id)}"""
 
     abas = "".join(
         f'<a href="/horarios/geracao/versao/{versao_id}?ver={k}" class="btn" style="margin:0 6px 6px 0; {"background:#0f766e; color:white; border-color:#0f766e;" if ver == k else ""}">{r}</a>'
         for k, r in (("turmas", "👥 Por turma"), ("professores", "👩‍🏫 Por professor"), ("laboratorio", "💻 Laboratório")))
 
-    corpo = _render_corpo_horario(aulas, ed_info, ed_anos, fora_set, horas, turmas_db, ver, base_aulas)
+    pode_ajustar = v["modo"] != "importado"
+    corpo = _render_corpo_horario(aulas, ed_info, ed_anos, fora_set, horas, turmas_db, ver, base_aulas, editar=pode_ajustar)
+    if pode_ajustar:
+        bloco_fora = (_msg_box("✅ Atribuições salvas. Clique em <strong>Gerar horário de novo</strong> para o gerador usar as trocas." if msg == "atrib" else "")
+                      + bloco_fora + _barra_ajustes_html(versao_id, ano_i))
 
     if ind.get("sem_resposta"):
         bloco_fora += (f'<div class="hd-avisos" style="display:block; margin-bottom:14px;">ℹ️ Sem resposta na coleta (considerados disponíveis em todos os turnos): '
