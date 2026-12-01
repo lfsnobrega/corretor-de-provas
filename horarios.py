@@ -282,6 +282,16 @@ def _criar_tabelas():
         conn.execute("ALTER TABLE horario_versoes ADD COLUMN turno TEXT")
     if "base_versao_id" not in colunas_versoes:
         conn.execute("ALTER TABLE horario_versoes ADD COLUMN base_versao_id INTEGER")
+    # Nome dado pela gestão e proteção contra exclusão (Felipe, 01/12/2026): versão concluída
+    # fica protegida até uma versão mais nova ser marcada como melhor que ela.
+    if "nome" not in colunas_versoes:
+        conn.execute("ALTER TABLE horario_versoes ADD COLUMN nome TEXT")
+    if "protegida" not in colunas_versoes:
+        conn.execute("ALTER TABLE horario_versoes ADD COLUMN protegida INTEGER NOT NULL DEFAULT 0")
+    if "substituida_por" not in colunas_versoes:
+        conn.execute("ALTER TABLE horario_versoes ADD COLUMN substituida_por INTEGER")
+    if "substituida_em" not in colunas_versoes:
+        conn.execute("ALTER TABLE horario_versoes ADD COLUMN substituida_em TIMESTAMP")
     # Cópia original das respostas que já existiam antes desta função (12/11/2026): guarda
     # agora as que foram salvas pelo PRÓPRIO professor. As que a gestão já tinha alterado
     # antes desta atualização não têm como recuperar a versão anterior.
@@ -3421,6 +3431,38 @@ def _aulas_da_versao(conn, versao_id, turno: str) -> list:
     return [dict(r) for r in conn.execute("SELECT * FROM horario_aulas WHERE versao_id = ? AND turno = ?", (versao_id, turno)).fetchall()]
 
 
+def _versao_concluida(v) -> bool:
+    """Versão gerada sem nenhuma pendência (todas as aulas dentro da disponibilidade)."""
+    try:
+        fora = _json.loads(v["fora"] or "[]")
+    except (ValueError, TypeError):
+        fora = []
+    return v["status"] == "pronta" and (v["modo"] or "") != "importado" and not fora
+
+
+def _versao_protegida(v) -> bool:
+    """Protegida = não pode ser excluída. Toda versão concluída nasce protegida; a gestão também
+    pode proteger qualquer outra. A proteção só sai quando uma versão mais nova é marcada como
+    melhor que ela (fica 'substituída')."""
+    if v["status"] != "pronta" or v["substituida_por"]:
+        return False
+    return bool(v["protegida"]) or _versao_concluida(v)
+
+
+def _nome_versao(v) -> str:
+    return (v["nome"] or "").strip() if "nome" in v.keys() else ""
+
+
+def _rotulo_versao(v) -> str:
+    """'#22 — Manhã definitiva' (ou só '#22' se não tiver nome). Texto puro (escape ao usar)."""
+    nome = _nome_versao(v)
+    return f'#{v["id"]}' + (f" — {nome}" if nome else "")
+
+
+def _versao_no_final(conn, versao_id: int) -> bool:
+    return bool(conn.execute("SELECT 1 FROM horario_final WHERE versao_m = ? OR versao_t = ?", (versao_id, versao_id)).fetchone())
+
+
 def _versoes_com_turno(conn, ano: int, turno: str) -> list:
     """Versões prontas que contêm o turno ('m' ou 't')."""
     return conn.execute("""SELECT * FROM horario_versoes WHERE ano_letivo = ? AND status = 'pronta'
@@ -3541,8 +3583,8 @@ def geracao_inicio(request: Request, ano: str = "", msg: str = ""):
             for i, vv in enumerate(vs):
                 ii = _json.loads(vv["indicadores"] or "{}")
                 pend = "sem pendências" if vv["modo"] == "estrito" else f'{ii.get("pendencias", "?")} pendência(s)'
-                ops += (f'<option value="{vv["id"]}"{" selected" if i == 0 else ""}>#{vv["id"]} — '
-                        f'{ROTULO_TURNO_VERSAO.get(vv["turno"] or "mt")} — {pend}</option>')
+                ops += (f'<option value="{vv["id"]}"{" selected" if i == 0 else ""}>{_e(_rotulo_versao(vv))} — '
+                        f'{ROTULO_TURNO_VERSAO.get(vv["turno"] or "mt")} — {pend}{" · 🔒" if _versao_protegida(vv) else ""}</option>')
             return ops
         opts_base_m = opcoes_base("m")
         opts_base_t = opcoes_base("t")
@@ -3606,16 +3648,27 @@ def geracao_inicio(request: Request, ano: str = "", msg: str = ""):
         turno_txt = ROTULO_TURNO_VERSAO.get(v["turno"] or "mt")
         if v["base_versao_id"]:
             turno_txt += f'<div style="font-size:11px; color:var(--text-muted);">conectada à #{v["base_versao_id"]}</div>'
+        nome_v = _nome_versao(v)
+        if _versao_protegida(v):
+            selo = ('<div style="font-size:11px; color:#15803d; font-weight:700;" title="Não pode ser excluída até uma versão mais nova '
+                    'ser marcada como melhor que ela">🔒 protegida</div>')
+            excluir_html = ('<span class="btn" style="padding:3px 8px; font-size:12px; opacity:.55; cursor:not-allowed;" '
+                            'title="Versão protegida: só pode ser excluída depois que uma versão mais nova for marcada como melhor que ela">🔒</span>')
+        else:
+            selo = (f'<div style="font-size:11px; color:var(--text-muted);">↪️ substituída pela #{v["substituida_por"]}</div>'
+                    if v["substituida_por"] else "")
+            excluir_html = (f'<form method="post" action="/horarios/geracao/versao/{v["id"]}/excluir" style="display:inline;" '
+                            f'onsubmit="return confirm(\'Excluir esta versão do horário?\');">'
+                            f'<button type="submit" class="btn" style="padding:3px 8px; font-size:12px; color:var(--red);">🗑️</button></form>')
         linhas += f"""<tr style="border-top:1px solid var(--border);">
-            <td style="padding:8px; font-weight:700;">#{v["id"]}</td>
+            <td style="padding:8px;"><strong>#{v["id"]}</strong>{f'<div style="font-size:13px; font-weight:600; color:#0f766e;">{_e(nome_v)}</div>' if nome_v else ""}{selo}</td>
             <td style="padding:8px; font-size:13px;">{turno_txt}</td>
             <td style="padding:8px; font-size:12px; white-space:nowrap;">{_ts_br(v["criada_em"])}<div style="color:var(--text-muted);">{_e(v["autor"] or "")}</div></td>
             <td style="padding:8px;">{situacao}</td>
             <td style="padding:8px; font-size:12px;">{qual}</td>
             <td style="padding:8px; white-space:nowrap;">
                 <a href="/horarios/geracao/versao/{v["id"]}" class="btn" style="padding:3px 10px; font-size:12px;">Abrir</a>
-                <form method="post" action="/horarios/geracao/versao/{v["id"]}/excluir" style="display:inline;" onsubmit="return confirm('Excluir esta versão do horário?');">
-                    <button type="submit" class="btn" style="padding:3px 8px; font-size:12px; color:var(--red);">🗑️</button></form>
+                {excluir_html}
             </td>
         </tr>"""
     tabela = (f"""<table style="width:100%; border-collapse:collapse; font-size:13px;">
@@ -3623,9 +3676,11 @@ def geracao_inicio(request: Request, ano: str = "", msg: str = ""):
         <th style="padding:8px; text-align:left;">Situação</th><th style="padding:8px; text-align:left;">Qualidade</th><th style="padding:8px;"></th></tr></thead>
         <tbody>{linhas}</tbody></table>""" if linhas else '<p style="color:var(--text-muted); font-size:13px;">Nenhuma versão gerada ainda.</p>')
 
-    msgs = {"excluida": "Versão excluída.", "ocupado": "Já existe uma geração em andamento. Aguarde terminar."}
+    msgs = {"excluida": "Versão excluída.", "ocupado": "Já existe uma geração em andamento. Aguarde terminar.",
+            "protegida": "🔒 Essa versão está protegida e não foi excluída. Para liberar, abra uma versão mais nova e marque que ela é melhor.",
+            "nofinal": "📌 Essa versão está escolhida no Horário final e não foi excluída. Troque a escolha no Horário final antes."}
     conteudo = _cabecalho_config("🚀 Gerar horário", "Monta o horário inteiro automaticamente, respeitando as regras da escola. Cada geração vira uma versão — dá para comparar e escolher.",
-                                 "geracao", ano_i, _msg_box(msgs.get(msg, ""), erro=(msg == "ocupado"))) + f"""
+                                 "geracao", ano_i, _msg_box(msgs.get(msg, ""), erro=(msg in ("ocupado", "protegida", "nofinal")))) + f"""
         {_CSS_FORM}
         <div class="card" style="padding:16px; margin-bottom:16px;">{bloco_gerar}</div>
         <div class="card" style="padding:16px;"><h2 style="margin:0 0 10px; font-size:15px;">Versões geradas</h2>{tabela}</div>"""
@@ -3741,7 +3796,13 @@ def geracao_excluir(request: Request, versao_id: int):
     if negado:
         return negado
     conn = _db()
-    v = conn.execute("SELECT ano_letivo, status FROM horario_versoes WHERE id = ?", (versao_id,)).fetchone()
+    v = conn.execute("SELECT * FROM horario_versoes WHERE id = ?", (versao_id,)).fetchone()
+    if v and _versao_protegida(v):
+        conn.close()
+        return RedirectResponse(f"/horarios/geracao?ano={v['ano_letivo']}&msg=protegida", status_code=303)
+    if v and _versao_no_final(conn, versao_id):
+        conn.close()
+        return RedirectResponse(f"/horarios/geracao?ano={v['ano_letivo']}&msg=nofinal", status_code=303)
     if v and v["status"] != "gerando":
         conn.execute("DELETE FROM horario_aulas WHERE versao_id = ?", (versao_id,))   # sem CASCADE: apaga as aulas antes
         conn.execute("UPDATE horario_final SET versao_m = NULL WHERE versao_m = ?", (versao_id,))
@@ -3750,6 +3811,150 @@ def geracao_excluir(request: Request, versao_id: int):
         conn.commit()
     conn.close()
     return RedirectResponse(f"/horarios/geracao?ano={v['ano_letivo'] if v else ''}&msg=excluida", status_code=303)
+
+
+@router.post("/horarios/geracao/versao/{versao_id}/renomear")
+async def geracao_renomear(request: Request, versao_id: int):
+    prof, negado = _exige_gestao(request)
+    if negado:
+        return negado
+    form = await request.form()
+    nome = " ".join(str(form.get("nome") or "").split())[:80]
+    conn = _db()
+    v = conn.execute("SELECT id FROM horario_versoes WHERE id = ?", (versao_id,)).fetchone()
+    if v:
+        conn.execute("UPDATE horario_versoes SET nome = ? WHERE id = ?", (nome or None, versao_id))
+        conn.commit()
+    conn.close()
+    return RedirectResponse(f"/horarios/geracao/versao/{versao_id}?msg=renomeada", status_code=303)
+
+
+@router.post("/horarios/geracao/versao/{versao_id}/proteger")
+def geracao_proteger(request: Request, versao_id: int):
+    """Protege à mão uma versão que não está concluída (ex.: a melhor até agora, com 1 pendência)."""
+    prof, negado = _exige_gestao(request)
+    if negado:
+        return negado
+    conn = _db()
+    conn.execute("UPDATE horario_versoes SET protegida = 1, substituida_por = NULL, substituida_em = NULL WHERE id = ? AND status = 'pronta'",
+                 (versao_id,))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(f"/horarios/geracao/versao/{versao_id}?msg=protegida", status_code=303)
+
+
+@router.post("/horarios/geracao/versao/{versao_id}/desproteger")
+def geracao_desproteger(request: Request, versao_id: int):
+    """Tira a proteção posta à mão. Versão concluída não sai daqui: só quando outra for marcada como melhor."""
+    prof, negado = _exige_gestao(request)
+    if negado:
+        return negado
+    conn = _db()
+    v = conn.execute("SELECT * FROM horario_versoes WHERE id = ?", (versao_id,)).fetchone()
+    if v and not _versao_concluida(v):
+        conn.execute("UPDATE horario_versoes SET protegida = 0 WHERE id = ?", (versao_id,))
+        conn.commit()
+    conn.close()
+    return RedirectResponse(f"/horarios/geracao/versao/{versao_id}?msg=desprotegida", status_code=303)
+
+
+@router.post("/horarios/geracao/versao/{versao_id}/melhor")
+async def geracao_marcar_melhor(request: Request, versao_id: int):
+    """Esta versão (mais nova) é melhor que a anterior escolhida: a anterior perde a proteção
+    (fica 'substituída' e pode ser excluída) e esta passa a ser protegida."""
+    prof, negado = _exige_gestao(request)
+    if negado:
+        return negado
+    form = await request.form()
+    ant = str(form.get("anterior") or "").strip()
+    conn = _db()
+    nova = conn.execute("SELECT * FROM horario_versoes WHERE id = ?", (versao_id,)).fetchone()
+    velha = conn.execute("SELECT * FROM horario_versoes WHERE id = ?", (int(ant),)).fetchone() if ant.isdigit() else None
+    if not (nova and velha and nova["status"] == "pronta" and velha["id"] < nova["id"]
+            and velha["ano_letivo"] == nova["ano_letivo"] and _versao_protegida(velha)):
+        conn.close()
+        return RedirectResponse(f"/horarios/geracao/versao/{versao_id}?msg=melhor_erro", status_code=303)
+    conn.execute("UPDATE horario_versoes SET substituida_por = ?, substituida_em = CURRENT_TIMESTAMP, protegida = 0 WHERE id = ?",
+                 (versao_id, velha["id"]))
+    conn.execute("UPDATE horario_versoes SET protegida = 1, substituida_por = NULL, substituida_em = NULL WHERE id = ?", (versao_id,))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(f"/horarios/geracao/versao/{versao_id}?msg=melhor&ant={velha['id']}", status_code=303)
+
+
+@router.post("/horarios/geracao/versao/{versao_id}/desfazer-substituicao")
+def geracao_desfazer_substituicao(request: Request, versao_id: int):
+    """Marcou como melhor por engano: a versão antiga volta a ficar protegida."""
+    prof, negado = _exige_gestao(request)
+    if negado:
+        return negado
+    conn = _db()
+    conn.execute("UPDATE horario_versoes SET substituida_por = NULL, substituida_em = NULL, protegida = 1 WHERE id = ? AND status = 'pronta'",
+                 (versao_id,))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(f"/horarios/geracao/versao/{versao_id}?msg=restaurada", status_code=303)
+
+
+def _cartao_nome_protecao_html(conn, v) -> str:
+    """Na tela da versão: nome da versão, situação da proteção e 'esta é melhor que a #N'."""
+    vid = v["id"]
+    nome = _nome_versao(v)
+    form_nome = f"""
+        <form method="post" action="/horarios/geracao/versao/{vid}/renomear" style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:0;">
+            <label style="margin:0; font-size:13px; font-weight:600;">🏷️ Nome da versão</label>
+            <input type="text" name="nome" value="{_e(nome)}" maxlength="80" placeholder="Ex.: Manhã definitiva, Tarde com troca da Ana…"
+                   style="max-width:360px; margin:0;">
+            <button type="submit" class="btn" style="margin:0;">💾 Renomear</button>
+        </form>"""
+    if v["status"] != "pronta":
+        return f'<div class="card hg-nao-imprimir" style="padding:12px 16px; margin-bottom:14px;">{form_nome}</div>'
+
+    if _versao_protegida(v):
+        motivo = "concluída, sem pendências" if _versao_concluida(v) else "protegida por você"
+        situacao = (f'<div style="font-size:13px;"><strong style="color:#15803d;">🔒 Versão protegida</strong> ({motivo}) — '
+                    'não pode ser excluída. Ela só é liberada quando você gerar uma versão nova e marcar, na versão nova, que ela é melhor que esta.</div>')
+        if not _versao_concluida(v):
+            situacao += (f'<form method="post" action="/horarios/geracao/versao/{vid}/desproteger" style="margin:6px 0 0;">'
+                         '<button type="submit" class="btn" style="font-size:12px; padding:3px 10px;">🔓 Tirar a proteção</button></form>')
+    elif v["substituida_por"]:
+        situacao = (f'<div style="font-size:13px;"><strong style="color:#b45309;">↪️ Substituída</strong> — em {_ts_br(v["substituida_em"])} você marcou que a '
+                    f'<a href="/horarios/geracao/versao/{v["substituida_por"]}">versão #{v["substituida_por"]}</a> é melhor que esta. '
+                    'Agora ela pode ser excluída na lista de versões.</div>'
+                    f'<form method="post" action="/horarios/geracao/versao/{vid}/desfazer-substituicao" style="margin:6px 0 0;">'
+                    '<button type="submit" class="btn" style="font-size:12px; padding:3px 10px;">↩️ Desfazer (proteger esta versão de novo)</button></form>')
+    else:
+        situacao = ('<div style="font-size:13px;">🔓 <strong>Sem proteção</strong> — pode ser excluída na lista de versões.</div>'
+                    f'<form method="post" action="/horarios/geracao/versao/{vid}/proteger" style="margin:6px 0 0;">'
+                    '<button type="submit" class="btn" style="font-size:12px; padding:3px 10px;" '
+                    'title="Use para guardar a melhor versão até agora, mesmo com pendências">🔒 Proteger esta versão</button></form>')
+
+    # versões anteriores protegidas que esta pode substituir
+    anteriores = [a for a in conn.execute("""SELECT * FROM horario_versoes WHERE ano_letivo = ? AND id < ? AND status = 'pronta'
+                                             ORDER BY id DESC""", (v["ano_letivo"], vid)).fetchall() if _versao_protegida(a)]
+    melhor = ""
+    if anteriores:
+        turno_v = v["turno"] or "mt"
+        ops = "".join(
+            f'<option value="{a["id"]}"{" selected" if i == 0 else ""}>{_e(_rotulo_versao(a))} — {ROTULO_TURNO_VERSAO.get(a["turno"] or "mt")}'
+            f'{"" if (a["turno"] or "mt") == turno_v else " (outro turno)"}</option>'
+            for i, a in enumerate(sorted(anteriores, key=lambda a: (0 if (a["turno"] or "mt") == turno_v else 1, -a["id"]))))
+        melhor = f"""
+        <form method="post" action="/horarios/geracao/versao/{vid}/melhor" style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;
+              margin:10px 0 0; padding-top:10px; border-top:1px dashed var(--border, #e2e8f0);"
+              onsubmit="return confirm('Confirmar que esta versão (#{vid}) é melhor que a escolhida? A anterior perde a proteção e passa a poder ser excluída.');">
+            <span style="font-size:13px;">🏆 <strong>Esta versão é melhor que</strong></span>
+            <select name="anterior" style="max-width:380px; margin:0;">{ops}</select>
+            <button type="submit" class="btn btn-primary" style="margin:0;">✔️ Marcar como melhor</button>
+            <span style="font-size:12px; color:var(--text-muted); flex-basis:100%;">A anterior fica marcada como “substituída” e só então pode ser excluída;
+            esta passa a ser a protegida.</span>
+        </form>"""
+    return f"""
+        <div class="card hg-nao-imprimir" style="padding:12px 16px; margin-bottom:14px;">
+            {form_nome}
+            <div style="margin-top:10px;">{situacao}</div>
+            {melhor}
+        </div>"""
 
 
 
@@ -4371,7 +4576,7 @@ def _render_corpo_horario(aulas, ed_info: dict, ed_anos: dict, fora_set: set, ho
 
 
 @router.get("/horarios/geracao/versao/{versao_id}", response_class=HTMLResponse)
-def geracao_versao(request: Request, versao_id: int, ver: str = "turmas", msg: str = ""):
+def geracao_versao(request: Request, versao_id: int, ver: str = "turmas", msg: str = "", ant: str = ""):
     prof, negado = _exige_gestao(request)
     if negado:
         return negado
@@ -4432,9 +4637,11 @@ def geracao_versao(request: Request, versao_id: int, ver: str = "turmas", msg: s
         return _pagina(request, "Gerando horário", conteudo, "horarios-geracao")
 
     if v["status"] == "erro":
+        cartao_nome = _cartao_nome_protecao_html(conn, v)
         conn.close()
         interrompida = (v["mensagem"] or "").startswith(("Interrompida", "Cancelada"))
-        conteudo = _cabecalho_config(f"{'⏹' if interrompida else '❌'} Versão #{versao_id}", "", "geracao", ano_i) + \
+        conteudo = _cabecalho_config(f"{'⏹' if interrompida else '❌'} Versão {_e(_rotulo_versao(v))}", "", "geracao", ano_i) + \
+            _msg_box("Nome da versão salvo." if msg == "renomeada" else "") + cartao_nome + \
             _msg_box(_e(v["mensagem"] or "Erro."), erro=not interrompida) + \
             _msg_box("✅ Atribuições salvas. Clique em <strong>Gerar horário de novo</strong> para o gerador usar as trocas." if msg == "atrib" else "") + \
             _CSS_FORM + _CSS_SUGESTOES + _barra_ajustes_html(versao_id, ano_i) + \
@@ -4449,8 +4656,23 @@ def geracao_versao(request: Request, versao_id: int, ver: str = "turmas", msg: s
                               (base_id, *list(turno_v))).fetchall() if base_id else []
     horas = _horas_blocos(conn, ano_i)
     turmas_db = {t["id"]: t for t in _turmas(conn, ano_i)}
+    cartao_nome = _cartao_nome_protecao_html(conn, v)
     conn.close()
     ind = _json.loads(v["indicadores"] or "{}")
+    ant_id = int(ant) if str(ant).isdigit() else 0
+    msgs_v = {
+        "renomeada": ("🏷️ Nome da versão salvo.", False),
+        "protegida": ("🔒 Versão protegida: ela não pode ser excluída até você marcar uma versão mais nova como melhor.", False),
+        "desprotegida": ("🔓 Proteção retirada.", False),
+        "restaurada": ("↩️ Pronto: esta versão voltou a ficar protegida.", False),
+        "melhor_erro": ("Não foi possível marcar: escolha uma versão anterior que esteja protegida.", True),
+        "melhor": (f"🏆 Esta versão agora é a protegida. A versão #{ant_id} foi liberada (ficou como “substituída”)."
+                   + (f' <form method="post" action="/horarios/geracao/versao/{ant_id}/excluir" style="display:inline; margin-left:8px;" '
+                      f'onsubmit="return confirm(\'Excluir a versão #{ant_id}? Não dá para desfazer.\');">'
+                      f'<button type="submit" class="btn" style="padding:2px 10px; font-size:12px; color:var(--red);">🗑️ Excluir a #{ant_id} agora</button></form>'
+                      if ant_id else ""), False),
+    }
+    msg_v = _msg_box(*msgs_v[msg]) if msg in msgs_v else ""
     ed_info = _json.loads(v["pares_ed"] or "{}")
     fora = _json.loads(v["fora"] or "[]")
     ed_anos = {int(k): set(vv) for k, vv in _json.loads(v["ed_anos"] or "{}").items()}
@@ -4547,10 +4769,12 @@ def geracao_versao(request: Request, versao_id: int, ver: str = "turmas", msg: s
     modo_txt = {"estrito": "respeitando toda a disponibilidade", "importado": "importado do Urânia"}.get(v["modo"], "modo diagnóstico (disponibilidade flexível)")
     conteudo = (_CSS_FORM + _CSS_GRADE + f"""
         <div class="page-header">
-            <h1>🗓️ Horário {ano_i} — versão #{versao_id} <span style="font-size:16px; color:var(--text-muted); font-weight:500;">· {ROTULO_TURNO_VERSAO.get(turno_v)}{f" (conectada à #{base_id})" if base_id else ""}</span></h1>
+            <h1>🗓️ Horário {ano_i} — versão #{versao_id}{f' <span style="color:#0f766e;">“{_e(_nome_versao(v))}”</span>' if _nome_versao(v) else ""} <span style="font-size:16px; color:var(--text-muted); font-weight:500;">· {ROTULO_TURNO_VERSAO.get(turno_v)}{f" (conectada à #{base_id})" if base_id else ""}</span></h1>
             <p class="subtitle">Gerado em {_ts_br(v["criada_em"])} em {v["tempo"] or "?"}s, {modo_txt}. Educação Digital — {_e(pares_txt) or "—"}.</p>
         </div>
         <div class="hg-nao-imprimir">
+            {msg_v}
+            {cartao_nome}
             <div style="display:flex; flex-wrap:wrap; gap:10px; margin-bottom:14px;">{cards}</div>
             {bloco_fora}
             <div style="display:flex; flex-wrap:wrap; align-items:center; margin-bottom:10px;">{abas}
@@ -4561,7 +4785,7 @@ def geracao_versao(request: Request, versao_id: int, ver: str = "turmas", msg: s
             </div>
         </div>
         {corpo}""")
-    return _pagina(request, f"Horário {ano_i} — versão {versao_id}", conteudo, "horarios-geracao")
+    return _pagina(request, f"Horário {ano_i} — versão {_rotulo_versao(v)}", conteudo, "horarios-geracao")
 
 
 @router.get("/horarios/geracao/versao/{versao_id}/exportar")
@@ -4686,8 +4910,8 @@ def horario_final(request: Request, ano: str = "", ver: str = "turmas", msg: str
             ii = _json.loads(vv["indicadores"] or "{}")
             pend = "sem pendências" if vv["modo"] == "estrito" else f'{ii.get("pendencias", "?")} pendência(s)'
             con = f' · conectada à #{vv["base_versao_id"]}' if vv["base_versao_id"] else ""
-            ops += (f'<option value="{vv["id"]}"{" selected" if atual == vv["id"] else ""}>#{vv["id"]} — '
-                    f'{ROTULO_TURNO_VERSAO.get(vv["turno"] or "mt")} — {pend}{con}</option>')
+            ops += (f'<option value="{vv["id"]}"{" selected" if atual == vv["id"] else ""}>{_e(_rotulo_versao(vv))} — '
+                    f'{ROTULO_TURNO_VERSAO.get(vv["turno"] or "mt")} — {pend}{con}{" · 🔒" if _versao_protegida(vv) else ""}</option>')
         return ops
     form = f"""
         <form method="post" action="/horarios/final?ano={ano_i}" class="card hg-nao-imprimir" style="padding:14px 16px; margin-bottom:14px;
