@@ -2699,7 +2699,8 @@ def config_viabilidade(request: Request, ano: str = ""):
         cargas = " · ".join(f"{a}º: {e['carga_ano'][a]}" for a in (6, 7, 8, 9) if e["carga_ano"][a])
         blocos_ed += f"""
             <div style="flex:1 1 380px;">
-                <h3 style="margin:0 0 4px; font-size:14px;">{NOME_TURNO[e["turno"]]} — professor: {_e(e["prof_nome"]) or '<span style="color:var(--red);">não definido</span>'}</h3>
+                <h3 style="margin:0 0 4px; font-size:14px;">{NOME_TURNO[e["turno"]]} — professor: {_e(e["prof_nome"]) or '<span style="color:var(--red);">não definido</span>'}
+                    {f'<button type="button" class="btn" style="padding:2px 8px; font-size:11px; margin-left:6px;" onclick="vbAbrir({e["prof"]})">✏️ Ajustar disponibilidade</button>' if e["prof"] else ""}</h3>
                 <p style="margin:0 0 6px; font-size:12px; color:var(--text-muted);">Blocos com Educação Digital por ano: {cargas or "nenhum"}</p>
                 <table style="width:100%; border-collapse:collapse; font-size:12px;">
                     <thead><tr style="background:var(--bg-subtle);"><th style="padding:6px 8px; text-align:left;">Divisão em pares</th>
@@ -2742,9 +2743,12 @@ def config_viabilidade(request: Request, ano: str = ""):
                 return '<span style="color:var(--text-muted);">—</span>'
             cor = "color:var(--red,#b91c1c); font-weight:700;" if blocos > cap else ""
             return f'<span style="{cor}">{blocos}</span> <span style="color:var(--text-muted); font-size:11px;">/ {cap}</span>'
-        linhas_p += f"""<tr style="border-top:1px solid var(--border); vertical-align:top;">
+        tem_erro = any(x[0] == "erro" for x in p["problemas"])
+        botao = (f'<button type="button" class="btn{" btn-primary" if tem_erro else ""}" style="padding:2px 8px; font-size:11px; margin-top:4px;" '
+                 f'onclick="vbAbrir({p["id"]})" title="Abrir o quadro de disponibilidade deste professor e corrigir aqui mesmo">✏️ Ajustar disponibilidade</button>')
+        linhas_p += f"""<tr id="vb-prof-{p["id"]}" style="border-top:1px solid var(--border); vertical-align:top;">
             <td style="padding:6px 8px; text-align:center; font-size:16px;">{status}</td>
-            <td style="padding:6px 8px;"><strong>{_e(p["nome"])}</strong><div style="font-size:11px; color:var(--text-muted);">{_e(p["area"])}</div></td>
+            <td style="padding:6px 8px;"><strong style="cursor:pointer;" onclick="vbAbrir({p["id"]})">{_e(p["nome"])}</strong><div style="font-size:11px; color:var(--text-muted);">{_e(p["area"])}</div>{botao}</td>
             <td style="padding:6px 8px; text-align:center; white-space:nowrap;">{cel(p["m"], p["dm"])}</td>
             <td style="padding:6px 8px; text-align:center; white-space:nowrap;">{cel(p["t"], p["dt"])}</td>
             <td style="padding:6px 8px; font-size:12px; max-width:320px;">{_e(resumo_aulas)}{lista_prob(p["problemas"])}</td>
@@ -2772,8 +2776,150 @@ def config_viabilidade(request: Request, ano: str = ""):
         </details>"""
 
     conteudo = (_cabecalho_config("🔎 Viabilidade", "Confere se a conta fecha antes de gerar. Não monta o horário — só aponta o que certamente impediria um horário de existir.",
-                                  "viabilidade", ano_i) + topo + card_turmas + card_ed + card_prof + card_sem)
+                                  "viabilidade", ano_i) + topo + card_turmas + card_ed + card_prof + card_sem
+                + _viabilidade_editor_html(an, ano_i))
     return _pagina(request, "Viabilidade do horário", conteudo, "horarios-config")
+
+
+def _viabilidade_editor_html(an: dict, ano: int) -> str:
+    """Janela para corrigir a disponibilidade direto da tela de Viabilidade (01/12/2026, pedido
+    de Felipe): mostra o que o professor precisa, o quadro de blocos editável (o mesmo do
+    painel do gerador) e confere AO VIVO, a cada clique, se a conta já fecha. Ao fechar
+    depois de salvar, a viabilidade é recalculada e a tela volta para o mesmo professor."""
+    import json as _js
+    dados = {}
+    for p in an["professores"]:
+        dados[p["id"]] = {"nome": p["nome"], "m": p["m"], "t": p["t"],
+                          "aulas": [[t, c, b, tu] for t, c, b, tu in p["aulas"]],
+                          "ed": p["ed"], "problemas": [txt for tipo, txt in p["problemas"] if tipo == "erro"]}
+    plan = bool(an["planejamento_no_horario"])
+    js_dados = _js.dumps(dados, ensure_ascii=False).replace("</", "<\\/")
+    return (_CSS_FORM + _CSS_PAINEL_DISP + """
+    <style>
+      .vb-need { display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:10px; margin-bottom:10px; }
+      .vb-box { border:1px solid var(--border, #e2e8f0); border-radius:8px; padding:8px 12px; font-size:13px; background:var(--bg-subtle, #f8fafc); }
+      .vb-box h4 { margin:0 0 4px; font-size:12px; text-transform:uppercase; letter-spacing:.4px; color:var(--text-muted); }
+      .vb-ok { color:#15803d; font-weight:700; } .vb-erro { color:#b91c1c; font-weight:700; }
+      #vb-status { font-size:14px; padding:8px 12px; border-radius:8px; margin-bottom:10px; }
+      tr.vb-alterado td { background:#f0fdf4; }
+      /* o CSS geral do sistema estica tabelas e pinta a linha sob o mouse — no quadro não */
+      #vb-corpo table.hd-grade { width:auto !important; border-collapse:separate !important; display:table !important; white-space:normal !important; }
+      #vb-corpo .hd-grade th, #vb-corpo .hd-grade td { border-bottom:none !important; padding:0 2px; background:transparent; text-transform:none; letter-spacing:0; }
+      #vb-corpo .hd-grade tr:hover td { background:transparent; }
+      #vb-corpo .hd-grade tr:hover td.hd-bl.v0 { background:transparent; }
+      #vb-corpo .hd-grade tr:hover td.hd-bl.v1, #vb-corpo .hd-grade td.hd-bl.v1 { background:#16a34a !important; }
+      #vb-corpo .hd-grade tr:hover td.hd-bl.v2, #vb-corpo .hd-grade td.hd-bl.v2 { background:#7c3aed !important; }
+      #vb-corpo .hp-prof .hd-mini .hd-bl { width:60px; height:30px; font-size:12px; }
+    </style>
+    <dialog id="vb-disp" class="hs-disp">
+        <div class="hs-cab" style="display:flex; justify-content:space-between; align-items:center; padding:12px 18px; border-bottom:1px solid var(--border, #e2e8f0);">
+            <strong id="vb-titulo">Disponibilidade</strong>
+            <button type="button" class="btn" onclick="vbFechar()">Fechar ✕</button></div>
+        <div style="padding:12px 18px;">
+            <div id="vb-status"></div>
+            <div class="vb-need" id="vb-need"></div>
+            <div id="vb-corpo">Carregando…</div>
+        </div>
+        <div class="hs-rodape"><button type="button" class="btn btn-primary" onclick="vbFechar()">✔ Fechar e recalcular a viabilidade</button>
+            <span class="hs-alterou" id="vb-alterou">✅ Disponibilidade salva — ao fechar, a viabilidade é recalculada.</span>
+            <span style="font-size:12px; color:var(--text-muted);">A resposta original do professor continua guardada (dá para restaurar no Painel de disponibilidade).</span></div>
+    </dialog>
+    <script>
+    var VB = __DADOS__, VB_PLAN = __PLAN__, VB_ANO = __ANO__, vbAtual = null, vbSalvou = false;
+    var VB_DIAS = ['seg','ter','qua','qui','sex'], VB_NOMEDIA = {seg:'seg', ter:'ter', qua:'qua', qui:'qui', sex:'sex'};
+    function vbEsc(t) { return String(t == null ? '' : t).replace(/[&<>"]/g, function (c) { return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]; }); }
+    function vbAbrir(pid) {
+      vbAtual = pid; var d = document.getElementById('vb-disp'), p = VB[pid] || {nome: 'Professor', m: 0, t: 0, aulas: [], ed: {m:0, t:0}, problemas: []};
+      document.getElementById('vb-titulo').textContent = 'Disponibilidade — ' + p.nome;
+      document.getElementById('vb-corpo').innerHTML = 'Carregando o quadro de disponibilidade…';
+      document.getElementById('vb-need').innerHTML = ''; document.getElementById('vb-status').innerHTML = '';
+      if (d.showModal) d.showModal(); else d.setAttribute('open', '');
+      fetch('/horarios/disponibilidade/quadro/' + pid + '?ano=' + VB_ANO, {credentials: 'same-origin'})
+        .then(function (r) { return r.text(); }).then(function (h) {
+          var corpo = document.getElementById('vb-corpo'); corpo.innerHTML = h;
+          corpo.querySelectorAll('form.hp-form').forEach(function (f) {
+            f.addEventListener('submit', function (ev) { ev.preventDefault(); vbSalvar(f); });
+            f.addEventListener('change', function () { f.closest('.hp-prof').classList.add('hp-mudou'); vbConfere(); });
+            f.addEventListener('click', function () { setTimeout(vbConfere, 0); });
+          });
+          vbConfere();
+        });
+    }
+    function vbGrade() {
+      // {turno: {dias: Set, blocos: n, tqq: bool}} a partir do quadro (0 vazio, 1 matrícula, 2 dupla)
+      var r = {m: {dias: {}, blocos: 0}, t: {dias: {}, blocos: 0}, tqq: false};
+      document.querySelectorAll('#vb-corpo input[name^="b_"]').forEach(function (i) {
+        var m = i.name.match(/^b_(seg|ter|qua|qui|sex)_(m|t)([123])$/); if (!m) return;
+        if (parseInt(i.value || '0', 10) > 0) {
+          r[m[2]].blocos++; r[m[2]].dias[m[1]] = true;
+          if (m[1] === 'ter' || m[1] === 'qua' || m[1] === 'qui') r.tqq = true;
+        }
+      });
+      return r;
+    }
+    function vbConfere() {
+      var p = VB[vbAtual]; if (!p) return;
+      var g = vbGrade(), erros = [], nomes = {m: 'Manhã', t: 'Tarde'};
+      var html = '';
+      ['m', 't'].forEach(function (k) {
+        if (!p[k] && !g[k].blocos) return;
+        var dias = Object.keys(g[k].dias).length, ok = g[k].blocos >= p[k];
+        if (!ok) erros.push(nomes[k] + ': faltam ' + (p[k] - g[k].blocos) + ' bloco(s) disponível(is).');
+        var itens = p.aulas.filter(function (a) { return a[3] === k; }).map(function (a) {
+          var okd = a[2] <= dias;
+          if (!okd && ok) erros.push(a[1] + ' na ' + a[0] + ' precisa de ' + a[2] + ' dias diferentes de ' + nomes[k].toLowerCase() + ' (tem ' + dias + ').');
+          return '<div>' + (okd ? '✅' : '❌') + ' ' + vbEsc(a[1]) + ' · ' + vbEsc(a[0]) + ' — ' + a[2] + ' bloco(s), 1 por dia</div>';
+        }).join('');
+        if (p.ed && p.ed[k]) itens += '<div>💻 Educação Digital — ' + p.ed[k] + ' bloco(s)</div>';
+        html += '<div class="vb-box"><h4>' + nomes[k] + '</h4>'
+              + '<div>Aulas: <strong>' + p[k] + '</strong> bloco(s) · marcados: <span class="' + (ok ? 'vb-ok' : 'vb-erro') + '">' + g[k].blocos + '</span> · em ' + dias + ' dia(s)</div>'
+              + '<div style="font-size:12px; margin-top:4px;">' + itens + '</div></div>';
+      });
+      if (VB_PLAN) {
+        var tot = p.m + p.t, cap = g.m.blocos + g.t.blocos;
+        var okp = (tot + 2 <= cap) && g.tqq;
+        if (tot <= cap && tot + 2 > cap) erros.push('Sem espaço para os 2 blocos de planejamento (precisa de ' + (tot + 2) + ' blocos marcados no total; tem ' + cap + ').');
+        if (!g.tqq) erros.push('Marque pelo menos um bloco na terça, quarta ou quinta (planejamento).');
+        html += '<div class="vb-box"><h4>Planejamento</h4><div>' + (okp ? '✅' : '❌') + ' 2 blocos de folga + algum bloco ter/qua/qui</div>'
+              + '<div style="font-size:12px;">Total marcado: ' + cap + ' · aulas + planejamento: ' + (tot + 2) + '</div></div>';
+      }
+      document.getElementById('vb-need').innerHTML = html;
+      var st = document.getElementById('vb-status');
+      if (erros.length) {
+        st.style.cssText = 'background:#fef2f2; color:#991b1b; border:1px solid #fca5a5;';
+        st.innerHTML = '❌ <strong>Ainda não fecha:</strong><ul style="margin:4px 0 0 18px;">' + erros.map(function (e) { return '<li>' + vbEsc(e) + '</li>'; }).join('') + '</ul>'
+                     + '<div style="font-size:12px; margin-top:4px;">Clique nos blocos do quadro (verde = disponível) e depois em 💾 Salvar.</div>';
+      } else {
+        st.style.cssText = 'background:#ecfdf5; color:#065f46; border:1px solid #6ee7b7;';
+        st.innerHTML = '✅ <strong>Com esta disponibilidade a conta deste professor fecha.</strong> ' +
+                       (document.querySelector('#vb-corpo .hp-prof.hp-mudou') ? 'Clique em <strong>💾 Salvar</strong> para gravar.' : '');
+      }
+    }
+    function vbSalvar(f) {
+      var msg = f.querySelector('.hp-msg'); msg.textContent = 'Salvando…';
+      fetch(f.action, {method: 'POST', body: new FormData(f), credentials: 'same-origin'})
+        .then(function (r) { return r.json(); }).then(function (j) {
+          msg.innerHTML = j.ok ? '✅ ' + j.mensagem : '❌ ' + j.mensagem;
+          if (j.ok) {
+            vbSalvou = true; f.closest('.hp-prof').classList.remove('hp-mudou'); f.closest('.hp-prof').classList.add('hp-salvo');
+            document.getElementById('vb-alterou').style.display = 'inline';
+            var tr = document.getElementById('vb-prof-' + vbAtual); if (tr) tr.classList.add('vb-alterado');
+            vbConfere();
+          }
+        }).catch(function () { msg.textContent = '❌ Não consegui salvar. Tente de novo.'; });
+    }
+    function vbFechar() {
+      var pend = document.querySelector('#vb-corpo .hp-prof.hp-mudou');
+      if (pend && !confirm('Há mudanças no quadro que NÃO foram salvas. Fechar mesmo assim?')) return;
+      document.getElementById('vb-disp').close();
+      if (vbSalvou) {
+        var q = new URLSearchParams(location.search); q.set('voltar', vbAtual + '-' + Date.now());
+        location.href = location.pathname + '?' + q.toString() + '#vb-prof-' + vbAtual;
+      }
+    }
+    document.getElementById('vb-disp').addEventListener('cancel', function (ev) { ev.preventDefault(); vbFechar(); });
+    (function () { var m = location.hash.match(/^#vb-prof-(\\d+)$/); if (m) { var tr = document.getElementById('vb-prof-' + m[1]); if (tr) { tr.classList.add('vb-alterado'); tr.scrollIntoView({block: 'center'}); } } })();
+    </script>""").replace("__DADOS__", js_dados).replace("__PLAN__", "true" if plan else "false").replace("__ANO__", str(int(ano)))
 
 
 # ==========================================
