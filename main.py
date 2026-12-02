@@ -9069,6 +9069,7 @@ def render_page(title: str, content: str, active: str = "", head_extra: str = ""
                 {nav_item("/minhas-aplicacoes", "minhas-aplicacoes", "📋", "Minhas aplicações")}
                 {nav_item("/painel-gestao", "painel-gestao", "🏛️", "Gestão de tarefas") if (professor and (professor.get("is_admin") or professor.get("is_gestor"))) else ""}
                 {nav_item("/cartoes-turma-errada", "cartoes-turma-errada", "🔧", "Cartões em turma errada") if (professor and (professor.get("is_admin") or professor.get("is_gestor"))) else ""}
+                {nav_item("/simulados/localizar-aluno", "simulados-localizar", "🔎", "Localizar aluno no simulado") if (professor and (professor.get("is_admin") or professor.get("is_gestor"))) else ""}
                 {nav_item("/escanear", "escanear", "📷", "Digitalizar")}
                 {nav_item("/simulados", "simulados", "📊", "Simulados")}
                 <div class="sidebar-section">Documento Norteador</div>
@@ -25017,6 +25018,319 @@ def _composicao_nota_aluno_dia(conn, sim_id: int, turma_id: int, aluno_id: int) 
     return composicao
 
 
+
+# ============ LOCALIZAR ALUNO NO SIMULADO (02/12/2026) ============
+# Felipe: "aluna fez o simulado e não aparece o resultado". O cartão é ligado ao aluno
+# pelo QR (aluno_id). Esta tela procura o aluno pelo nome e mostra, simulado por
+# simulado, se existe cartão gravado, em qual aplicação/turma e com quantos acertos —
+# e explica por que não aparece. Corrige os casos comuns:
+#   • cartão gravado em OUTRO cadastro (duplicado / remanejado / colega que faltou):
+#     "Passar este cartão para o aluno";
+#   • cartão lido na aplicação de outra turma: link para a correção de turma.
+
+def _loc_simulados_info(conn) -> list:
+    """[{sim, prova_id, aplic_ids, total}] de todos os simulados que já têm aplicação."""
+    saida = []
+    for s in conn.execute("SELECT * FROM simulados ORDER BY ano DESC, trimestre DESC, ano_escolaridade, dia, id").fetchall():
+        base = _relnotas_base_simulado(conn, s["id"])
+        if not base:
+            continue
+        prova_id, aplic_ids, total, _valor = base
+        saida.append({"sim": s, "prova_id": prova_id, "aplic_ids": aplic_ids, "total": total})
+    return saida
+
+
+def _loc_cartao_do_aluno(conn, info, aluno_id: int) -> Optional[dict]:
+    """Cartão do aluno no simulado (qualquer aplicação): aplicação, turma, respostas e acertos."""
+    ph = ",".join("?" * len(info["aplic_ids"]))
+    row = conn.execute(
+        f"""SELECT r.aplicacao_id, COUNT(DISTINCT r.questao_id) AS n_resp, MAX(r.respondida_em) AS quando,
+                   ap.turma_id AS apl_turma_id, t.nome AS apl_turma_nome
+            FROM respostas r JOIN aplicacoes ap ON ap.id = r.aplicacao_id LEFT JOIN turmas t ON t.id = ap.turma_id
+            WHERE r.aplicacao_id IN ({ph}) AND r.aluno_id = ?
+            GROUP BY r.aplicacao_id ORDER BY n_resp DESC LIMIT 1""", (*info["aplic_ids"], aluno_id)).fetchone()
+    if not row:
+        ent = conn.execute(
+            f"""SELECT e.aplicacao_id, e.finalizada_em AS quando, ap.turma_id AS apl_turma_id, t.nome AS apl_turma_nome
+                FROM entregas e JOIN aplicacoes ap ON ap.id = e.aplicacao_id LEFT JOIN turmas t ON t.id = ap.turma_id
+                WHERE e.aplicacao_id IN ({ph}) AND e.aluno_id = ? LIMIT 1""", (*info["aplic_ids"], aluno_id)).fetchone()
+        if not ent:
+            return None
+        return {"aplicacao_id": ent["aplicacao_id"], "n_resp": 0, "acertos": 0, "quando": ent["quando"],
+                "apl_turma_id": ent["apl_turma_id"], "apl_turma_nome": ent["apl_turma_nome"]}
+    acertos = conn.execute(
+        f"""SELECT COUNT(DISTINCT r.questao_id) AS c FROM respostas r
+            JOIN alternativas a ON a.questao_id = r.questao_id AND a.letra = r.alternativa_letra AND a.correta = 1
+            WHERE r.aplicacao_id IN ({ph}) AND r.aluno_id = ?""", (*info["aplic_ids"], aluno_id)).fetchone()["c"]
+    return {"aplicacao_id": row["aplicacao_id"], "n_resp": row["n_resp"], "acertos": acertos, "quando": row["quando"],
+            "apl_turma_id": row["apl_turma_id"], "apl_turma_nome": row["apl_turma_nome"]}
+
+
+def _loc_transferir_cartao(conn, info, origem_id: int, destino_id: int) -> str:
+    """Passa o cartão (respostas + entrega) do cadastro de origem para o de destino, neste
+    simulado, gravando na aplicação da turma do destino. Retorna '' ou a mensagem de erro."""
+    if origem_id == destino_id:
+        return "Origem e destino são o mesmo aluno."
+    destino = conn.execute("SELECT * FROM alunos WHERE id = ?", (destino_id,)).fetchone()
+    if not destino:
+        return "Aluno de destino não encontrado."
+    if _loc_cartao_do_aluno(conn, info, destino_id):
+        return f"{destino['nome']} já tem cartão neste simulado — nada foi alterado."
+    if not _loc_cartao_do_aluno(conn, info, origem_id):
+        return "O cadastro de origem não tem cartão neste simulado."
+    apl_dest = conn.execute("SELECT id FROM aplicacoes WHERE prova_id = ? AND turma_id = ? ORDER BY id DESC LIMIT 1",
+                            (info["prova_id"], destino["turma_id"])).fetchone()
+    ph = ",".join("?" * len(info["aplic_ids"]))
+    origens = [r["aplicacao_id"] for r in conn.execute(
+        f"""SELECT aplicacao_id FROM respostas WHERE aplicacao_id IN ({ph}) AND aluno_id = ?
+            UNION SELECT aplicacao_id FROM entregas WHERE aplicacao_id IN ({ph}) AND aluno_id = ?""",
+        (*info["aplic_ids"], origem_id, *info["aplic_ids"], origem_id)).fetchall()]
+    for ap in origens:
+        alvo = apl_dest["id"] if apl_dest else ap
+        conn.execute("UPDATE OR IGNORE respostas SET aluno_id = ?, aplicacao_id = ? WHERE aplicacao_id = ? AND aluno_id = ?",
+                     (destino_id, alvo, ap, origem_id))
+        conn.execute("UPDATE OR IGNORE entregas SET aluno_id = ?, aplicacao_id = ? WHERE aplicacao_id = ? AND aluno_id = ?",
+                     (destino_id, alvo, ap, origem_id))
+        # o que sobrou (repetido) no cadastro de origem sai
+        conn.execute("DELETE FROM respostas WHERE aplicacao_id = ? AND aluno_id = ?", (ap, origem_id))
+        conn.execute("DELETE FROM entregas WHERE aplicacao_id = ? AND aluno_id = ?", (ap, origem_id))
+    return ""
+
+
+def _loc_chave(nome) -> str:
+    """Para a busca: sem acento, minúsculo e sem letra dobrada (Emanuelle = Emanuele, Mattheus = Matheus)."""
+    return re.sub(r"(.)\1+", r"\1", re.sub(r"[^a-z0-9 ]", "", _nome_comparavel(nome)))
+
+
+def _loc_js(texto) -> str:
+    """Texto seguro dentro de confirm('...') num atributo HTML (troca o apóstrofo)."""
+    return html.escape(str(texto or "").replace("'", "’").replace(chr(92), " "))
+
+
+def _loc_situacao_aluno(a) -> str:
+    st = (a["status"] or "ativo")
+    marcas = []
+    if st != "ativo":
+        marcas.append(f'<span style="color:#b91c1c; font-weight:600;">{html.escape(st.capitalize())}</span>')
+    if a["remanejado"]:
+        marcas.append('<span style="color:#b45309; font-weight:600;">Remanejado(a)</span>')
+    if a["educacao_especial"]:
+        marcas.append('<span style="color:#7c3aed; font-weight:600;">AEE</span>')
+    return " · ".join(marcas) if marcas else '<span style="color:#15803d; font-weight:600;">Ativo(a)</span>'
+
+
+@app.get("/simulados/localizar-aluno", response_class=HTMLResponse)
+def simulado_localizar_aluno(request: Request, q: str = "", sim: str = "", msg: str = "", erro: str = ""):
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/simulados", status_code=303)
+    q = " ".join(str(q or "").split())[:80]
+    sim_filtro = int(sim) if str(sim).isdigit() else 0
+    conn = get_db()
+    try:
+        infos = _loc_simulados_info(conn)
+        if sim_filtro:
+            infos = [i for i in infos if i["sim"]["id"] == sim_filtro]
+        opts_sim = '<option value="">Todos os simulados</option>' + "".join(
+            f'<option value="{i["sim"]["id"]}"{" selected" if i["sim"]["id"] == sim_filtro else ""}>'
+            f'{html.escape(i["sim"]["nome"])} · {_ano_esc_label(i["sim"]["ano_escolaridade"] or 0)} · {i["sim"]["trimestre"]}º tri {i["sim"]["ano"]} · Dia {i["sim"]["dia"]:02d}</option>'
+            for i in _loc_simulados_info(conn))
+
+        resultado = ""
+        if len(q) >= 3:
+            termos = _loc_chave(q).split()
+            todos = conn.execute("""SELECT al.*, t.nome AS turma_nome, t.ano_letivo FROM alunos al
+                                    LEFT JOIN turmas t ON t.id = al.turma_id ORDER BY al.nome""").fetchall()
+            achados = [a for a in todos if all(tm in _loc_chave(a["nome"]) for tm in termos)][:15]
+            if not achados:
+                resultado = (f'<div class="card" style="padding:18px; color:#b91c1c;">Nenhum aluno com “{html.escape(q)}” no nome. '
+                             'Tente só uma parte (ex.: só o primeiro nome) — o nome pode estar escrito diferente no cadastro.</div>')
+            # cadastros com o MESMO nome (para apontar duplicados)
+            por_nome = {}
+            for a in todos:
+                por_nome.setdefault(_nome_comparavel(a["nome"]), []).append(a)
+
+            for a in achados:
+                irmaos = [x for x in por_nome.get(_nome_comparavel(a["nome"]), []) if x["id"] != a["id"]]
+                aviso_dup = ""
+                if irmaos:
+                    aviso_dup = ('<div class="tip" style="font-size:12px; margin:8px 0 0;">👥 Existe(m) outro(s) cadastro(s) com o <strong>mesmo nome</strong>: '
+                                 + ", ".join(f'#{x["id"]} ({html.escape(x["turma_nome"] or "sem turma")}, {html.escape(x["status"] or "ativo")})' for x in irmaos)
+                                 + '. Se o cartão estiver no outro cadastro, ele aparece abaixo com o botão para passar para este.</div>')
+                linhas = ""
+                for info in infos:
+                    s = info["sim"]
+                    apl_turma = conn.execute("SELECT id FROM aplicacoes WHERE prova_id = ? AND turma_id = ? ORDER BY id DESC LIMIT 1",
+                                             (info["prova_id"], a["turma_id"])).fetchone()
+                    cartao = _loc_cartao_do_aluno(conn, info, a["id"])
+                    if not cartao and not apl_turma and not sim_filtro:
+                        continue   # simulado que não é da turma dela e onde ela não tem cartão
+                    nome_sim = (f'<strong>{html.escape(s["nome"])}</strong><div style="font-size:11px; color:var(--text-muted);">'
+                                f'{_ano_esc_label(s["ano_escolaridade"] or 0)} · {s["trimestre"]}º tri {s["ano"]} · Dia {s["dia"]:02d}</div>')
+                    extra = ""
+                    if cartao:
+                        nota = round(cartao["acertos"] / info["total"], 2) if info["total"] else 0
+                        sit = (f'<span style="color:#15803d; font-weight:700;">✅ Cartão gravado</span> — {cartao["acertos"]} acerto(s) de {info["total"]} '
+                               f'({cartao["n_resp"]} resposta(s) lidas) · nota do dia <strong>{str(nota).replace(".", ",")}</strong>'
+                               f'<div style="font-size:11px; color:var(--text-muted);">lido em {html.escape(str(cartao["quando"] or "")[:16])} · '
+                               f'aplicação #{cartao["aplicacao_id"]} ({html.escape(cartao["apl_turma_nome"] or "")})</div>')
+                        if cartao["apl_turma_id"] != a["turma_id"]:
+                            sit += (f'<div style="font-size:12px; color:#b45309; margin-top:3px;">⚠️ Foi lido na aplicação de <strong>outra turma</strong>. '
+                                    f'O Relatório de Notas já conta, mas os painéis por turma mostram na turma errada. '
+                                    f'<a href="/aplicacoes/{cartao["aplicacao_id"]}/corrigir-turma">🔧 Corrigir a turma</a></div>')
+                        if (a["status"] or "ativo") != "ativo" or a["remanejado"] or a["educacao_especial"]:
+                            sit += '<div style="font-size:12px; color:var(--text-muted);">No relatório aparece com a marca (Rem./AEE/Transf.).</div>'
+                    else:
+                        # cartão num cadastro com o mesmo nome?
+                        no_irmao = [(x, _loc_cartao_do_aluno(conn, info, x["id"])) for x in irmaos]
+                        no_irmao = [(x, c) for x, c in no_irmao if c]
+                        sit = '<span style="color:#b91c1c; font-weight:700;">❌ Nenhum cartão gravado para este cadastro</span>'
+                        if (a["status"] or "ativo") != "ativo" or a["remanejado"] or a["educacao_especial"]:
+                            sit += ('<div style="font-size:12px; color:var(--text-muted);">Como está marcado(a) como transferido/remanejado/AEE e sem cartão, '
+                                    'não aparece no Relatório de Notas.</div>')
+                        else:
+                            usa = [i for i in _relnotas_ids_do_aluno(conn, a, a["turma_id"], _relnotas_alunos_resposta(conn, info["aplic_ids"]))
+                                   if i != a["id"]]
+                            if usa and any(x["id"] in usa for x, _c in no_irmao):
+                                sit += (f'<div style="font-size:12px; color:#15803d;">O Relatório de Notas já usa o cartão do outro cadastro #{usa[0]} (mesmo nome). '
+                                        'Passe para este cadastro para ficar certo também nos painéis por turma.</div>')
+                            else:
+                                sit += '<div style="font-size:12px; color:var(--text-muted);">No Relatório de Notas aparece com nota 0 e “(sem cartão)”.</div>'
+                        for x, c in no_irmao:
+                            sit += (f'<div style="margin-top:6px; padding:8px 10px; background:#fffbeb; border:1px solid #fcd34d; border-radius:6px; font-size:12px;">'
+                                    f'🔎 <strong>Achei o cartão no outro cadastro</strong> #{x["id"]} ({html.escape(x["turma_nome"] or "")}) — '
+                                    f'{c["acertos"]} acerto(s) de {info["total"]}.'
+                                    f'<form method="post" action="/simulados/localizar-aluno/transferir" style="display:inline; margin-left:6px;" '
+                                    f'onsubmit="return confirm(\'Passar o cartão do cadastro #{x["id"]} para o cadastro #{a["id"]} ({_loc_js(a["turma_nome"])}) neste simulado?\');">'
+                                    f'<input type="hidden" name="sim_id" value="{s["id"]}"><input type="hidden" name="origem" value="{x["id"]}">'
+                                    f'<input type="hidden" name="destino" value="{a["id"]}"><input type="hidden" name="q" value="{html.escape(q)}">'
+                                    f'<input type="hidden" name="sim" value="{sim_filtro or ""}">'
+                                    f'<button type="submit" class="btn btn-primary" style="padding:2px 10px; font-size:12px;">➡️ Passar para este cadastro</button></form></div>')
+                        # cartões lidos na aplicação da turma dela (para achar cartão trocado)
+                        if apl_turma:
+                            ph = ",".join("?" * len(info["aplic_ids"]))
+                            colegas = conn.execute(
+                                f"""SELECT DISTINCT al.id, al.nome, al.numero, al.status, al.turma_id, t.nome AS turma_nome
+                                    FROM alunos al LEFT JOIN turmas t ON t.id = al.turma_id
+                                    WHERE al.id != ? AND al.id IN (
+                                        SELECT aluno_id FROM respostas WHERE aplicacao_id = ?
+                                        UNION SELECT aluno_id FROM entregas WHERE aplicacao_id = ?)
+                                    ORDER BY al.numero IS NULL, al.numero, al.nome""",
+                                (a["id"], apl_turma["id"], apl_turma["id"])).fetchall()
+                            itens = ""
+                            for c in colegas:
+                                cc = _loc_cartao_do_aluno(conn, info, c["id"]) or {"acertos": 0, "n_resp": 0, "quando": ""}
+                                inativo = (c["status"] or "ativo") != "ativo"
+                                marca_c = ""
+                                if inativo:
+                                    marca_c += f' <span style="color:#b91c1c; font-size:11px;">({html.escape(c["status"] or "")})</span>'
+                                if c["turma_id"] != a["turma_id"]:
+                                    marca_c += f' <span style="color:#b45309; font-size:11px;">(turma {html.escape(c["turma_nome"] or "")})</span>'
+                                itens += (f'<tr style="border-top:1px solid var(--border);{" background:#fef2f2;" if inativo else ""}">'
+                                          f'<td style="padding:4px 6px;">{c["numero"] if c["numero"] is not None else "—"}</td>'
+                                          f'<td style="padding:4px 6px;">{html.escape(c["nome"])}{marca_c}</td>'
+                                          f'<td style="padding:4px 6px; text-align:center;">{cc["acertos"]}</td>'
+                                          f'<td style="padding:4px 6px; font-size:11px; color:var(--text-muted);">{html.escape(str(cc["quando"] or "")[:16])}</td>'
+                                          f'<td style="padding:4px 6px;"><form method="post" action="/simulados/localizar-aluno/transferir" style="margin:0;" '
+                                          f'onsubmit="return confirm(\'Tem certeza? O cartão que está em nome de {_loc_js(c["nome"])} passa a ser de {_loc_js(a["nome"])} neste simulado ({_loc_js(s["nome"])}). '
+                                          f'Use só se conferiu no cartão de papel que quem marcou foi {_loc_js(a["nome"])}.\');">'
+                                          f'<input type="hidden" name="sim_id" value="{s["id"]}"><input type="hidden" name="origem" value="{c["id"]}">'
+                                          f'<input type="hidden" name="destino" value="{a["id"]}"><input type="hidden" name="q" value="{html.escape(q)}">'
+                                          f'<input type="hidden" name="sim" value="{sim_filtro or ""}">'
+                                          f'<button type="submit" class="btn" style="padding:2px 8px; font-size:11px;">➡️ É dela/dele</button></form></td></tr>')
+                            if itens:
+                                extra = f"""
+                                <details style="margin-top:6px;"><summary style="cursor:pointer; font-size:12px; color:var(--accent);">
+                                    Ver os {len(colegas)} cartão(ões) lidos na turma {html.escape(a["turma_nome"] or "")} neste simulado (para achar cartão trocado)</summary>
+                                    <div style="font-size:12px; color:var(--text-muted); margin:6px 0;">Se o aluno marcou as respostas no cartão de um colega
+                                    (por exemplo, de quem faltou), o resultado ficou no nome do colega. Confira o cartão de papel e, se for o caso, clique em <strong>➡️ É dela/dele</strong>.
+                                    Em vermelho: cadastros que não estão ativos (cartão suspeito).</div>
+                                    <div style="overflow-x:auto;"><table style="width:100%; border-collapse:collapse; font-size:12px;">
+                                    <thead><tr style="background:var(--bg-subtle);"><th style="padding:4px 6px;">Nº</th><th style="padding:4px 6px; text-align:left;">Cartão em nome de</th>
+                                    <th style="padding:4px 6px;">Acertos</th><th style="padding:4px 6px; text-align:left;">Lido em</th><th></th></tr></thead>
+                                    <tbody>{itens}</tbody></table></div></details>"""
+                    linhas += (f'<tr style="border-top:1px solid var(--border); vertical-align:top;"><td style="padding:8px; min-width:180px;">{nome_sim}</td>'
+                               f'<td style="padding:8px;">{sit}{extra}</td></tr>')
+                if not linhas:
+                    linhas = ('<tr><td colspan="2" style="padding:10px; color:var(--text-muted);">Nenhum simulado aplicado na turma deste aluno'
+                              + (" com esse filtro" if sim_filtro else "") + '.</td></tr>')
+                resultado += f"""
+                <div class="card" style="padding:14px 16px; margin-bottom:14px;">
+                    <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:baseline;">
+                        <h2 style="margin:0; font-size:17px;">{html.escape(a["nome"])}</h2>
+                        <span style="font-size:13px; color:var(--text-muted);">#{a["id"]} · turma <strong>{html.escape(a["turma_nome"] or "—")}</strong>
+                        {f'({a["ano_letivo"]})' if a["ano_letivo"] else ""} · nº {a["numero"] if a["numero"] is not None else "—"} · {_loc_situacao_aluno(a)}</span>
+                    </div>
+                    {aviso_dup}
+                    <div style="overflow-x:auto; margin-top:10px;"><table style="width:100%; border-collapse:collapse; font-size:13px;">
+                        <thead><tr style="background:var(--bg-subtle);"><th style="padding:6px 8px; text-align:left;">Simulado</th>
+                        <th style="padding:6px 8px; text-align:left;">O que o sistema tem</th></tr></thead>
+                        <tbody>{linhas}</tbody></table></div>
+                </div>"""
+        elif q:
+            resultado = '<div class="card" style="padding:14px; color:var(--text-muted);">Digite pelo menos 3 letras do nome.</div>'
+    finally:
+        conn.close()
+
+    avisos = ""
+    if msg:
+        avisos += (f'<div style="background:#ecfdf5; color:#047857; border:1px solid #10b981; padding:10px 14px; border-radius:6px; margin-bottom:12px; '
+                   f'font-size:13px;">{html.escape(msg)}</div>')
+    if erro:
+        avisos += (f'<div style="background:#fef2f2; color:#b91c1c; border:1px solid #fca5a5; padding:10px 14px; border-radius:6px; margin-bottom:12px; '
+                   f'font-size:13px;">{html.escape(erro)}</div>')
+    content = f"""
+        <div class="page-header"><h1>🔎 Localizar aluno no simulado</h1>
+            <p class="subtitle">Digite o nome do aluno: o sistema mostra, simulado por simulado, se o cartão dele foi gravado, onde está e por que não aparece.</p></div>
+        {avisos}
+        <form method="get" class="card" style="padding:12px 14px; margin-bottom:14px; display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end;">
+            <label style="margin:0; flex:2 1 260px;">Nome do aluno (pode ser só uma parte, sem acento)
+                <input type="text" name="q" value="{html.escape(q)}" placeholder="Ex.: Emanuelle Flores" autofocus></label>
+            <label style="margin:0; flex:2 1 260px;">Simulado<select name="sim">{opts_sim}</select></label>
+            <button type="submit" class="btn btn-primary">🔎 Procurar</button>
+        </form>
+        {resultado}
+        <div class="tip" style="font-size:12px;">
+            <strong>Por que um aluno pode não ter cartão gravado?</strong><br>
+            1) <strong>O QR do cartão não foi reconhecido</strong> na digitalização (cartão amassado, foto cortada ou escura). Cartões com erro aparecem em cinza
+            na revisão e <strong>não são salvos</strong> → digitalize o cartão de novo em <a href="/escanear">📷 Digitalizar</a>.<br>
+            2) <strong>O aluno marcou no cartão de outro colega</strong> (ex.: entrou na turma depois da impressão e usou o cartão de quem faltou) → o resultado
+            ficou no nome do colega. Abra “Ver os cartões lidos na turma” e use <strong>➡️ É dela/dele</strong>.<br>
+            3) <strong>Cadastro duplicado ou remanejamento</strong> → o cartão ficou no outro cadastro; o sistema mostra e oferece passar para o cadastro certo.<br>
+            4) <strong>Cartão lido na turma errada</strong> → aparece aqui com o link 🔧 Corrigir a turma.
+        </div>"""
+    return HTMLResponse(render_page("Localizar aluno no simulado", content, active="simulados-localizar"))
+
+
+@app.post("/simulados/localizar-aluno/transferir")
+async def simulado_localizar_transferir(request: Request):
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/simulados", status_code=303)
+    form = await request.form()
+
+    def _int(nome):
+        v = str(form.get(nome) or "").strip()
+        return int(v) if v.isdigit() else 0
+    sim_id, origem, destino = _int("sim_id"), _int("origem"), _int("destino")
+    volta = {"q": str(form.get("q") or ""), "sim": str(form.get("sim") or "")}
+    conn = get_db()
+    try:
+        info = next((i for i in _loc_simulados_info(conn) if i["sim"]["id"] == sim_id), None)
+        erro = "Simulado não encontrado." if not info else _loc_transferir_cartao(conn, info, origem, destino)
+        if not erro:
+            nomes = {r["id"]: r["nome"] for r in conn.execute("SELECT id, nome FROM alunos WHERE id IN (?, ?)", (origem, destino)).fetchall()}
+            conn.commit()
+            volta["msg"] = (f"Cartão passado de {nomes.get(origem, origem)} para {nomes.get(destino, destino)} "
+                            f"no simulado {info['sim']['nome']} (Dia {info['sim']['dia']:02d}). Para desfazer, procure {nomes.get(origem, '')} "
+                            f"e passe o cartão de volta.")
+        else:
+            volta["erro"] = erro
+    finally:
+        conn.close()
+    return RedirectResponse("/simulados/localizar-aluno?" + urllib.parse.urlencode(volta), status_code=303)
+
+
 @app.get("/simulados/relatorio-notas/aluno", response_class=HTMLResponse)
 def relatorio_composicao_nota_aluno(par: str, turma_id: int, aluno_id: int):
     prof = _current_prof_ctx.get()
@@ -25220,6 +25534,7 @@ def gerar_relatorio_notas_simulado(par: str, turma_id: str, ponderado: int = 0):
                         f'Para organizar, use: {_links}.<div style="margin-top:6px;color:#7c2d12;">{_nomes}</div></div>')
 
     linhas = ""
+    pode_localizar = bool(prof.get("is_admin") or prof.get("is_gestor"))
     for aid in alunos_ids:
         d1 = notas1.get(aid)
         d2 = notas2.get(aid)
@@ -25227,8 +25542,15 @@ def gerar_relatorio_notas_simulado(par: str, turma_id: str, ponderado: int = 0):
         nome = html.escape(base["nome"] or "")
         if base.get("marca"):
             nome += f' <span style="font-size:10px;font-weight:700;color:#555;border:1px solid #999;border-radius:6px;padding:0 5px;">{base["marca"]}</span>'
-        if not ((d1 and d1.get("tem_cartao")) or (d2 and d2.get("tem_cartao"))):
-            nome += ' <span class="no-print" style="font-size:10px;color:#b91c1c;">(sem cartão)</span>'
+        tem1 = bool(d1 and d1.get("tem_cartao"))
+        tem2 = bool(d2 and d2.get("tem_cartao"))
+        falta_txt = "" if (tem1 and tem2) else "(sem cartão)" if not (tem1 or tem2) else "(sem cartão no Dia 01)" if not tem1 else "(sem cartão no Dia 02)"
+        if falta_txt:
+            if pode_localizar:
+                nome += (f' <a class="no-print" href="/simulados/localizar-aluno?{urllib.parse.urlencode({"q": base["nome"] or ""})}" '
+                         f'style="font-size:10px;color:#b91c1c;" title="Procurar onde está o cartão deste aluno">{falta_txt} 🔎</a>')
+            else:
+                nome += f' <span class="no-print" style="font-size:10px;color:#b91c1c;">{falta_txt}</span>'
 
         numero = base["numero"] if base["numero"] is not None else "—"
         nota1_bruta = d1["nota"] if d1 else 0
@@ -25401,7 +25723,7 @@ def listar_simulados(request: Request):
     if not cards:
         cards = '<div class="empty">Nenhum simulado encontrado.</div>'
 
-    btn_relatorio = '<a href="/simulados/relatorio-notas" class="btn">📄 Relatório de Notas</a><a href="/simulados/painel-global" class="btn" style="border-color:var(--accent); color:var(--accent);">🏫 Painel Global</a>' if is_admin else ""
+    btn_relatorio = '<a href="/simulados/relatorio-notas" class="btn">📄 Relatório de Notas</a><a href="/simulados/painel-global" class="btn" style="border-color:var(--accent); color:var(--accent);">🏫 Painel Global</a><a href="/simulados/localizar-aluno" class="btn">🔎 Localizar aluno</a>' if is_admin else ""
 
     content = f"""
         <div class="page-header" style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
