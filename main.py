@@ -2763,6 +2763,37 @@ def init_db():
         FOREIGN KEY (disciplina_id) REFERENCES disciplinas(id),
         FOREIGN KEY (professor_id) REFERENCES professores(id)
     )""")
+    # Resultado Final do ano (08/12/2026): nota da Recuperação Final, decisão do Conselho de
+    # Classe Final e total de aulas dadas (para a frequência; turma_id 0 = padrão da escola).
+    conn.execute("""CREATE TABLE IF NOT EXISTS boletim_recuperacao_final (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        aluno_id INTEGER NOT NULL,
+        disciplina_id INTEGER NOT NULL,
+        ano INTEGER NOT NULL,
+        nota REAL,
+        lancado_por INTEGER,
+        lancado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(aluno_id, disciplina_id, ano),
+        FOREIGN KEY (aluno_id) REFERENCES alunos(id) ON DELETE CASCADE
+    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS boletim_resultado_final (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        aluno_id INTEGER NOT NULL,
+        ano INTEGER NOT NULL,
+        decisao TEXT,
+        observacao TEXT,
+        decidido_por INTEGER,
+        decidido_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        UNIQUE(aluno_id, ano),
+        FOREIGN KEY (aluno_id) REFERENCES alunos(id) ON DELETE CASCADE
+    )""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS boletim_aulas_dadas (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        ano INTEGER NOT NULL,
+        turma_id INTEGER NOT NULL DEFAULT 0,
+        total_aulas INTEGER,
+        UNIQUE(ano, turma_id)
+    )""")
 
     conn.execute("""CREATE TABLE IF NOT EXISTS boletim_professor_turma (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -9078,7 +9109,7 @@ def render_page(title: str, content: str, active: str = "", head_extra: str = ""
                 {horarios.itens_menu(professor, nav_item)}
                 <div class="sidebar-section">Análises pedagógicas</div>
                 {nav_item("/boletim/analise", "boletim-analise", "📝", "Análise COC")}
-                {(nav_item("/boletim/dashboard", "boletim-dashboard", "📊", "Dashboard Pedagógico") + nav_item("/boletim/comparativo", "boletim-comparativo", "🔄", "Comparativo") + nav_item("/boletim/estudantes", "boletim-estudantes", "👥", "Mapa de notas") + nav_item("/boletim/soma-trimestres", "boletim-soma-trimestres", "➕", "Soma dos trimestres") + nav_item("/boletim/relatorio-geral", "boletim-relatorio-geral", "📄", "Relatório Geral") + nav_item("/boletim/relatorio-turma", "boletim-relatorio-turma", "📄", "Relatório por Turma")) if professor else ""}
+                {(nav_item("/boletim/dashboard", "boletim-dashboard", "📊", "Dashboard Pedagógico") + nav_item("/boletim/comparativo", "boletim-comparativo", "🔄", "Comparativo") + nav_item("/boletim/estudantes", "boletim-estudantes", "👥", "Mapa de notas") + nav_item("/boletim/soma-trimestres", "boletim-soma-trimestres", "➕", "Soma dos trimestres") + nav_item("/boletim/resultado-final", "boletim-resultado-final", "🎓", "Resultado Final") + nav_item("/boletim/relatorio-geral", "boletim-relatorio-geral", "📄", "Relatório Geral") + nav_item("/boletim/relatorio-turma", "boletim-relatorio-turma", "📄", "Relatório por Turma")) if professor else ""}
                 {nav_item("/boletim/produtividade", "boletim-produtividade", "📈", "Produtividade SME") if (professor and (professor.get("is_admin") or professor.get("is_gestor"))) else ""}
                 {('<div class="sidebar-section">Análise Simulado</div>' + nav_item("/analises-pedagogicas", "analises-pedagogicas", "📈", "Análise Pedagógica") + nav_item("/simulados/relatorio-notas", "simulados-relatorio-notas", "📄", "Relatório de Notas")) if professor else ""}
                 {secao_boletim}
@@ -9772,6 +9803,7 @@ def home(request: Request):
                 ("📝", "Lançar / corrigir notas", "/boletim/lancamento-manual", True),
                 ("👥", "Mapa de notas", "/boletim/estudantes", True),
                 ("➕", "Soma dos trimestres", "/boletim/soma-trimestres", True),
+                ("🎓", "Resultado Final", "/boletim/resultado-final", True),
                 ("🧾", "Gerar Boletim", "/boletim/boletim-individual", True),
                 ("📊", "Painel de lançamentos", "/boletim/painel-lancamentos", is_admin or is_gestor),
                 ("🔎", "Diagnóstico de notas", "/boletim/diagnostico-aluno", is_admin or is_gestor),
@@ -9951,7 +9983,7 @@ def home(request: Request):
     else:
         risco_html = ""
         for al in atencao_dados["risco"]:
-            discs_txt = ", ".join(f'{d["nome"]} ({d["media"]:.1f})' for d in al["disciplinas"])
+            discs_txt = ", ".join(f'{d["nome"]} ({_rf_fmt(d["media"])})' for d in al["disciplinas"])
             risco_html += (
                 f'<div style="padding:8px 0; border-bottom:1px solid var(--border);">'
                 f'<strong style="font-size:13px;">{al["nome"]}</strong> <span style="font-size:11px; color:var(--text-muted);">· {al["turma_nome"]}</span>'
@@ -9975,7 +10007,7 @@ def home(request: Request):
         atencao_html = f"""
         <div class="card" style="padding:16px;">
             <h2 style="margin:0 0 4px 0; font-size:14px; text-transform:uppercase; letter-spacing:1px; color:var(--text-muted);">⚠️ Alunos que precisam de atenção</h2>
-            <p style="font-size:11px; color:var(--text-muted); margin:0 0 12px 0;">Ano {atencao_dados["ano"]} · Risco de repetência = média (1º+2º tri.) abaixo de 5,0</p>
+            <p style="font-size:11px; color:var(--text-muted); margin:0 0 12px 0;">Ano {atencao_dados["ano"]} · Risco = média dos trimestres lançados abaixo de 5,0 (com o 3º tri: Recuperação Final)</p>
             <h3 style="font-size:12px; margin:10px 0 4px 0; color:var(--red);">Risco de repetência</h3>
             {risco_html}
             <h3 style="font-size:12px; margin:14px 0 4px 0; color:var(--orange);">Mais faltas</h3>
@@ -13502,6 +13534,13 @@ def diagnostico_nota_aluno(request: Request, q: str = "", aluno_id: int = 0):
     return HTMLResponse(render_page("Diagnóstico de notas", content, active="lancamento-manual"))
 
 
+def _trimestre_de_lancamento() -> int:
+    """Trimestre que costuma estar sendo lançado nesta época do ano (o lançamento acontece no fim
+    de cada trimestre: até junho → 1º; julho a setembro → 2º; outubro em diante → 3º)."""
+    m = date.today().month
+    return 1 if m <= 6 else 2 if m <= 9 else 3
+
+
 @app.get("/boletim/lancamento-manual", response_class=HTMLResponse)
 def lancamento_manual_lista(request: Request):
     """Lista as combinações turma+disciplina que o professor pode lançar nota/falta
@@ -13542,12 +13581,13 @@ def lancamento_manual_lista(request: Request):
     conn.close()
 
     linhas = ""
+    tri_atual = _trimestre_de_lancamento()
     for c in combos:
         extra_nome = f' <span style="color:var(--text-muted); font-size:12px;">— {c["professor_nome"]}</span>' if sou_gestao else ""
         linhas += f"""
-        <a href="/boletim/lancamento-manual/{c['turma_id']}/{c['disciplina_id']}?trimestre=2" class="painel-item painel-item-link">
+        <a href="/boletim/lancamento-manual/{c['turma_id']}/{c['disciplina_id']}?trimestre={tri_atual}" class="painel-item painel-item-link">
             <div class="painel-item-texto"><strong>{c["turma_nome"]}</strong> — {c["disciplina_nome"]}{extra_nome}</div>
-            <div class="painel-item-badge">Lançar 2º trim.</div>
+            <div class="painel-item-badge">Lançar {tri_atual}º trim.</div>
         </a>"""
     if not linhas:
         linhas = '<div class="empty" style="padding:14px;">Nenhuma turma/disciplina vinculada a você ainda. Fale com a gestão pra vincular no cadastro de professor×turma.</div>'
@@ -13563,7 +13603,7 @@ def lancamento_manual_lista(request: Request):
     </style>
     <div class="page-header">
         <h1>📝 Lançamento Manual — Nota Final e Faltas</h1>
-        <p class="subtitle">Enquanto o sistema da rede está fora do ar. Escolha a turma/disciplina pra lançar o 2º trimestre.</p>
+        <p class="subtitle">Escolha a turma/disciplina para lançar ou corrigir a nota do trimestre (dentro da tela dá para trocar o trimestre).</p>
     </div>
     {('<p><a href="/boletim/diagnostico-aluno" class="btn">🔎 Diagnóstico: por que a nota de um aluno aparece como —?</a></p>' if sou_gestao else '')}
     <div class="tip">Isso grava direto no Boletim do sistema — assim que você salvar, já atualiza os dashboards, o risco de repetência e o Conselho de Classe. Dá pra voltar aqui e corrigir quantas vezes precisar.</div>
@@ -13573,7 +13613,9 @@ def lancamento_manual_lista(request: Request):
 
 
 @app.get("/boletim/lancamento-manual/{turma_id}/{disciplina_id}", response_class=HTMLResponse)
-def lancamento_manual_form(request: Request, turma_id: int, disciplina_id: int, trimestre: int = 2, salvo: int = 0):
+def lancamento_manual_form(request: Request, turma_id: int, disciplina_id: int, trimestre: int = 0, salvo: int = 0):
+    if trimestre not in (1, 2, 3):
+        trimestre = _trimestre_de_lancamento()
     prof = get_current_professor(request)
     if not prof:
         return RedirectResponse("/login", status_code=303)
@@ -14650,37 +14692,44 @@ def _home_alunos_atencao(conn, prof):
 
 
 def _boletim_possiveis_repetentes(conn, ano, turma_id=None):
-    """Lista alunos com risco de repetência: QUALQUER disciplina com média (T1+T2)/2 < 5,0.
-    Só considera disciplinas com nota NUMÉRICA nos dois trimestres (Educação Digital é
-    descritiva e nunca entra; alunos 'PD'/parecer também ficam de fora dessa disciplina).
-    Retorna lista de dicts: {aluno_id, nome, turma_nome, disciplinas: [{nome, t1, t2, media}]},
-    ordenada por nome. (24/08/2026)"""
+    """Lista alunos em risco: QUALQUER disciplina com média dos trimestres já lançados abaixo
+    de 5,0, considerando a partir de 2 trimestres (1º+2º → média parcial; 1º+2º+3º → média
+    anual, que leva à Recuperação Final). Só disciplinas com nota NUMÉRICA (Educação Digital e
+    'PD' ficam de fora). Atualizado em 08/12/2026 para contar o 3º trimestre — antes era só
+    (T1+T2)/2. Retorna [{aluno_id, nome, turma_nome, disciplinas: [{nome, t1, t2, t3, media, n_tri}]}]."""
     where_turma = "AND a.turma_id = ?" if turma_id else ""
-    params = [ano, ano, ano] + ([turma_id] if turma_id else [])
-
+    params = [ano, ano] + ([turma_id] if turma_id else [])
     rows = conn.execute(f"""
         SELECT a.id AS aluno_id, a.nome AS aluno_nome, t.nome AS turma_nome, d.nome AS disciplina_nome,
-               m1.nota AS nota_t1, m2.nota AS nota_t2
+               bm.trimestre, bm.nota
         FROM alunos a
         JOIN turmas t ON t.id = a.turma_id AND t.ano_letivo = ?
-        JOIN boletim_medias m1 ON m1.aluno_id = a.id AND m1.trimestre = 1 AND m1.ano = ? AND m1.nota IS NOT NULL
-        JOIN boletim_medias m2 ON m2.aluno_id = a.id AND m2.trimestre = 2 AND m2.ano = ? AND m2.nota IS NOT NULL
-            AND m2.disciplina_id = m1.disciplina_id
-        JOIN disciplinas d ON d.id = m1.disciplina_id
+        JOIN boletim_medias bm ON bm.aluno_id = a.id AND bm.ano = ? AND bm.nota IS NOT NULL AND bm.trimestre IN (1, 2, 3)
+        JOIN disciplinas d ON d.id = bm.disciplina_id
         WHERE d.nome != 'Educação Digital' AND COALESCE(a.status,'ativo')='ativo' AND COALESCE(a.remanejado,0)=0 {where_turma}
         ORDER BY a.nome, d.nome
     """, params).fetchall()
-
-    por_aluno = {}
+    notas = {}
+    info = {}
     for r in rows:
-        media = (r["nota_t1"] + r["nota_t2"]) / 2
-        if media >= 5.0:
+        disc = _boletim_normalizar_disciplina(r["disciplina_nome"])
+        notas.setdefault((r["aluno_id"], disc), {})[r["trimestre"]] = r["nota"]
+        info[r["aluno_id"]] = (r["aluno_nome"], r["turma_nome"])
+    por_aluno = {}
+    for (aid, disc), tris in notas.items():
+        presentes = [t for t in (1, 2) if t in tris]
+        if len(presentes) < 2:
+            continue  # precisa ao menos do 1º e do 2º trimestre
+        usados = [t for t in (1, 2, 3) if t in tris]
+        soma = sum(tris[t] for t in usados)
+        if soma >= 5.0 * len(usados) - 1e-9:
             continue
-        chave = r["aluno_id"]
-        if chave not in por_aluno:
-            por_aluno[chave] = {"aluno_id": r["aluno_id"], "nome": r["aluno_nome"], "turma_nome": r["turma_nome"], "disciplinas": []}
-        por_aluno[chave]["disciplinas"].append({"nome": r["disciplina_nome"], "t1": r["nota_t1"], "t2": r["nota_t2"], "media": round(media, 1)})
-
+        nome, turma_nome = info[aid]
+        por_aluno.setdefault(aid, {"aluno_id": aid, "nome": nome, "turma_nome": turma_nome, "disciplinas": []})
+        por_aluno[aid]["disciplinas"].append({"nome": disc, "t1": tris.get(1), "t2": tris.get(2), "t3": tris.get(3),
+                                              "media": math.floor(soma / len(usados) * 10 + 1e-6) / 10, "n_tri": len(usados)})
+    for a in por_aluno.values():
+        a["disciplinas"].sort(key=lambda d: d["nome"])
     return sorted(por_aluno.values(), key=lambda x: x["nome"])
 
 
@@ -15010,20 +15059,20 @@ def boletim_dashboard(request: Request, trimestre: Optional[int] = None, ano: Op
     <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:16px; margin-bottom:18px;">
         <div class="card">
             <h3 style="margin-top:0;">🚫 10 Mais Faltosos</h3>
-            <p style="font-size:11px; color:var(--text-muted); margin-top:-6px;">Soma de faltas do 1º + 2º trimestre de {ano}</p>
+            <p style="font-size:11px; color:var(--text-muted); margin-top:-6px;">Soma de faltas do 1º ao 3º trimestre de {ano}</p>
             {mais_faltosos_html}
         </div>
         <div class="card">
             <h3 style="margin-top:0;">✅ 10 Mais Frequentes</h3>
-            <p style="font-size:11px; color:var(--text-muted); margin-top:-6px;">Soma de faltas do 1º + 2º trimestre de {ano}</p>
+            <p style="font-size:11px; color:var(--text-muted); margin-top:-6px;">Soma de faltas do 1º ao 3º trimestre de {ano}</p>
             {mais_frequentes_html}
         </div>
     </div>"""
 
-    # --- Possíveis repetentes: qualquer disciplina com média (T1+T2)/2 < 5,0 ---
-    # Só faz sentido ver isso a partir do 2º trimestre (24/08/2026).
+    # --- Possíveis repetentes: qualquer disciplina com média dos trimestres lançados < 5,0 ---
+    # Só faz sentido ver isso a partir do 2º trimestre (24/08/2026; 3º tri incluído em 08/12/2026).
     repetentes_html = ""
-    if trimestre == 2:
+    if trimestre >= 2:
         conn2 = get_db()
         repetentes = _boletim_possiveis_repetentes(conn2, ano, turma_id=turma_id)
         conn2.close()
@@ -15032,7 +15081,7 @@ def boletim_dashboard(request: Request, trimestre: Optional[int] = None, ano: Op
             for r in repetentes:
                 discs_html = "".join(
                     f'<span class="badge" style="background:var(--red-bg); color:var(--red); margin-right:4px;" '
-                    f'title="T1: {d["t1"]:.1f} · T2: {d["t2"]:.1f}">{d["nome"]} ({d["media"]:.1f})</span>'
+                    f'title="T1: {d["t1"]:.1f} · T2: {d["t2"]:.1f}{(" · T3: " + format(d["t3"], ".1f")) if d["t3"] is not None else ""}">{d["nome"]} ({_rf_fmt(d["media"])})</span>'
                     for d in r["disciplinas"]
                 )
                 linhas_rep += f"""<tr>
@@ -15045,7 +15094,7 @@ def boletim_dashboard(request: Request, trimestre: Optional[int] = None, ano: Op
                 <div style="padding:14px 16px; border-bottom:1px solid var(--border); font-weight:700; font-size:14px; color:var(--red);">
                     ⚠️ Possíveis Repetentes — {len(repetentes)} aluno(s)
                     <span style="font-weight:400; font-size:12px; color:var(--text-muted); display:block; margin-top:2px;">
-                        Média (1º + 2º trimestre) ÷ 2 abaixo de 5,0 em pelo menos uma disciplina
+                        Média dos trimestres já lançados abaixo de 5,0 em pelo menos uma disciplina (com o 3º trimestre = média anual → Recuperação Final). <a href="/boletim/resultado-final{('?turma_id=' + str(turma_id)) if turma_id else ''}">🎓 Ver Resultado Final</a>
                     </span>
                 </div>
                 <table style="width:100%; border-collapse:collapse; font-size:13px;">
@@ -15061,7 +15110,7 @@ def boletim_dashboard(request: Request, trimestre: Optional[int] = None, ano: Op
             repetentes_html = """
             <div class="card" style="margin-bottom:18px; padding:14px 16px; border-color:var(--green);">
                 <strong style="color:var(--green);">✅ Nenhum possível repetente</strong>
-                <span style="font-size:12px; color:var(--text-muted);"> — nenhum aluno com média (T1+T2)/2 abaixo de 5,0 em alguma disciplina, considerando os dados já importados.</span>
+                <span style="font-size:12px; color:var(--text-muted);"> — nenhum aluno com média dos trimestres lançados abaixo de 5,0 em alguma disciplina, considerando os dados já importados.</span>
             </div>"""
 
     # --- distribuição SAEB por disciplina (Português e Matemática) ---
@@ -15159,7 +15208,7 @@ def boletim_dashboard(request: Request, trimestre: Optional[int] = None, ano: Op
     alertas_html = "".join(
         f'<div style="background:var(--card); border:1px solid var(--border); border-radius:8px; padding:10px 12px;">'
         f'<div style="font-weight:600; font-size:13px;">{e["nome"]}</div>'
-        f'<div style="font-size:11px; color:var(--text-muted); margin-bottom:6px;">{e["turma"]} · Média: {f"{e['media']:.1f}" if e["media"] is not None else "—"}</div>'
+        f'<div style="font-size:11px; color:var(--text-muted); margin-bottom:6px;">{e["turma"]} · Média: {_rf_fmt(e["media"])}</div>'
         f'<div style="display:flex; flex-wrap:wrap; gap:4px;">{"".join(motivos)}</div>'
         f'</div>'
         for e, motivos in alertas_alunos[:60]
@@ -15542,7 +15591,7 @@ def _boletim_turma_medias_disciplina(dados_turma):
 
 
 def _boletim_ranking_frequencia(conn, ano, turma_id=None):
-    """Ranking de frequência somando faltas do 1º e 2º trimestre juntos (todas as
+    """Ranking de frequência somando faltas do 1º, 2º e 3º trimestre juntos (todas as
     disciplinas), independente do trimestre selecionado no filtro do Dashboard — usado
     nos rankings de 10 Mais Faltosos / 10 Mais Frequentes (12/09/2026, a pedido de
     Felipe, reproduzindo uma visualização que existia no Dashboard antigo). Alunos sem
@@ -15552,7 +15601,7 @@ def _boletim_ranking_frequencia(conn, ano, turma_id=None):
         SELECT a.id, a.nome, t.nome AS turma_nome, COALESCE(SUM(bf.faltas), 0) AS total_faltas
         FROM alunos a
         JOIN turmas t ON t.id = a.turma_id
-        LEFT JOIN boletim_faltas bf ON bf.aluno_id = a.id AND bf.trimestre IN (1, 2) AND bf.ano = ?
+        LEFT JOIN boletim_faltas bf ON bf.aluno_id = a.id AND bf.trimestre IN (1, 2, 3) AND bf.ano = ?
         WHERE t.ano_letivo = ? AND a.status = 'ativo'
     """
     params = [ano, ano]
@@ -15986,7 +16035,7 @@ def gerar_boletim_individual(ano: int, turma_id: str, aluno_id: Optional[str] = 
                 if valor_trim is None:
                     colunas_trim_html += '<td style="padding:6px 8px; border-bottom:1px solid #eee; text-align:center; color:#bbb;">—</td>'
                 elif valor_trim[0] is not None:
-                    colunas_trim_html += f'<td style="padding:6px 8px; border-bottom:1px solid #eee; text-align:center;">{valor_trim[0]:.1f}</td>'
+                    colunas_trim_html += f'<td style="padding:6px 8px; border-bottom:1px solid #eee; text-align:center;">{_rf_fmt(valor_trim[0])}</td>'
                 else:
                     colunas_trim_html += f'<td style="padding:6px 8px; border-bottom:1px solid #eee; text-align:center;">{valor_trim[1] or "—"}</td>'
 
@@ -15994,12 +16043,12 @@ def gerar_boletim_individual(ano: int, turma_id: str, aluno_id: Optional[str] = 
                 media_disc = e["medias_finais"].get(disc)
                 nivel = _boletim_saeb_nivel(media_disc)
                 nivel_html = f'<span style="color:{nivel["color"]}; font-weight:600;">{nivel["label"]}</span>' if nivel else "—"
-                nota_str = f"{media_disc:.1f}" if media_disc is not None else "—"
+                nota_str = _rf_fmt(media_disc) if media_disc is not None else "—"
 
                 if 1 in trims and 2 in trims and trims[1][0] is not None and trims[2][0] is not None:
-                    media_t1t2 = (trims[1][0] + trims[2][0]) / 2
-                    if media_t1t2 < 5.0:
-                        disciplinas_risco.append((disc, media_t1t2))
+                    usados = [trims[t][0] for t in (1, 2, 3) if t in trims and trims[t][0] is not None]
+                    if sum(usados) < 5.0 * len(usados) - 1e-9:
+                        disciplinas_risco.append((disc, sum(usados) / len(usados), len(usados)))
             else:
                 # Educação Digital: categórica (PS/PA/PI) ou PD — pega o valor mais recente
                 nota_texto_disc = None
@@ -16022,11 +16071,12 @@ def gerar_boletim_individual(ano: int, turma_id: str, aluno_id: Optional[str] = 
 
         alerta_repetente_html = ""
         if disciplinas_risco:
-            itens_risco = ", ".join(f'{disc} ({media:.1f})' for disc, media in disciplinas_risco)
+            itens_risco = ", ".join(f'{disc} ({_rf_fmt(media)})' for disc, media, _n in disciplinas_risco)
+            anual = all(n == 3 for _d, _m, n in disciplinas_risco)
             alerta_repetente_html = f"""
             <div style="background:#fee2e2; border:1px solid #dc2626; border-radius:6px; padding:5px 10px; margin-bottom:8px; font-size:11px;">
-                <strong style="color:#dc2626;">⚠ Possível repetente</strong>
-                <span style="color:#7f1d1d;"> — média 1º+2º tri. abaixo de 5,0: {itens_risco}</span>
+                <strong style="color:#dc2626;">{"⚠ Recuperação Final" if anual else "⚠ Atenção: média abaixo de 5,0"}</strong>
+                <span style="color:#7f1d1d;"> — {"média anual" if anual else "média dos trimestres lançados"} abaixo de 5,0: {itens_risco}</span>
             </div>"""
 
         # Comparativo Aluno × Turma (só disciplinas numéricas) — em grid de 2 colunas
@@ -16049,7 +16099,7 @@ def gerar_boletim_individual(ano: int, turma_id: str, aluno_id: Optional[str] = 
                     <div style="flex:1; background:#eee; border-radius:3px; height:7px; position:relative;">
                         <div style="width:{pct_aluno}%; background:#2563eb; height:100%; border-radius:3px;"></div>
                     </div>
-                    <span style="font-size:9px; width:22px; text-align:right;">{nota_aluno:.1f}</span>
+                    <span style="font-size:9px; width:22px; text-align:right;">{_rf_fmt(nota_aluno)}</span>
                 </div>
                 <div style="display:flex; align-items:center; gap:4px;">
                     <span style="font-size:9px; width:32px; color:#555;">Turma</span>
@@ -16068,7 +16118,7 @@ def gerar_boletim_individual(ano: int, turma_id: str, aluno_id: Optional[str] = 
         emoji = BOLETIM_EMOJI_EMOCIONAL.get(e["emocional"], "❔")
         label_emo = BOLETIM_LABEL_EMOCIONAL.get(e["emocional"], "Não informado")
 
-        media_geral_str = f'{e["media_geral"]:.1f}' if e["media_geral"] is not None else "—"
+        media_geral_str = _rf_fmt(e["media_geral"]) if e["media_geral"] is not None else "—"
 
         quebra = "page-break-after: always;" if i < len(dados_turma) - 1 else ""
         paginas_html += f"""
@@ -16208,11 +16258,11 @@ def boletim_relatorio_turma(ano: Optional[int] = None, turma_id: Optional[str] =
                     celulas_trim += f'<td style="text-align:center;">{nota_texto}</td>'
                 elif nota is not None:
                     cor = "color:#dc2626; font-weight:600;" if nota < 5 else ""
-                    celulas_trim += f'<td style="text-align:center; {cor}">{nota:.1f}</td>'
+                    celulas_trim += f'<td style="text-align:center; {cor}">{_rf_fmt(nota)}</td>'
                 else:
                     celulas_trim += '<td style="text-align:center; color:#bbb;">—</td>'
             media_disc = e["medias_finais"].get(d)
-            media_disc_str = f'{media_disc:.1f}' if media_disc is not None else "—"
+            media_disc_str = _rf_fmt(media_disc) if media_disc is not None else "—"
             linhas_disc += f"""<tr>
                 <td style="padding:5px 8px;">{d}</td>
                 {celulas_trim}
@@ -16221,7 +16271,7 @@ def boletim_relatorio_turma(ano: Optional[int] = None, turma_id: Optional[str] =
 
         saeb = e["saeb_geral"]
         saeb_html = f'<span style="background:{saeb["color"]}22; color:{saeb["color"]}; padding:2px 8px; border-radius:4px; font-weight:600;">{saeb["label"]}</span>' if saeb else "—"
-        media_geral_str = f'{e["media_geral"]:.1f}' if e["media_geral"] is not None else "—"
+        media_geral_str = _rf_fmt(e["media_geral"]) if e["media_geral"] is not None else "—"
 
         faltas_cols = "".join(
             f'<span style="margin-right:14px;"><strong>{t}º Tri:</strong> {e["faltas_por_trim"].get(t, "—")}</span>'
@@ -16350,13 +16400,13 @@ def boletim_estudantes(request: Request, trimestre: Optional[int] = None, ano: O
                 celulas += f'<td style="padding:6px; text-align:center;">{vt}</td>'
             elif v is not None:
                 cor = "color:var(--red); font-weight:600;" if v < 5 else ""
-                celulas += f'<td style="padding:6px; text-align:center; {cor}">{v:.1f}</td>'
+                celulas += f'<td style="padding:6px; text-align:center; {cor}">{_rf_fmt(v)}</td>'
             else:
                 celulas += '<td style="padding:6px; text-align:center; color:var(--text-muted);">—</td>'
         saeb = e["saeb"]
         saeb_html = f'<span class="badge" style="background:{saeb["color"]}22; color:{saeb["color"]};">{saeb["label"]}</span>' if saeb else "—"
         emoji_emo = BOLETIM_EMOJI_EMOCIONAL.get(e["emocional"], "—")
-        media_str = f'{e["media"]:.1f}' if e["media"] is not None else "—"
+        media_str = _rf_fmt(e["media"]) if e["media"] is not None else "—"
         marcas = []
         if e["risco_retencao"]:
             marcas.append('⚠️')
@@ -16425,7 +16475,12 @@ def _soma_tri_calcular(dados, alvo_f, disciplinas):
     soma_alvo = alvo_f * 3
 
     def fmt(v):
-        return f"{v:.1f}"
+        # a rede não arredonda (08/12/2026): 1 casa decimal cortada — 4,16 → 4,1
+        return _rf_fmt_nota(v)
+
+    def fmt_cima(v):
+        # pontos que faltam: para cima em 1 casa, senão o aluno tiraria o mostrado e não chegaria
+        return _rf_fmt_nota(math.ceil(v * 10 - 1e-6) / 10)
 
     def nome_tri_restantes(faltam):
         return " e ".join(f"{t}º" for t in faltam) + (" tri" if len(faltam) == 1 else " tris")
@@ -16456,20 +16511,20 @@ def _soma_tri_calcular(dados, alvo_f, disciplinas):
             lin["soma"] = fmt(soma)
             if falta <= 1e-9:
                 n_ok += 1
-                lin.update(situ=("Média anual " + fmt(soma / 3) + " — atingiu") if not faltam else "Já atingiu a média anual", nivel="ok")
+                lin.update(situ=("Média anual " + _rf_fmt(soma / 3) + " — atingiu") if not faltam else "Já atingiu a média anual", nivel="ok")
             elif not faltam:
                 n_falta += 1
-                lin.update(situ=f"Média anual {fmt(soma / 3)} — faltaram {fmt(falta)} ponto(s)", nivel="vermelho")
+                lin.update(situ=f"Média anual {_rf_fmt(soma / 3)} — faltaram {fmt_cima(falta)} ponto(s)" + (f" → Recuperação Final (precisa de {_rf_fmt(_rf_precisa(soma))})" if abs(alvo_f - 5) < 1e-9 else ""), nivel="vermelho")
             else:
                 n_falta += 1
                 por_tri = falta / len(faltam)
                 if por_tri > 10:
-                    lin.update(situ=f"Não alcança, nem com 10 no {nome_tri_restantes(faltam)} (faltam {fmt(falta)} pontos)", nivel="vermelho")
+                    lin.update(situ=f"Não alcança, nem com 10 no {nome_tri_restantes(faltam)} (faltam {fmt_cima(falta)} pontos)", nivel="vermelho")
                 elif len(faltam) == 1:
-                    lin.update(situ=f"Precisa de {fmt(falta)} no {nome_tri_restantes(faltam)}",
+                    lin.update(situ=f"Precisa de {fmt_cima(falta)} no {nome_tri_restantes(faltam)}",
                                nivel="laranja" if por_tri >= 7 else "amarelo")
                 else:
-                    lin.update(situ=f"Faltam {fmt(falta)} pontos: {fmt(por_tri)} em cada um dos {nome_tri_restantes(faltam)}",
+                    lin.update(situ=f"Faltam {fmt_cima(falta)} pontos: {fmt_cima(por_tri)} em cada um dos {nome_tri_restantes(faltam)}",
                                nivel="laranja" if por_tri >= 7 else "amarelo")
             linhas.append(lin)
         if linhas and (n_sem < len(linhas) or len(disciplinas) == 1):
@@ -16618,11 +16673,621 @@ def boletim_soma_trimestres(request: Request, ano: Optional[int] = None, turma_i
         <button type="submit" class="btn">Atualizar</button>
         <a class="btn btn-primary" href="{url_imp}" target="_blank">🖨️ Versão para impressão</a>
         <a class="btn" href="/boletim/estudantes">← Mapa de notas</a>
+        <a class="btn" href="/boletim/resultado-final?ano={ano}&turma_id={turma_id or ''}">🎓 Resultado Final</a>
       </div>
     </form>
     <div class="sm-cards">{cards}</div>
     {blocos}"""
     return HTMLResponse(render_page("Soma dos trimestres", content, active="boletim-soma-trimestres"))
+
+
+
+# ============ RESULTADO FINAL DO ANO (08/12/2026) ============
+# Regras confirmadas por Felipe (08/12/2026):
+#  • Média anual = (1º + 2º + 3º trimestre) ÷ 3 — NUNCA arredondada. Mínimo 5,0.
+#  • Recuperação Final (RF): prova valendo 10,0. Média final = (média anual + RF) ÷ 2, precisa
+#    chegar a 5,0 — ou seja, o aluno precisa tirar na RF a diferença "10 − média anual".
+#  • Frequência mínima: 70% das aulas do ano.
+#  • Retenção só acontece no Conselho de Classe Final, depois do resultado da RF.
+#  • AEE e parecer descritivo (PD): fora do cálculo.
+# As contas usam a SOMA dos trimestres (soma ≥ 15) para não depender de arredondamento de
+# ponto flutuante; na tela os números são TRUNCADOS (4,99 nunca vira 5,0).
+
+RF_MEDIA_MIN = 5.0
+RF_FREQ_MIN = 70.0
+RF_AULAS_PADRAO = 1000  # sugestão inicial (200 dias × 5 aulas) — a gestão confere e ajusta
+
+RF_RESULTADOS = {
+    "aprovado": ("✅ Aprovado", "#15803d", "#dcfce7"),
+    "aprovado_rf": ("✅ Aprovado após Recuperação", "#15803d", "#dcfce7"),
+    "aprovado_conselho": ("✅ Aprovado pelo Conselho", "#15803d", "#dcfce7"),
+    "recuperacao": ("📝 Recuperação Final", "#b45309", "#fef3c7"),
+    "conselho": ("⚖️ Conselho de Classe Final", "#7c3aed", "#ede9fe"),
+    "retido": ("❌ Retido", "#b91c1c", "#fee2e2"),
+    "incompleto": ("⏳ Notas incompletas", "#475569", "#f1f5f9"),
+    "fora": ("Fora do cálculo (AEE/PD)", "#64748b", "#f8fafc"),
+}
+RF_ORDEM_RESUMO = ["aprovado", "aprovado_rf", "recuperacao", "conselho", "aprovado_conselho", "retido", "incompleto", "fora"]
+
+
+def _rf_trunc(v, casas=1):
+    """Corta (não arredonda), como a rede faz: 5,84 → 5,8 · 4,16 → 4,1 · 9,99 → 9,9."""
+    f = 10 ** casas
+    return math.floor(v * f + 1e-6) / f
+
+
+def _rf_decimos(v) -> int:
+    """Nota em décimos inteiros, cortada: 5,84 → 58. As contas do resultado final são feitas
+    em décimos inteiros para não haver nenhum arredondamento escondido."""
+    return int(math.floor(v * 10 + 1e-6))
+
+
+def _rf_fmt(v, casas=1):
+    if v is None:
+        return "—"
+    return f"{_rf_trunc(v, casas):.{casas}f}".replace(".", ",")
+
+
+def _rf_fmt_nota(v):
+    """Nota com 1 casa decimal, cortada (padrão da rede)."""
+    return _rf_fmt(v, 1)
+
+
+def _rf_media_anual_decimos(soma) -> int:
+    """Média anual em décimos, cortada: (soma dos 3 trimestres) ÷ 3 → 12,5 ÷ 3 = 4,166… → 41 (4,1)."""
+    return int(round(soma * 10)) // 3
+
+
+def _rf_precisa(soma):
+    """Nota mínima na RF = 10 − média anual (oficial, já cortada). Ex.: média 4,1 → precisa 5,9."""
+    return (100 - _rf_media_anual_decimos(soma)) / 10
+
+
+def _rf_disc_id(conn, nome):
+    row = conn.execute("SELECT id FROM disciplinas WHERE nome = ?", (nome,)).fetchone()
+    if row:
+        return row["id"]
+    return conn.execute("INSERT INTO disciplinas (nome) VALUES (?)", (nome,)).lastrowid
+
+
+def _rf_aulas_dadas(conn, ano, turma_id):
+    """(total de aulas da turma, total padrão da escola, veio_da_turma)."""
+    padrao = conn.execute("SELECT total_aulas FROM boletim_aulas_dadas WHERE ano = ? AND turma_id = 0", (ano,)).fetchone()
+    padrao = padrao["total_aulas"] if padrao and padrao["total_aulas"] else None
+    da_turma = conn.execute("SELECT total_aulas FROM boletim_aulas_dadas WHERE ano = ? AND turma_id = ?", (ano, turma_id)).fetchone()
+    if da_turma and da_turma["total_aulas"]:
+        return da_turma["total_aulas"], padrao, True
+    return padrao, padrao, False
+
+
+def _rf_calcular_turma(conn, ano, turma_id):
+    """Calcula o resultado final de cada aluno ATIVO da turma. Retorna
+    {"alunos": [...], "disciplinas": [...], "aulas": int|None, "aulas_padrao", "aulas_da_turma"}."""
+    dados = _boletim_dados_turma_multitrimestre(conn, ano, turma_id, somente_ativos=True)
+    ids = [e["id"] for e in dados]
+    aee = set()
+    if ids:
+        ph = ",".join("?" * len(ids))
+        aee = {r["id"] for r in conn.execute(f"SELECT id FROM alunos WHERE id IN ({ph}) AND COALESCE(educacao_especial,0)=1", ids)}
+
+    # disciplinas que a turma de fato tem (alguém com nota em algum trimestre)
+    oferecidas = [d for d in BOLETIM_DISC_NUMERICAS
+                  if any(t_v for e in dados for t_v in e["notas"].get(d, {}).values() if t_v[0] is not None or t_v[1])]
+
+    rfs = {}
+    for r in conn.execute("""SELECT rf.aluno_id, d.nome AS disc, rf.nota FROM boletim_recuperacao_final rf
+                             JOIN disciplinas d ON d.id = rf.disciplina_id WHERE rf.ano = ?""", (ano,)):
+        if r["nota"] is not None:
+            rfs[(r["aluno_id"], _boletim_normalizar_disciplina(r["disc"]))] = r["nota"]
+    decisoes = {r["aluno_id"]: r for r in conn.execute(
+        "SELECT * FROM boletim_resultado_final WHERE ano = ?", (ano,)).fetchall()}
+    aulas, aulas_padrao, aulas_da_turma = _rf_aulas_dadas(conn, ano, turma_id)
+
+    alunos = []
+    for e in dados:
+        pd = any(v[1] == "PD" for disc in e["notas"].values() for v in disc.values())
+        fora = e["id"] in aee or pd
+        discs = []
+        for disc in oferecidas:
+            tri = e["notas"].get(disc, {})
+            vals = {t: tri[t][0] for t in (1, 2, 3) if t in tri and tri[t][0] is not None}
+            item = {"disc": disc, "tris": [vals.get(t) for t in (1, 2, 3)], "faltam": [t for t in (1, 2, 3) if t not in vals],
+                    "soma": None, "ma": None, "precisa": None, "rf": None, "mf": None, "sit": "incompleta"}
+            if not item["faltam"]:
+                # tudo em décimos inteiros e CORTADO (a rede não arredonda): cada trimestre com 1 casa,
+                # média anual = soma ÷ 3 cortada, média final = (média anual + RF) ÷ 2 cortada
+                soma10 = sum(_rf_decimos(v) for v in vals.values())
+                ma10 = soma10 // 3
+                item.update(soma=soma10 / 10, ma=ma10 / 10, ma10=ma10)
+                if ma10 >= int(RF_MEDIA_MIN * 10):
+                    item["sit"] = "aprovado"
+                else:
+                    item["precisa"] = (100 - ma10) / 10
+                    rf = rfs.get((e["id"], disc))
+                    if rf is None:
+                        item["sit"] = "rf_pendente"
+                    else:
+                        rf10 = _rf_decimos(rf)
+                        mf10 = (ma10 + rf10) // 2
+                        item.update(rf=rf10 / 10, mf=mf10 / 10)
+                        item["sit"] = "aprovado_rf" if mf10 >= int(RF_MEDIA_MIN * 10) else "reprovado_rf"
+            discs.append(item)
+
+        faltas = sum((e["faltas_por_trim"] or {}).values()) if e["faltas_por_trim"] else 0
+        freq = None
+        if aulas:
+            freq = max(0.0, 100.0 * (aulas - faltas) / aulas)
+        freq_ok = freq is None or freq >= RF_FREQ_MIN - 1e-9
+
+        dec = decisoes.get(e["id"])
+        n_rf = sum(1 for d in discs if d["sit"] in ("rf_pendente", "aprovado_rf", "reprovado_rf"))
+        if fora:
+            res = "fora"
+        elif any(d["sit"] == "incompleta" for d in discs) or not discs:
+            res = "incompleto"
+        elif any(d["sit"] == "rf_pendente" for d in discs):
+            res = "recuperacao"
+        elif any(d["sit"] == "reprovado_rf" for d in discs) or not freq_ok:
+            res = dec["decisao"] if dec and dec["decisao"] in ("aprovado_conselho", "retido") else "conselho"
+        else:
+            res = "aprovado_rf" if n_rf else "aprovado"
+        motivos = []
+        if any(d["sit"] == "reprovado_rf" for d in discs):
+            motivos.append("abaixo de 5,0 após a RF em " + ", ".join(d["disc"] for d in discs if d["sit"] == "reprovado_rf"))
+        if not freq_ok:
+            motivos.append(f"frequência {_rf_fmt(freq, 1)}% (mínimo {RF_FREQ_MIN:.0f}%)")
+        alunos.append({
+            "id": e["id"], "nome": e["nome"], "numero": e["numero"], "discs": discs, "faltas": faltas,
+            "freq": freq, "freq_ok": freq_ok, "resultado": res, "motivos": motivos, "decisao": dec,
+            "n_rf": n_rf, "fora_motivo": ("AEE" if e["id"] in aee else "Parecer descritivo") if fora else "",
+        })
+    return {"alunos": alunos, "disciplinas": oferecidas, "aulas": aulas, "aulas_padrao": aulas_padrao,
+            "aulas_da_turma": aulas_da_turma}
+
+
+def _rf_pode_lancar(conn, prof, turma_id, disc_nome):
+    """Gestão lança tudo; professor só a RF da turma/disciplina vinculada a ele."""
+    if prof.get("is_admin") or prof.get("is_gestor"):
+        return True
+    for r in conn.execute("""SELECT d.nome FROM boletim_professor_turma bpt JOIN disciplinas d ON d.id = bpt.disciplina_id
+                             WHERE bpt.professor_id = ? AND bpt.turma_id = ?""", (prof["id"], turma_id)):
+        if _boletim_normalizar_disciplina(r["nome"]) == disc_nome:
+            return True
+    return False
+
+
+def _rf_celula_html(d, link_rf=""):
+    """Célula de uma disciplina na tela (média anual + situação)."""
+    if d["sit"] == "incompleta":
+        falta = " e ".join(f"{t}º" for t in d["faltam"])
+        return f'<td class="rf-c"><span class="rf-inc" title="Sem nota do {falta} trimestre">falta {falta}</span></td>'
+    ma = f'<div class="rf-ma{" rf-baixo" if d["sit"] != "aprovado" else ""}">{_rf_fmt(d["ma"])}</div>'
+    if d["sit"] == "aprovado":
+        return f'<td class="rf-c">{ma}</td>'
+    if d["sit"] == "rf_pendente":
+        extra = f'<div class="rf-sub rf-pend">RF: precisa {_rf_fmt(d["precisa"])}</div>'
+    else:
+        cor = "rf-ok" if d["sit"] == "aprovado_rf" else "rf-ruim"
+        extra = (f'<div class="rf-sub {cor}">RF {_rf_fmt_nota(d["rf"])} → final {_rf_fmt(d["mf"])}</div>')
+    if link_rf:
+        extra = f'<a href="{link_rf}" style="text-decoration:none;">{extra}</a>'
+    return f'<td class="rf-c">{ma}{extra}</td>'
+
+
+def _rf_selo(res):
+    rot, cor, fundo = RF_RESULTADOS[res]
+    return f'<span class="rf-selo" style="color:{cor};background:{fundo};border-color:{cor}33;">{rot}</span>'
+
+
+@app.get("/boletim/resultado-final", response_class=HTMLResponse)
+def boletim_resultado_final(request: Request, ano: Optional[int] = None, turma_id: Optional[str] = None,
+                            imprimir: Optional[int] = None, msg: str = ""):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    sou_gestao = bool(prof.get("is_admin") or prof.get("is_gestor"))
+    turma_id = int(turma_id) if turma_id and str(turma_id).strip().isdigit() else None
+    conn = get_db()
+    if ano is None:
+        row = conn.execute("SELECT ano FROM boletim_medias GROUP BY ano ORDER BY ano DESC LIMIT 1").fetchone()
+        ano = row["ano"] if row else date.today().year
+    turmas = conn.execute("SELECT id, nome FROM turmas WHERE ano_letivo = ? ORDER BY nome", (ano,)).fetchall()
+    if turma_id is None and turmas:
+        turma_id = turmas[0]["id"]
+    turma_nome = html.escape(str(next((t["nome"] for t in turmas if t["id"] == turma_id), "?")))
+    calc = _rf_calcular_turma(conn, ano, turma_id) if turma_id else {"alunos": [], "disciplinas": [], "aulas": None,
+                                                                    "aulas_padrao": None, "aulas_da_turma": False}
+    conn.close()
+    alunos, discs = calc["alunos"], calc["disciplinas"]
+    contagem = {k: sum(1 for a in alunos if a["resultado"] == k) for k in RF_RESULTADOS}
+    regra = ("Média anual = (1º + 2º + 3º trimestre) ÷ 3, com 1 casa decimal cortada, sem arredondar (4,16 → 4,1) — mínimo 5,0. "
+             "Recuperação Final: o aluno precisa tirar 10 − média anual (média final = (média anual + RF) ÷ 2 ≥ 5,0). "
+             f"Frequência mínima {RF_FREQ_MIN:.0f}% das aulas do ano. Retenção só pelo Conselho de Classe Final. AEE e PD fora do cálculo.")
+    abrev = {"Português": "Port.", "Matemática": "Mat.", "Ciências": "Ciên.", "História": "Hist.", "Geografia": "Geog.",
+             "Inglês": "Ingl.", "Arte": "Arte", "Ed. Física": "Ed.F."}
+
+    # ---------------- ATA PARA IMPRESSÃO ----------------
+    if imprimir:
+        meses = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"]
+        hoje = date.today()
+        cab = "".join(f'<th class="c">{abrev.get(d, d)}</th>' for d in discs)
+        trs = ""
+        for a in alunos:
+            tds = ""
+            for d in a["discs"]:
+                if a["resultado"] == "fora":
+                    tds += '<td class="c">—</td>'
+                elif d["sit"] == "incompleta":
+                    tds += '<td class="c">inc.</td>'
+                elif d["rf"] is not None:
+                    tds += (f'<td class="c"><b>{_rf_fmt(d["ma"])}</b><div class="s">RF {_rf_fmt_nota(d["rf"])} · MF {_rf_fmt(d["mf"])}</div></td>')
+                elif d["sit"] == "rf_pendente":
+                    tds += f'<td class="c"><b>{_rf_fmt(d["ma"])}</b><div class="s">RF —</div></td>'
+                else:
+                    tds += f'<td class="c">{_rf_fmt(d["ma"])}</td>'
+            freq = "—" if a["resultado"] == "fora" or a["freq"] is None else _rf_fmt(a["freq"], 1) + "%"
+            rot = RF_RESULTADOS[a["resultado"]][0].split(" ", 1)[1] if a["resultado"] != "fora" else RF_RESULTADOS["fora"][0]
+            if a["resultado"] == "fora":
+                rot = f"Avaliação descritiva ({a['fora_motivo']})"
+            trs += (f'<tr><td class="c">{a["numero"] if a["numero"] is not None else ""}</td><td class="n">{html.escape(a["nome"])}</td>'
+                    f'{tds}<td class="c">{a["faltas"]}</td><td class="c">{freq}</td><td><b>{html.escape(rot)}</b></td></tr>')
+        resumo = " · ".join(f"{RF_RESULTADOS[k][0].split(' ', 1)[1] if k != 'fora' else 'Fora do cálculo'}: {contagem[k]}"
+                            for k in RF_ORDEM_RESUMO if contagem[k])
+        aulas_txt = f"{calc['aulas']} aulas dadas no ano" if calc["aulas"] else "total de aulas do ano não configurado"
+        pagina = f"""<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8"><title>Ata de Resultados Finais — Turma {turma_nome} — {ano}</title>
+<style>
+    @media print {{ @page {{ size: A4 landscape; margin: 10mm; }} .no-print {{ display: none !important; }}
+                   thead {{ display: table-header-group; }} tr {{ break-inside: avoid; }} }}
+    body {{ margin: 0; background: #fff; font-family: Helvetica, Arial, sans-serif; color: #111; }}
+    .pag {{ padding: 12px 18px; max-width: 1120px; margin: 0 auto; font-size: 10.5px; }}
+    .inst {{ display: flex; gap: 14px; align-items: center; border-bottom: 1px solid #888; padding-bottom: 8px; margin-bottom: 8px; }}
+    .inst img {{ width: 52px; height: auto; }}
+    .inst .t {{ font-size: 10px; color: #333; line-height: 1.45; }}
+    .inst .esc {{ font-weight: 700; font-size: 13px; color: #000; }}
+    h2 {{ text-align: center; margin: 6px 0 2px; font-size: 15px; }}
+    .sub {{ text-align: center; color: #333; font-size: 11px; margin-bottom: 6px; }}
+    .regra {{ font-size: 9.5px; color: #333; margin: 0 0 6px; }}
+    table {{ width: 100%; border-collapse: collapse; font-size: 10px; }}
+    th, td {{ border: 1px solid #999; padding: 2px 4px; vertical-align: middle; }}
+    th {{ background: #e5e7eb; font-size: 9.5px; }}
+    td.c, th.c {{ text-align: center; }} td.n {{ white-space: nowrap; }}
+    .s {{ font-size: 8.5px; color: #333; }}
+    .resumo {{ margin: 8px 0; font-size: 10.5px; }}
+    .assin {{ display: flex; justify-content: space-around; margin-top: 44px; text-align: center; font-size: 10.5px; gap: 20px; break-inside: avoid; }}
+    .assin div {{ border-top: 1px solid #333; padding-top: 4px; width: 250px; }}
+    .rodape {{ font-size: 9px; color: #666; text-align: center; margin-top: 16px; }}
+    .acoes {{ text-align: center; margin: 8px 0 12px; }}
+    .acoes button, .acoes a {{ font-size: 13px; padding: 7px 14px; margin: 0 4px; cursor: pointer; }}
+</style></head><body>
+<div class="pag">
+    <div class="acoes no-print"><button onclick="window.print()">🖨️ Imprimir / Salvar PDF</button>
+        <a href="/boletim/resultado-final?ano={ano}&turma_id={turma_id or ''}">← Voltar para a tela</a></div>
+    <div class="inst">
+        <img src="/static/imagens/brasao_vr.png" alt="Brasão Volta Redonda">
+        <div class="t"><div>Estado do Rio de Janeiro</div><div>Prefeitura de Volta Redonda</div><div>Secretaria Municipal de Educação</div>
+            <div class="esc">E.M. WALMIR DE FREITAS MONTEIRO</div></div>
+    </div>
+    <h2>ATA DE RESULTADOS FINAIS — {ano}</h2>
+    <div class="sub">Turma <b>{turma_nome}</b> · {len(alunos)} estudante(s) · {aulas_txt}</div>
+    <p class="regra">{html.escape(regra)} RF = Recuperação Final · MF = média final ((média anual + RF) ÷ 2, cortada).</p>
+    <table><thead><tr><th class="c" style="width:24px;">Nº</th><th>Estudante</th>{cab}<th class="c">Faltas</th><th class="c">Freq.</th><th>Resultado</th></tr></thead>
+    <tbody>{trs or '<tr><td colspan="20">Nenhum estudante ativo nesta turma.</td></tr>'}</tbody></table>
+    <div class="resumo"><b>Resumo:</b> {resumo or "—"}</div>
+    <div class="assin"><div>Direção da Unidade Escolar</div><div>Secretaria Escolar</div><div>Coordenação Pedagógica</div></div>
+    <div class="rodape">Volta Redonda, {hoje.day} de {meses[hoje.month - 1]} de {hoje.year} · Gerado pelo Sistema Pedagógico do Walmir</div>
+</div>
+<script>window.onload = function() {{ setTimeout(function() {{ window.print(); }}, 500); }};</script>
+</body></html>"""
+        return HTMLResponse(pagina)
+
+    # ---------------- TELA ----------------
+    cards = ""
+    for k in RF_ORDEM_RESUMO:
+        rot, cor, fundo = RF_RESULTADOS[k]
+        if not contagem[k] and k in ("aprovado_conselho", "retido", "fora", "incompleto"):
+            continue
+        cards += (f'<div class="rf-card" style="border-color:{cor}55;background:{fundo};"><div class="rf-card-n" style="color:{cor};">{contagem[k]}</div>'
+                  f'<div class="rf-card-t">{rot}</div></div>')
+
+    # disciplinas com aluno em RF → atalhos de lançamento
+    atalhos_rf = ""
+    for d_nome in discs:
+        n = sum(1 for a in alunos if a["resultado"] != "fora"
+                for d in a["discs"] if d["disc"] == d_nome and d["sit"] in ("rf_pendente", "aprovado_rf", "reprovado_rf"))
+        if n:
+            lanc = sum(1 for a in alunos if a["resultado"] != "fora"
+                       for d in a["discs"] if d["disc"] == d_nome and d["sit"] in ("aprovado_rf", "reprovado_rf"))
+            url = f"/boletim/resultado-final/recuperacao?ano={ano}&turma_id={turma_id}&disciplina={urllib.parse.quote(d_nome)}"
+            atalhos_rf += (f'<a class="btn" href="{url}" style="font-size:12px;">📝 {d_nome} <span style="color:var(--text-muted);">'
+                           f'({lanc}/{n} lançadas)</span></a>')
+
+    cab = "".join(f'<th class="rf-c" title="{d}">{abrev.get(d, d)}</th>' for d in discs)
+    linhas = ""
+    for a in alunos:
+        tds = ""
+        for d in a["discs"]:
+            if a["resultado"] == "fora":
+                tds += '<td class="rf-c rf-muted">—</td>'
+                continue
+            link = ""
+            if d["sit"] in ("rf_pendente", "aprovado_rf", "reprovado_rf"):
+                link = f"/boletim/resultado-final/recuperacao?ano={ano}&turma_id={turma_id}&disciplina={urllib.parse.quote(d['disc'])}"
+            tds += _rf_celula_html(d, link)
+        if a["resultado"] == "fora":
+            freq_html = '<span class="rf-muted">—</span>'
+        elif a["freq"] is None:
+            freq_html = f'<span class="rf-muted" title="Configure o total de aulas dadas no ano">{a["faltas"]} faltas</span>'
+        else:
+            freq_html = (f'<div class="{"rf-baixo" if not a["freq_ok"] else ""}" style="font-weight:700;">{_rf_fmt(a["freq"], 1)}%</div>'
+                         f'<div class="rf-sub rf-muted">{a["faltas"]} faltas</div>')
+        res_html = _rf_selo(a["resultado"])
+        if a["resultado"] == "fora":
+            res_html += f'<div class="rf-sub rf-muted">{a["fora_motivo"]}</div>'
+        if a["motivos"]:
+            res_html += f'<div class="rf-sub" style="color:var(--text-muted);">{html.escape("; ".join(a["motivos"]))}</div>'
+        if a["decisao"] and a["decisao"]["observacao"] and a["resultado"] in ("aprovado_conselho", "retido"):
+            res_html += f'<div class="rf-sub" style="font-style:italic;">“{html.escape(a["decisao"]["observacao"])}”</div>'
+        acao = ""
+        if sou_gestao and a["resultado"] in ("conselho", "aprovado_conselho", "retido"):
+            dec_atual = a["decisao"]["decisao"] if a["decisao"] else ""
+            obs_atual = html.escape(a["decisao"]["observacao"] or "") if a["decisao"] else ""
+            acao = f"""
+                <form method="post" action="/boletim/resultado-final/conselho" class="rf-conselho"
+                      onsubmit="return this.decisao.value!=='retido' || confirm('Registrar RETIDO para {html.escape(a['nome'].replace(chr(39), '’'))}?');">
+                    <input type="hidden" name="aluno_id" value="{a['id']}"><input type="hidden" name="ano" value="{ano}">
+                    <input type="hidden" name="turma_id" value="{turma_id}">
+                    <select name="decisao">
+                        <option value="">— decisão do Conselho —</option>
+                        <option value="aprovado_conselho"{" selected" if dec_atual == "aprovado_conselho" else ""}>Aprovado pelo Conselho</option>
+                        <option value="retido"{" selected" if dec_atual == "retido" else ""}>Retido</option>
+                    </select>
+                    <input type="text" name="observacao" value="{obs_atual}" maxlength="300" placeholder="Observação (opcional)">
+                    <button type="submit" class="btn" style="padding:3px 10px;font-size:12px;">💾</button>
+                </form>"""
+        linhas += (f'<tr class="rf-l-{a["resultado"]}"><td class="rf-c rf-muted">{a["numero"] if a["numero"] is not None else ""}</td>'
+                   f'<td><strong>{html.escape(a["nome"])}</strong></td>{tds}<td class="rf-c">{freq_html}</td>'
+                   f'<td>{res_html}{acao}</td></tr>')
+    if not linhas:
+        linhas = f'<tr><td colspan="{len(discs) + 4}" style="padding:14px;color:var(--text-muted);">Nenhum estudante ativo nesta turma.</td></tr>'
+
+    turma_opts = "".join(f'<option value="{t["id"]}"{" selected" if t["id"] == turma_id else ""}>Turma {html.escape(str(t["nome"]))}</option>'
+                         for t in turmas)
+    msgs = {"rf": "Notas da Recuperação Final salvas.", "conselho": "Decisão do Conselho de Classe registrada.",
+            "aulas": "Total de aulas dadas salvo."}
+    aviso_msg = (f'<div style="background:var(--green-bg);color:var(--green);border:1px solid var(--green);padding:10px 14px;'
+                 f'border-radius:6px;margin-bottom:12px;font-size:13px;">{msgs[msg]}</div>') if msg in msgs else ""
+    aviso_aulas = ""
+    if not calc["aulas"]:
+        aviso_aulas = ('<div style="background:#fef3c7;color:#92400e;border:1px solid #f59e0b;padding:10px 14px;border-radius:6px;'
+                       'margin-bottom:12px;font-size:13px;">⚠️ <strong>A frequência ainda não está sendo calculada</strong>: falta informar o '
+                       'total de aulas dadas no ano' + (' (campo abaixo).' if sou_gestao else ' (a gestão configura).') + '</div>')
+    form_aulas = ""
+    if sou_gestao:
+        form_aulas = f"""
+        <form method="post" action="/boletim/resultado-final/aulas" class="card" style="padding:10px 14px;margin-bottom:14px;
+              display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;font-size:13px;">
+            <input type="hidden" name="ano" value="{ano}"><input type="hidden" name="turma_id" value="{turma_id or ''}">
+            <div style="flex:1 1 100%;font-weight:700;">📅 Total de aulas dadas no ano (para a frequência)</div>
+            <label style="margin:0;flex:0 1 220px;">Padrão da escola ({ano})
+                <input type="number" name="padrao" min="1" max="3000" value="{calc['aulas_padrao'] or ''}" placeholder="ex.: {RF_AULAS_PADRAO}"></label>
+            <label style="margin:0;flex:0 1 220px;">Só a turma {turma_nome} (opcional)
+                <input type="number" name="da_turma" min="1" max="3000" value="{calc['aulas'] if calc['aulas_da_turma'] else ''}" placeholder="vazio = usa o padrão"></label>
+            <button type="submit" class="btn">💾 Salvar</button>
+            <div style="flex:1 1 100%;font-size:11px;color:var(--text-muted);">Some as aulas (tempos) de todas as disciplinas no ano — as faltas do e-cidade
+            também são contadas por aula. Frequência = (aulas dadas − faltas) ÷ aulas dadas; mínimo {RF_FREQ_MIN:.0f}%.</div>
+        </form>"""
+
+    content = f"""
+    <style>
+      .rf-cards {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:8px; margin-bottom:14px; }}
+      .rf-card {{ border:1px solid; border-radius:10px; padding:8px 12px; }}
+      .rf-card-n {{ font-size:24px; font-weight:800; line-height:1.1; }} .rf-card-t {{ font-size:12px; font-weight:600; }}
+      .rf-tab {{ width:100%; border-collapse:collapse; font-size:13px; }}
+      .rf-tab th {{ background:var(--bg-subtle); padding:7px 6px; font-size:12px; text-align:left; position:sticky; top:0; z-index:1; }}
+      .rf-tab td {{ padding:6px; border-top:1px solid var(--border); vertical-align:top; }}
+      .rf-c {{ text-align:center !important; min-width:58px; }}
+      .rf-ma {{ font-weight:700; }} .rf-baixo {{ color:var(--red); }}
+      .rf-sub {{ font-size:10.5px; line-height:1.3; margin-top:2px; }}
+      .rf-pend {{ color:#b45309; font-weight:600; }} .rf-ok {{ color:#15803d; font-weight:600; }} .rf-ruim {{ color:var(--red); font-weight:600; }}
+      .rf-inc {{ font-size:11px; color:#475569; background:#f1f5f9; border-radius:8px; padding:1px 6px; white-space:nowrap; }}
+      .rf-muted {{ color:var(--text-muted); }}
+      .rf-selo {{ display:inline-block; padding:2px 9px; border-radius:12px; font-size:12px; font-weight:700; border:1px solid; white-space:nowrap; }}
+      .rf-conselho {{ display:flex; flex-wrap:wrap; gap:4px; margin:6px 0 0; }}
+      .rf-conselho select, .rf-conselho input {{ margin:0; font-size:12px; padding:3px 6px; max-width:200px; }}
+    </style>
+    <div class="page-header"><h1>🎓 Resultado Final — Turma {turma_nome} ({ano})</h1>
+      <p class="subtitle">{html.escape(regra)}</p></div>
+    {aviso_msg}
+    <form method="get" action="/boletim/resultado-final" style="background:var(--bg-subtle);padding:12px 16px;border-radius:8px;margin-bottom:14px;
+          display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;">
+      <input type="hidden" name="ano" value="{ano}">
+      <label style="margin:0;flex:1 1 180px;">Turma<select name="turma_id" onchange="this.form.submit()">{turma_opts}</select></label>
+      <a class="btn btn-primary" href="/boletim/resultado-final?ano={ano}&turma_id={turma_id or ''}&imprimir=1" target="_blank">🖨️ Ata de resultados (imprimir)</a>
+      <a class="btn" href="/boletim/soma-trimestres?ano={ano}&turma_id={turma_id or ''}">➕ Soma dos trimestres</a>
+    </form>
+    {aviso_aulas}
+    {form_aulas}
+    <div class="rf-cards">{cards}</div>
+    {f'<div class="card" style="padding:10px 14px;margin-bottom:14px;"><div style="font-weight:700;font-size:13px;margin-bottom:6px;">📝 Lançar notas da Recuperação Final</div><div style="display:flex;flex-wrap:wrap;gap:6px;">{atalhos_rf}</div></div>' if atalhos_rf else ''}
+    <div class="card" style="padding:0;overflow-x:auto;">
+      <table class="rf-tab"><thead><tr><th class="rf-c">Nº</th><th>Estudante</th>{cab}<th class="rf-c">Frequência</th><th>Resultado</th></tr></thead>
+      <tbody>{linhas}</tbody></table>
+    </div>
+    <div class="tip" style="font-size:12px;margin-top:12px;">
+      Os números de cada disciplina são a <strong>média anual</strong> com 1 casa decimal cortada, como a rede faz (4,16 → 4,1; 4,99 → 4,9). Em vermelho: abaixo de 5,0 →
+      vai para a <strong>Recuperação Final</strong>, com a nota mínima que precisa tirar. Depois de lançar a RF, quem ainda ficar abaixo de 5,0
+      (ou com frequência abaixo de {RF_FREQ_MIN:.0f}%) vai para o <strong>Conselho de Classe Final</strong>, que registra aqui “Aprovado pelo
+      Conselho” ou “Retido”. “falta 3º” = o aluno ainda não tem a nota daquele trimestre (importe do e-cidade ou use o Lançamento Manual).
+    </div>"""
+    return HTMLResponse(render_page("Resultado Final", content, active="boletim-resultado-final"))
+
+
+@app.get("/boletim/resultado-final/recuperacao", response_class=HTMLResponse)
+def boletim_rf_form(request: Request, turma_id: int, disciplina: str, ano: Optional[int] = None):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    disc = _boletim_normalizar_disciplina(disciplina)
+    if disc not in BOLETIM_DISC_NUMERICAS:
+        return RedirectResponse("/boletim/resultado-final", status_code=303)
+    conn = get_db()
+    turma = conn.execute("SELECT * FROM turmas WHERE id = ?", (turma_id,)).fetchone()
+    if not turma:
+        conn.close()
+        return RedirectResponse("/boletim/resultado-final", status_code=303)
+    ano = ano or turma["ano_letivo"]
+    pode = _rf_pode_lancar(conn, prof, turma_id, disc)
+    calc = _rf_calcular_turma(conn, ano, turma_id)
+    conn.close()
+    linhas = ""
+    n = 0
+    for a in calc["alunos"]:
+        if a["resultado"] == "fora":
+            continue
+        d = next((x for x in a["discs"] if x["disc"] == disc), None)
+        if not d or d["sit"] not in ("rf_pendente", "aprovado_rf", "reprovado_rf"):
+            continue
+        n += 1
+        tris = "".join(f'<td class="c">{_rf_fmt_nota(v)}</td>' for v in d["tris"])
+        valor = "" if d["rf"] is None else f"{d['rf']:g}"
+        campo = (f'<input type="text" name="rf_{a["id"]}" value="{valor.replace('.', ',')}" inputmode="decimal" maxlength="5" pattern="(10([,.]0)?|[0-9]([,.][0-9])?)" title="Nota de 0 a 10 com uma casa decimal (ex.: 5,8)" placeholder="0 a 10" '
+                 f'data-ma10="{d["ma10"]}" oninput="rfPrev(this)" style="width:90px;margin:0;"{"" if pode else " disabled"}>')
+        linhas += (f'<tr><td class="c" style="color:var(--text-muted);">{a["numero"] if a["numero"] is not None else ""}</td>'
+                   f'<td><strong>{html.escape(a["nome"])}</strong></td>{tris}'
+                   f'<td class="c" style="color:var(--red);font-weight:700;">{_rf_fmt(d["ma"])}</td>'
+                   f'<td class="c" style="font-weight:700;color:#b45309;">{_rf_fmt(d["precisa"])}</td>'
+                   f'<td class="c">{campo}</td><td class="rf-prev"></td></tr>')
+    if not linhas:
+        linhas = '<tr><td colspan="9" style="padding:14px;color:var(--text-muted);">Nenhum aluno desta turma está em Recuperação Final nesta disciplina.</td></tr>'
+    aviso = "" if pode else ('<div style="background:#fef2f2;color:#b91c1c;border:1px solid #fca5a5;padding:10px 14px;border-radius:6px;'
+                             'margin-bottom:12px;font-size:13px;">Só a gestão ou o professor desta disciplina na turma pode lançar estas notas.</div>')
+    content = f"""
+    <style>
+      .rfl {{ width:100%; border-collapse:collapse; font-size:13px; }}
+      .rfl th {{ background:var(--bg-subtle); padding:7px 8px; text-align:left; font-size:12px; }}
+      .rfl td {{ padding:6px 8px; border-top:1px solid var(--border); }} .rfl .c {{ text-align:center; }}
+    </style>
+    <div class="page-header"><h1>📝 Recuperação Final — {html.escape(disc)} · Turma {html.escape(str(turma["nome"]))} ({ano})</h1>
+      <p class="subtitle">Prova valendo 10,0. O aluno é aprovado na disciplina se (média anual + nota da RF) ÷ 2 chegar a 5,0
+      (sem arredondar) — a coluna “Precisa tirar” já mostra a nota mínima (10 − média anual). Notas com 1 casa decimal.
+      Deixe em branco quem ainda não fez.</p></div>
+    {aviso}
+    <form method="post" action="/boletim/resultado-final/recuperacao">
+      <input type="hidden" name="turma_id" value="{turma_id}"><input type="hidden" name="ano" value="{ano}">
+      <input type="hidden" name="disciplina" value="{html.escape(disc)}">
+      <div class="card" style="padding:0;overflow-x:auto;">
+        <table class="rfl"><thead><tr><th class="c">Nº</th><th>Estudante</th><th class="c">1º Tri</th><th class="c">2º Tri</th><th class="c">3º Tri</th>
+          <th class="c">Média anual</th><th class="c">Precisa tirar</th><th class="c">Nota da RF</th><th>Resultado na disciplina</th></tr></thead>
+        <tbody>{linhas}</tbody></table>
+      </div>
+      <div class="page-actions" style="margin-top:14px;">
+        {'<button type="submit" class="btn btn-primary">💾 Salvar notas da Recuperação Final</button>' if pode and n else ''}
+        <a href="/boletim/resultado-final?ano={ano}&turma_id={turma_id}" class="btn">← Voltar ao Resultado Final</a>
+      </div>
+    </form>
+    <script>
+    function rfPrev(inp) {{
+        var cel = inp.closest('tr').querySelector('.rf-prev');
+        var v = inp.value.replace(',', '.');
+        if (v === '' || isNaN(parseFloat(v))) {{ cel.innerHTML = '<span style="color:var(--text-muted);font-size:12px;">aguardando a nota</span>'; return; }}
+        var rf10 = Math.floor(parseFloat(v) * 10 + 1e-6), ma10 = parseInt(inp.dataset.ma10, 10);
+        var mf10 = Math.floor((ma10 + rf10) / 2), ok = mf10 >= 50;
+        var mfT = (mf10 / 10).toFixed(1).replace('.', ',');
+        cel.innerHTML = ok ? '<span style="color:#15803d;font-weight:700;">✅ Aprovado — média final ' + mfT + '</span>'
+                           : '<span style="color:var(--red);font-weight:700;">⚖️ Abaixo de 5,0 (média final ' + mfT + ') → Conselho de Classe</span>';
+    }}
+    document.querySelectorAll('input[data-ma10]').forEach(rfPrev);
+    </script>"""
+    return HTMLResponse(render_page("Recuperação Final", content, active="boletim-resultado-final"))
+
+
+@app.post("/boletim/resultado-final/recuperacao")
+async def boletim_rf_salvar(request: Request):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    form = await request.form()
+    turma_id = int(form.get("turma_id") or 0)
+    ano = int(form.get("ano") or 0)
+    disc = _boletim_normalizar_disciplina(str(form.get("disciplina") or ""))
+    conn = get_db()
+    if disc not in BOLETIM_DISC_NUMERICAS or not _rf_pode_lancar(conn, prof, turma_id, disc):
+        conn.close()
+        return RedirectResponse(f"/boletim/resultado-final?ano={ano}&turma_id={turma_id}", status_code=303)
+    did = _rf_disc_id(conn, disc)
+    ids_turma = {r["id"] for r in conn.execute("SELECT id FROM alunos WHERE turma_id = ?", (turma_id,))}
+    for chave, valor in form.items():
+        if not chave.startswith("rf_") or not chave[3:].isdigit():
+            continue
+        aid = int(chave[3:])
+        if aid not in ids_turma:
+            continue
+        txt = str(valor or "").strip().replace(",", ".")
+        if txt == "":
+            conn.execute("DELETE FROM boletim_recuperacao_final WHERE aluno_id = ? AND disciplina_id = ? AND ano = ?", (aid, did, ano))
+            continue
+        try:
+            nota = float(txt)
+        except ValueError:
+            continue
+        nota = min(max(_rf_decimos(nota) / 10, 0.0), 10.0)  # 1 casa, cortada (5,84 → 5,8)
+        conn.execute("""INSERT INTO boletim_recuperacao_final (aluno_id, disciplina_id, ano, nota, lancado_por, lancado_em)
+                        VALUES (?,?,?,?,?,CURRENT_TIMESTAMP)
+                        ON CONFLICT(aluno_id, disciplina_id, ano) DO UPDATE SET nota = excluded.nota,
+                            lancado_por = excluded.lancado_por, lancado_em = CURRENT_TIMESTAMP""",
+                     (aid, did, ano, nota, prof["id"]))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(f"/boletim/resultado-final?ano={ano}&turma_id={turma_id}&msg=rf", status_code=303)
+
+
+@app.post("/boletim/resultado-final/conselho")
+async def boletim_rf_conselho(request: Request):
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/boletim/resultado-final", status_code=303)
+    form = await request.form()
+    aid = int(form.get("aluno_id") or 0)
+    ano = int(form.get("ano") or 0)
+    turma_id = int(form.get("turma_id") or 0)
+    decisao = str(form.get("decisao") or "")
+    obs = " ".join(str(form.get("observacao") or "").split())[:300]
+    conn = get_db()
+    if decisao in ("aprovado_conselho", "retido"):
+        conn.execute("""INSERT INTO boletim_resultado_final (aluno_id, ano, decisao, observacao, decidido_por, decidido_em)
+                        VALUES (?,?,?,?,?,CURRENT_TIMESTAMP)
+                        ON CONFLICT(aluno_id, ano) DO UPDATE SET decisao = excluded.decisao, observacao = excluded.observacao,
+                            decidido_por = excluded.decidido_por, decidido_em = CURRENT_TIMESTAMP""",
+                     (aid, ano, decisao, obs or None, prof["id"]))
+    else:
+        conn.execute("DELETE FROM boletim_resultado_final WHERE aluno_id = ? AND ano = ?", (aid, ano))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(f"/boletim/resultado-final?ano={ano}&turma_id={turma_id}&msg=conselho", status_code=303)
+
+
+@app.post("/boletim/resultado-final/aulas")
+async def boletim_rf_aulas(request: Request):
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/boletim/resultado-final", status_code=303)
+    form = await request.form()
+    ano = int(form.get("ano") or 0)
+    turma_id = str(form.get("turma_id") or "")
+    conn = get_db()
+    for tid, campo in ((0, "padrao"), (int(turma_id) if turma_id.isdigit() else -1, "da_turma")):
+        if tid < 0:
+            continue
+        txt = str(form.get(campo) or "").strip()
+        if txt.isdigit() and int(txt) > 0:
+            conn.execute("""INSERT INTO boletim_aulas_dadas (ano, turma_id, total_aulas) VALUES (?,?,?)
+                            ON CONFLICT(ano, turma_id) DO UPDATE SET total_aulas = excluded.total_aulas""", (ano, tid, int(txt)))
+        elif not txt:
+            conn.execute("DELETE FROM boletim_aulas_dadas WHERE ano = ? AND turma_id = ?", (ano, tid))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(f"/boletim/resultado-final?ano={ano}&turma_id={turma_id}&msg=aulas", status_code=303)
 
 
 @app.get("/boletim/relatorio-geral", response_class=HTMLResponse)
