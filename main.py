@@ -2792,6 +2792,19 @@ def init_db():
     )""")
     # Conselho de Classe (09/12/2026 — Encerramento 2026 SME): dias letivos, aprovação pelo COC por
     # componente (altera a nota do 3º tri ou da Prova Final), decisão por aluno e dados da ata.
+    # Situação do aluno no e-cidade (MA, TR, TF, EV, TT...) gravada a cada importação e
+    # particularidades do ano (matrícula em curso, trimestres avaliados) — 09/12/2026.
+    conn.execute("""CREATE TABLE IF NOT EXISTS ecidade_situacao (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, aluno_id INTEGER NOT NULL, ano INTEGER NOT NULL, trimestre INTEGER NOT NULL,
+        sigla TEXT, atualizado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP, UNIQUE(aluno_id, ano, trimestre),
+        FOREIGN KEY (aluno_id) REFERENCES alunos(id) ON DELETE CASCADE)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS coc_particularidade (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, aluno_id INTEGER NOT NULL, ano INTEGER NOT NULL, data_matricula TEXT,
+        origem TEXT, tri_avaliados TEXT, excecoes_json TEXT, observacao TEXT, atualizado_por INTEGER,
+        atualizado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP, UNIQUE(aluno_id, ano),
+        FOREIGN KEY (aluno_id) REFERENCES alunos(id) ON DELETE CASCADE)""")
+    if "externa" not in {r[1] for r in conn.execute("PRAGMA table_info(boletim_medias)")}:
+        conn.execute("ALTER TABLE boletim_medias ADD COLUMN externa INTEGER NOT NULL DEFAULT 0")
     conn.execute("""CREATE TABLE IF NOT EXISTS coc_config (
         ano INTEGER PRIMARY KEY, dias_t1 INTEGER, dias_t2 INTEGER, dias_t3 INTEGER)""")
     conn.execute("""CREATE TABLE IF NOT EXISTS coc_aprovacao_disc (
@@ -9159,7 +9172,7 @@ def render_page(title: str, content: str, active: str = "", head_extra: str = ""
                 {nav_item("/norteador", "norteador", "🧭", "Meus Documentos Norteadores") if professor else ""}
                 {nav_item("/norteador/calendario", "norteador-calendario", "📅", "Calendário do Trimestre") if (professor and (professor.get("is_admin") or professor.get("is_gestor"))) else ""}
                 {horarios.itens_menu(professor, nav_item)}
-                {('<div class="sidebar-section">Conselho de Classe</div>' + nav_item("/conselho", "conselho-painel", "🏛️", "Painel do Conselho") + nav_item("/boletim/analise", "boletim-analise", "📝", "Análise COC") + nav_item("/boletim/estudantes", "boletim-estudantes", "👥", "Mapa de notas") + nav_item("/boletim/soma-trimestres", "boletim-soma-trimestres", "➕", "Soma dos trimestres") + nav_item("/conselho/frequencia", "conselho-frequencia", "🗓️", "Frequência (reprov. por falta)") + nav_item("/boletim/resultado-final", "boletim-resultado-final", "🎓", "Resultado Final e Prova Final") + ((nav_item("/conselho/ata", "conselho-ata", "📜", "Atas do Conselho") + nav_item("/boletim/enturmacao", "boletim-enturmacao", "🧭", "Enturmação (próximo ano)")) if (professor.get("is_admin") or professor.get("is_gestor")) else "")) if professor else ""}
+                {('<div class="sidebar-section">Conselho de Classe</div>' + nav_item("/conselho", "conselho-painel", "🏛️", "Painel do Conselho") + nav_item("/boletim/analise", "boletim-analise", "📝", "Análise COC") + nav_item("/boletim/estudantes", "boletim-estudantes", "👥", "Mapa de notas") + nav_item("/boletim/soma-trimestres", "boletim-soma-trimestres", "➕", "Soma dos trimestres") + nav_item("/conselho/frequencia", "conselho-frequencia", "🗓️", "Frequência (reprov. por falta)") + nav_item("/boletim/resultado-final", "boletim-resultado-final", "🎓", "Resultado Final e Prova Final") + ((nav_item("/conselho/particularidades", "conselho-particularidades", "📌", "Particularidades dos alunos") + nav_item("/conselho/ata", "conselho-ata", "📜", "Atas do Conselho") + nav_item("/boletim/enturmacao", "boletim-enturmacao", "🧭", "Enturmação (próximo ano)")) if (professor.get("is_admin") or professor.get("is_gestor")) else "")) if professor else ""}
                 <div class="sidebar-section">Análises pedagógicas</div>
                 {(nav_item("/boletim/dashboard", "boletim-dashboard", "📊", "Dashboard Pedagógico") + nav_item("/boletim/comparativo", "boletim-comparativo", "🔄", "Comparativo") + nav_item("/boletim/relatorio-geral", "boletim-relatorio-geral", "📄", "Relatório Geral") + nav_item("/boletim/relatorio-turma", "boletim-relatorio-turma", "📄", "Relatório por Turma")) if professor else ""}
                 {nav_item("/boletim/produtividade", "boletim-produtividade", "📈", "Produtividade SME") if (professor and (professor.get("is_admin") or professor.get("is_gestor"))) else ""}
@@ -13385,17 +13398,25 @@ def _ecidade_gravar_aluno(conn, aid, aluno_csv, trimestre, ano, disc_ids):
             did = disc_ids.get(disciplina)
             if not did or valor is None:
                 continue
+            ext = 1 if disciplina in (aluno_csv.get("externas") or []) else 0
             if isinstance(valor, (int, float)):
-                conn.execute("""INSERT INTO boletim_medias (aluno_id, disciplina_id, trimestre, ano, nota, nota_texto)
-                                 VALUES (?,?,?,?,?,NULL)
-                                 ON CONFLICT(aluno_id, disciplina_id, trimestre, ano) DO UPDATE SET nota = excluded.nota, nota_texto = NULL""",
-                             (aid, did, trimestre, ano, float(valor)))
+                conn.execute("""INSERT INTO boletim_medias (aluno_id, disciplina_id, trimestre, ano, nota, nota_texto, externa)
+                                 VALUES (?,?,?,?,?,NULL,?)
+                                 ON CONFLICT(aluno_id, disciplina_id, trimestre, ano) DO UPDATE SET nota = excluded.nota,
+                                     nota_texto = NULL, externa = excluded.externa""",
+                             (aid, did, trimestre, ano, float(valor), ext))
             else:
-                conn.execute("""INSERT INTO boletim_medias (aluno_id, disciplina_id, trimestre, ano, nota, nota_texto)
-                                 VALUES (?,?,?,?,NULL,?)
-                                 ON CONFLICT(aluno_id, disciplina_id, trimestre, ano) DO UPDATE SET nota = NULL, nota_texto = excluded.nota_texto""",
-                             (aid, did, trimestre, ano, str(valor).strip()))
+                conn.execute("""INSERT INTO boletim_medias (aluno_id, disciplina_id, trimestre, ano, nota, nota_texto, externa)
+                                 VALUES (?,?,?,?,NULL,?,?)
+                                 ON CONFLICT(aluno_id, disciplina_id, trimestre, ano) DO UPDATE SET nota = NULL,
+                                     nota_texto = excluded.nota_texto, externa = excluded.externa""",
+                             (aid, did, trimestre, ano, str(valor).strip(), ext))
             n_medias += 1
+    sig = str(aluno_csv.get("situacao") or "").strip().upper()[:5]
+    if sig:
+        conn.execute("""INSERT INTO ecidade_situacao (aluno_id, ano, trimestre, sigla, atualizado_em) VALUES (?,?,?,?,CURRENT_TIMESTAMP)
+                        ON CONFLICT(aluno_id, ano, trimestre) DO UPDATE SET sigla = excluded.sigla, atualizado_em = CURRENT_TIMESTAMP""",
+                     (aid, ano, trimestre, sig))
     for disciplina, faltas_val in aluno_csv["faltas"].items():
         did = disc_ids.get(disciplina)
         if not did or faltas_val is None:
@@ -13524,10 +13545,14 @@ def _ecidade_parse_csv(content_bytes):
         situacao = _pega(campos, col["situacao"]).upper()
 
         if len(campos) >= minimo:
-            notas, faltas = {}, {}
+            notas, faltas, externas = {}, {}, []
             for canon, (i_n, i_f) in col["disc"].items():
                 nota_raw = _pega(campos, i_n)
                 falta_raw = _pega(campos, i_f)
+                if nota_raw.endswith("*") or nota_raw.startswith("*"):
+                    # "*: NOTA EXTERNA" — nota de outra escola/rede lançada no e-cidade
+                    nota_raw = nota_raw.strip("* ").strip()
+                    externas.append(canon)
                 if i_n is None or not nota_raw:
                     notas[canon] = None
                 else:
@@ -13548,7 +13573,7 @@ def _ecidade_parse_csv(content_bytes):
             except ValueError:
                 tf = None
             alunos.append({"num": num_aluno, "nome": nome, "codigo_rede": codigo_rede, "situacao": situacao,
-                           "notas": notas, "faltas": faltas, "tf": tf, "pd": False})
+                           "notas": notas, "faltas": faltas, "tf": tf, "pd": False, "externas": externas})
         else:
             n_linhas_parecer = 1
             while i < len(linhas):
@@ -17020,6 +17045,93 @@ RF_ORDEM_RESUMO = ["aprovado", "aprovado_rf", "aprovado_conselho", "aprovado_dep
                    "incompleto", "fora"]
 COC_SIGLA_FINAL = {"aprovado": "AP", "aprovado_rf": "AP", "aprovado_conselho": "AP", "aprovado_dep": "DP", "retido": "Rep"}
 
+# Situações do e-cidade (legenda do relatório "Conselho de Classe") — 09/12/2026
+ECIDADE_SITUACOES = {
+    "AV": "Avançado", "CA": "Cancelado", "MA": "Matriculado", "TR": "Transferido Rede", "TF": "Transferido Fora",
+    "EV": "Evadido", "FA": "Falecido", "TT": "Troca de Turma", "TM": "Troca de Modalidade", "MI": "Matrícula Indevida",
+    "MT": "Matrícula Trancada", "RE": "Reclassificado", "DE": "Desistente", "CL": "Classificado", "INF": "Infrequente",
+    "AE": "Abandono Escolar", "IDF": "Matrícula Indeferida",
+}
+# situações que tiram o aluno da avaliação da turma → sigla que vai para a ata (doc. Encerramento 2026, item 3.3)
+COC_SIGLA_SAIDA_ECIDADE = {"TR": "TRANSF", "TF": "TRANSF", "EV": "EVA", "AE": "EVA", "FA": "FAL", "DE": "DES",
+                           "TT": "TT", "TM": "TM", "CA": "CA", "MI": "MI", "MT": "MT", "IDF": "IDF", "AV": "AV"}
+COC_ORIGENS = {
+    "": "— não informado —",
+    "outra_rede": "Aluno(a) oriundo(a) de outra rede de ensino",
+    "rede": "Aluno(a) oriundo(a) da rede municipal (notas anteriores no e-cidade)",
+    "retorno": "Aluno(a) que saiu e retornou à turma",
+    "inicio": "Matrícula no início do ano letivo",
+}
+
+
+def _coc_situacoes_ecidade(conn, ano, ids):
+    """Última sigla do e-cidade de cada aluno no ano (do trimestre mais recente importado)."""
+    if not ids:
+        return {}
+    ph = ",".join("?" * len(ids))
+    saida = {}
+    for r in conn.execute(f"""SELECT aluno_id, trimestre, sigla FROM ecidade_situacao WHERE ano = ? AND aluno_id IN ({ph})
+                              ORDER BY trimestre""", [ano] + list(ids)):
+        if r["sigla"]:
+            saida[r["aluno_id"]] = r["sigla"]
+    return saida
+
+
+def _coc_particularidades(conn, ano, ids=None):
+    """{aluno_id: {tri: set, exc: {disc: set}, data, origem, obs}}"""
+    q = "SELECT * FROM coc_particularidade WHERE ano = ?"
+    args = [ano]
+    if ids is not None:
+        if not ids:
+            return {}
+        q += f" AND aluno_id IN ({','.join('?' * len(ids))})"
+        args += list(ids)
+    saida = {}
+    for r in conn.execute(q, args):
+        tri = {int(x) for x in str(r["tri_avaliados"] or "1,2,3").split(",") if x.strip() in ("1", "2", "3")} or {1, 2, 3}
+        try:
+            exc = {k: {int(t) for t in v} for k, v in json.loads(r["excecoes_json"] or "{}").items()}
+        except (ValueError, TypeError, AttributeError):
+            exc = {}
+        saida[r["aluno_id"]] = {"tri": tri, "exc": exc, "data": r["data_matricula"], "origem": r["origem"] or "",
+                                "obs": r["observacao"] or ""}
+    return saida
+
+
+def _coc_texto_trimestres(tri):
+    tri = sorted(tri)
+    if tri == [1, 2, 3]:
+        return "avaliado(a) nos 3 trimestres"
+    if tri == [2, 3]:
+        return "avaliado(a) a partir do 2º trimestre"
+    if tri == [3]:
+        return "avaliado(a) a partir do 3º trimestre"
+    return "avaliado(a) no(s) " + " e ".join(f"{t}º" for t in tri) + " trimestre(s)"
+
+
+def _coc_texto_particularidade(num, part):
+    """Frase para as observações da ata (e para o diário/ficha individual)."""
+    if not part:
+        return []
+    textos = []
+    pedacos = [f"Aluno nº {num}"]
+    if part["data"]:
+        pedacos.append(f"matriculado(a) em {_coc_data_br(part['data'])}")
+    if part["origem"] and part["origem"] != "inicio":
+        pedacos.append(COC_ORIGENS[part["origem"]].replace("Aluno(a) ", "").replace("aluno(a) ", ""))
+    frase = ", ".join(pedacos) + "; " + _coc_texto_trimestres(part["tri"])
+    if part["tri"] != {1, 2, 3}:
+        frase += ", sendo o cômputo das médias feito com base nas notas dos trimestres cursados na Unidade Escolar atual"
+    textos.append(frase + ".")
+    for disc, ts in sorted(part["exc"].items()):
+        ts = sorted(t for t in ts if t in part["tri"])
+        if ts:
+            textos.append(f"Aluno nº {num}: média de {COC_NOME_COMPLETO.get(disc, disc)} calculada sem o(s) "
+                          + " e ".join(f"{t}º" for t in ts) + " trimestre(s)" + (f" ({part['obs']})" if part["obs"] else "") + ".")
+    if part["obs"] and not any(part["exc"].values()):
+        textos.append(f"Aluno nº {num}: {part['obs']}")
+    return textos
+
 
 def _rf_trunc(v, casas=1):
     """Corta (não arredonda), como a rede faz: 5,84 → 5,8 · 4,16 → 4,1 · 9,99 → 9,9."""
@@ -17136,10 +17248,22 @@ def _rf_calcular_turma(conn, ano, turma_id, incluir_saidas=False):
     base = conn.execute("""SELECT id, nome, numero, status, motivo_saida, COALESCE(educacao_especial,0) AS aee,
                                   COALESCE(remanejado,0) AS rem FROM alunos WHERE turma_id = ? ORDER BY numero, nome""",
                         (turma_id,)).fetchall()
-    base = [b for b in base if not b["rem"] and ((b["status"] or "ativo") == "ativo" or incluir_saidas)]
+    base = [b for b in base if not b["rem"]]
+    sit_ec = _coc_situacoes_ecidade(conn, ano, [b["id"] for b in base])
+
+    def _saiu(b):
+        return (b["status"] or "ativo") != "ativo" or sit_ec.get(b["id"]) in COC_SIGLA_SAIDA_ECIDADE
+    base = [b for b in base if incluir_saidas or not _saiu(b)]
     dados = {e["id"]: e for e in _boletim_dados_turma_multitrimestre(conn, ano, turma_id, somente_ativos=False)}
     ids = [b["id"] for b in base]
-    ativos = [b for b in base if (b["status"] or "ativo") == "ativo"]
+    ativos = [b for b in base if not _saiu(b)]
+    parts = _coc_particularidades(conn, ano, ids)
+    dias_ano = _coc_dias(conn, ano)
+    externas = set()
+    if ids:
+        for r in conn.execute(f"""SELECT bm.aluno_id, d.nome AS disc, bm.trimestre FROM boletim_medias bm JOIN disciplinas d ON d.id = bm.disciplina_id
+                                  WHERE bm.ano = ? AND COALESCE(bm.externa,0) = 1 AND bm.aluno_id IN ({",".join("?" * len(ids))})""", [ano] + ids):
+            externas.add((r["aluno_id"], _boletim_normalizar_disciplina(r["disc"]), r["trimestre"]))
     oferecidas = [d for d in COC_ATA_ORDEM
                   if any(v[0] is not None or v[1] for b in ativos for v in dados.get(b["id"], {"notas": {}})["notas"].get(d, {}).values())]
     rfs = {}
@@ -17163,8 +17287,8 @@ def _rf_calcular_turma(conn, ano, turma_id, incluir_saidas=False):
         dec = decisoes.get(b["id"])
         decd = dict(dec) if dec else {}
         num = b["numero"] if b["numero"] is not None else "__"
-        if (b["status"] or "ativo") != "ativo":
-            sig = _coc_sigla_saida(b["motivo_saida"])
+        if _saiu(b):
+            sig = COC_SIGLA_SAIDA_ECIDADE.get(sit_ec.get(b["id"])) or _coc_sigla_saida(b["motivo_saida"])
             alunos.append({"id": b["id"], "nome": b["nome"], "numero": b["numero"], "discs": [], "faltas": 0, "freq": None,
                            "freq_ok": True, "resultado": "saida", "sigla_saida": sig, "res3": "", "final": sig,
                            "motivos": [], "decisao": decd, "obs3": [], "obsf": [], "obs_curta": sig, "dependencias": [],
@@ -17173,24 +17297,37 @@ def _rf_calcular_turma(conn, ano, turma_id, incluir_saidas=False):
         pd = any(v[1] == "PD" for disc in e["notas"].values() for v in disc.values())
         fora = bool(b["aee"]) or pd
         obs3, obsf = [], []
+        part = parts.get(b["id"])
+        tri_base = part["tri"] if part else {1, 2, 3}
+        obsf.extend(_coc_texto_particularidade(num, part))
+        sig_ec = sit_ec.get(b["id"], "")
+        if sig_ec in ("RE", "CL", "INF"):
+            obsf.append(f"Aluno nº {num}: situação no e-cidade — {ECIDADE_SITUACOES[sig_ec]} ({sig_ec}).")
         discs = []
         for disc in oferecidas:
             tri = e["notas"].get(disc, {})
-            vals = {t: tri[t][0] for t in (1, 2, 3) if t in tri and tri[t][0] is not None}
+            tri_disc = sorted(tri_base - (part["exc"].get(disc, set()) if part else set()))
+            vals = {t: tri[t][0] for t in tri_disc if t in tri and tri[t][0] is not None}
             t10 = {t: _rf_decimos(v) for t, v in vals.items()}
-            it = {"disc": disc, "tris": [vals.get(t) for t in (1, 2, 3)], "faltam": [t for t in (1, 2, 3) if t not in vals],
+            it = {"disc": disc, "tris": [tri.get(t, (None, None))[0] for t in (1, 2, 3)], "tri_usados": tri_disc,
+                  "faltam": [t for t in tri_disc if t not in vals],
+                  "externas": [t for t in (1, 2, 3) if (b["id"], disc, t) in externas],
                   "soma": None, "ma": None, "ma10": None, "precisa": None, "rf": None, "mf": None, "sit": "incompleta",
-                  "etapa": aprov.get((b["id"], disc)), "nota_alterada": None, "ma_original": None}
-            if it["faltam"]:
+                  "etapa": aprov.get((b["id"], disc)), "nota_alterada": None, "ma_original": None, "novo_t3": None}
+            if it["faltam"] or not tri_disc:
+                if not tri_disc:
+                    it["faltam"] = [1, 2, 3]
                 discs.append(it)
                 continue
             soma10 = sum(t10.values())
-            ma10 = soma10 // 3
+            ma10 = soma10 // len(tri_disc)
+            if 3 in tri_disc:
+                it["novo_t3"] = 50 * len(tri_disc) - sum(v for t, v in t10.items() if t != 3)
             it.update(soma=soma10 / 10, ma10=ma10, ma=ma10 / 10, ma_original=ma10 / 10)
             if ma10 >= 50:
                 it.update(sit="aprovado", mf=ma10 / 10)
-            elif it["etapa"] == "3tri":
-                novo_t3 = 150 - t10[1] - t10[2]
+            elif it["etapa"] == "3tri" and it["novo_t3"] is not None:
+                novo_t3 = it["novo_t3"]
                 it.update(sit="coc3", nota_alterada=novo_t3 / 10, ma=5.0, ma10=50, mf=5.0)
                 obs3.append(f"Aluno nº {num} aprovado pelo COC tendo a nota do 3º trimestre de {COC_NOME_COMPLETO[disc]} "
                             f"alterada para {_d10(novo_t3)} ficando com Média Final 5,0 (cinco vírgula zero), "
@@ -17214,8 +17351,14 @@ def _rf_calcular_turma(conn, ano, turma_id, incluir_saidas=False):
 
         # frequência
         fal = faltas.get(b["id"], {"total": 0, "tri": {}, "disc": {}})
-        freq = max(0.0, 100.0 * (aulas["total"] - fal["total"]) / aulas["total"]) if aulas["total"] else None
-        freq_baixa = fal["total"] > limite
+        aulas_al, limite_al = aulas["total"], limite
+        if tri_base != {1, 2, 3}:
+            # só os trimestres cursados na escola (matrícula em curso)
+            aulas_al = sum(dias_ano[t] for t in tri_base) * COC_AULAS_DIA
+            limite_al = _coc_limite_faltas(aulas_al)
+            fal = dict(fal, total=sum(n for t, n in fal["tri"].items() if t in tri_base))
+        freq = max(0.0, 100.0 * (aulas_al - fal["total"]) / aulas_al) if aulas_al else None
+        freq_baixa = fal["total"] > limite_al
         fsit = decd.get("freq_situacao") or ""
         freq_ok = (not freq_baixa) or bool(fsit)
         if freq_baixa and fsit:
@@ -17304,10 +17447,20 @@ def _rf_calcular_turma(conn, ano, turma_id, incluir_saidas=False):
             curta.append("Dep.: " + ", ".join(COC_ATA_ABREV[x] for x in dependencias))
         if fora:
             curta.append("Relatório" if not decd.get("curriculo_ee") else COC_CURRICULOS_EE[decd["curriculo_ee"]].split(" (")[0])
+        if part and part["tri"] != {1, 2, 3}:
+            curta.append({frozenset({2, 3}): "Aval. a partir do 2º tri", frozenset({3}): "Aval. a partir do 3º tri"}.get(
+                frozenset(part["tri"]), "Aval. " + "/".join(f"{t}º" for t in sorted(part["tri"])) + " tri"))
+        if part and any(part["exc"].values()):
+            curta.append("Média sem tri.: " + ", ".join(COC_ATA_ABREV.get(d, d) for d, ts in part["exc"].items() if ts))
+        if sig_ec in ("RE", "CL", "INF"):
+            curta.append(sig_ec)
+        if any(d["externas"] for d in discs):
+            curta.append("* nota externa")
         alunos.append({
             "id": b["id"], "nome": b["nome"], "numero": b["numero"], "discs": discs, "faltas": fal["total"],
             "faltas_tri": fal["tri"], "faltas_disc": fal["disc"], "freq": freq, "freq_baixa": freq_baixa,
-            "freq_ok": freq_ok, "freq_situacao": fsit, "resultado": res, "res3": res3,
+            "freq_ok": freq_ok, "freq_situacao": fsit, "resultado": res, "res3": res3, "aulas": aulas_al, "limite": limite_al,
+            "particularidade": part, "sigla_ecidade": sig_ec,
             "final": COC_SIGLA_FINAL.get(res, ""), "motivos": motivos, "decisao": decd, "obs3": obs3, "obsf": obsf,
             "obs_curta": " · ".join(curta), "dependencias": dependencias, "n_rf": sum(1 for s in sits if s != "aprovado"),
             "teve_pf": teve_pf, "fora_motivo": ("AEE" if b["aee"] else "Parecer descritivo") if fora else "",
@@ -17449,6 +17602,9 @@ def boletim_resultado_final(request: Request, ano: Optional[int] = None, turma_i
             res_html += f'<div class="rf-sub" style="color:var(--text-muted);">{html.escape("; ".join(a["motivos"]))}</div>'
         if a["obs_curta"]:
             res_html += f'<div class="rf-sub" style="color:#6d28d9;">{html.escape(a["obs_curta"])}</div>'
+        if a["resultado"] == "incompleto" and sou_gestao:
+            res_html += (f'<div class="rf-sub"><a href="/conselho/particularidades?ano={ano}&aluno_id={a["id"]}">📌 Chegou no meio do ano / '
+                         f'sem nota em algum trimestre? Registre a particularidade</a></div>')
         acao = (f'<a class="btn" style="padding:2px 10px;font-size:12px;margin-top:4px;" href="/conselho/aluno/{a["id"]}?ano={ano}">⚖️ Conselho</a>'
                 if sou_gestao else "")
         linhas += (f'<tr><td class="rf-c rf-muted">{a["numero"] if a["numero"] is not None else ""}</td>'
@@ -17653,9 +17809,14 @@ def coc_aluno(request: Request, aluno_id: int, ano: Optional[int] = None, msg: s
     dec = a["decisao"]
     linhas = ""
     for d in a["discs"]:
-        tris = "".join(f'<td class="c">{_rf_fmt_nota(v)}</td>' for v in d["tris"])
+        tris = "".join(
+            (f'<td class="c" style="color:#94a3b8;text-decoration:line-through;" title="Não entra na média (particularidade do aluno)">{_rf_fmt_nota(v)}</td>'
+             if t not in d["tri_usados"] else
+             f'<td class="c">{_rf_fmt_nota(v)}{"<sup>*</sup>" if t in d["externas"] else ""}</td>')
+            for t, v in zip((1, 2, 3), d["tris"]))
         if d["sit"] == "incompleta":
-            sit = '<span class="rf-inc">nota incompleta</span>'
+            sit = ('<span class="rf-inc">falta nota do ' + " e ".join(f"{t}º" for t in d["faltam"]) + ' tri</span> '
+                   f'<a href="/conselho/particularidades?ano={ano}&aluno_id={aluno_id}" style="font-size:11px;">📌 registrar particularidade</a>')
         elif d["sit"] == "aprovado":
             sit = '<span style="color:#15803d;font-weight:600;">aprovado</span>'
         else:
@@ -17667,13 +17828,12 @@ def coc_aluno(request: Request, aluno_id: int, ano: Optional[int] = None, msg: s
                                     if d["rf"] is not None else '<span class="rf-ruim">não fez a PF</span>')}[d["sit"]]
         opc = ""
         if d["ma_original"] is not None and d["ma_original"] < 5.0 and not d["faltam"]:
-            t1, t2 = (_rf_decimos(d["tris"][0]), _rf_decimos(d["tris"][1]))
-            novo_t3 = 150 - t1 - t2
+            novo_t3 = d["novo_t3"] if d["novo_t3"] is not None else 0
             precisa10 = 100 - int(round(d["ma_original"] * 10))
             atual = d["etapa"] or ""
             opc = f"""<select name="aprov_{html.escape(d['disc'])}" style="margin:0;font-size:12px;max-width:330px;">
                 <option value="">— não aprovar pelo COC —</option>
-                <option value="3tri"{" selected" if atual == "3tri" else ""}>COC 3º tri: 3º trimestre alterado para {_d10(novo_t3)}{" (acima de 10!)" if novo_t3 > 100 else ""} → média 5,0</option>
+                {f'<option value="3tri"{" selected" if atual == "3tri" else ""}>COC 3º tri: 3º trimestre alterado para {_d10(novo_t3)}{" (acima de 10!)" if novo_t3 > 100 else ""} → média 5,0</option>' if d["novo_t3"] is not None else ""}
                 <option value="final"{" selected" if atual == "final" else ""}>COC Final: Prova Final alterada para {_d10(precisa10)} → média final 5,0</option>
             </select>"""
         linhas += (f'<tr><td><strong>{COC_NOME_COMPLETO[d["disc"]]}</strong></td>{tris}'
@@ -17689,7 +17849,7 @@ def coc_aluno(request: Request, aluno_id: int, ano: Optional[int] = None, msg: s
                                     ("AP/D", "AP/D — Aprovado com Dependência"), ("REP", "REP — Reprovado")))
     obs_todas = a["obs3"] + a["obsf"]
     prev_obs = "".join(f"<li>{html.escape(o)}</li>" for o in obs_todas) or '<li class="rf-muted">Nenhuma observação gerada.</li>'
-    freq_txt = (f'{_rf_fmt(a["freq"], 1)}% — {a["faltas"]} falta(s) de {calc["aulas"]} aulas (limite {calc["limite_faltas"]})'
+    freq_txt = (f'{_rf_fmt(a["freq"], 1)}% — {a["faltas"]} falta(s) de {a["aulas"]} aulas (limite {a["limite"]})'
                 if a["freq"] is not None else "—")
     content = f"""
     <style>
@@ -17838,7 +17998,7 @@ def coc_frequencia(request: Request, ano: Optional[int] = None, turma_id: Option
         linhas += (f'<tr><td>{html.escape(a["turma_nome"])}</td><td class="c">{a["numero"] if a["numero"] is not None else ""}</td>'
                    f'<td><strong>{html.escape(a["nome"])}</strong></td>{tri}<td class="c"><strong>{a["faltas"]}</strong></td>'
                    f'<td class="c" style="font-weight:700;{"color:var(--red);" if a["freq_baixa"] else ""}">{_rf_fmt(a["freq"], 1)}%</td>'
-                   f'<td class="c">{max(0, a["faltas"] - limite) or "—"}</td><td style="font-size:11.5px;">{pior}</td>'
+                   f'<td class="c">{max(0, a["faltas"] - a["limite"]) or "—"}</td><td style="font-size:11.5px;">{pior}</td>'
                    f'<td>{situacao}</td><td class="no-print">{acao}</td></tr>')
     if not linhas:
         linhas = '<tr><td colspan="11" style="padding:14px;color:var(--text-muted);">Nenhum aluno nesta seleção.</td></tr>'
@@ -18254,6 +18414,180 @@ def coc_reclassificacao(request: Request, ano: Optional[int] = None, aluno_id: O
 </body></html>""")
 
 
+# ---------------- PARTICULARIDADES DOS ALUNOS (matrícula em curso etc.) ----------------
+@app.get("/conselho/particularidades", response_class=HTMLResponse)
+def coc_particularidades(request: Request, ano: Optional[int] = None, aluno_id: Optional[str] = None, msg: str = ""):
+    prof = get_current_professor(request)
+    if not _coc_eh_gestao(prof):
+        return RedirectResponse("/conselho", status_code=303)
+    conn = get_db()
+    if ano is None:
+        ano = _coc_ano_padrao(conn)
+    turmas = conn.execute("SELECT id, nome FROM turmas WHERE ano_letivo = ? ORDER BY nome", (ano,)).fetchall()
+    tnome = {t["id"]: str(t["nome"]) for t in turmas}
+    alvo = int(aluno_id) if aluno_id and str(aluno_id).isdigit() else None
+    parts = _coc_particularidades(conn, ano)
+    alunos_info = {}
+    if parts:
+        for r in conn.execute(f"SELECT id, nome, numero, turma_id FROM alunos WHERE id IN ({','.join('?' * len(parts))})", list(parts)):
+            alunos_info[r["id"]] = r
+    # sugestões: alunos com nota faltando em algum trimestre
+    sugestoes = []
+    for t in turmas:
+        for a in _rf_calcular_turma(conn, ano, t["id"])["alunos"]:
+            if a["resultado"] == "incompleto" and a["id"] not in parts:
+                faltas_txt = {}
+                for d in a["discs"]:
+                    for tr in d["faltam"]:
+                        faltas_txt.setdefault(tr, []).append(COC_ATA_ABREV.get(d["disc"], d["disc"]))
+                sugestoes.append((t["nome"], a, faltas_txt))
+    form_html = ""
+    if alvo:
+        al = conn.execute("SELECT a.id, a.nome, a.numero, t.nome AS turma_nome FROM alunos a JOIN turmas t ON t.id = a.turma_id WHERE a.id = ?",
+                          (alvo,)).fetchone()
+        if al:
+            pa = parts.get(alvo) or {"tri": {1, 2, 3}, "exc": {}, "data": "", "origem": "", "obs": ""}
+            tri_chk = "".join(f'<label style="margin:0;display:inline-flex;gap:4px;align-items:center;font-weight:600;"><input type="checkbox" name="tri" value="{t}"'
+                              f'{" checked" if t in pa["tri"] else ""}> {t}º trimestre</label>' for t in (1, 2, 3))
+            org = "".join(f'<option value="{k}"{" selected" if pa["origem"] == k else ""}>{html.escape(v)}</option>' for k, v in COC_ORIGENS.items())
+            exc_rows = "".join(
+                f'<tr><td style="padding:3px 8px;">{COC_NOME_COMPLETO[d]}</td>'
+                + "".join(f'<td style="text-align:center;"><input type="checkbox" name="exc_{html.escape(d)}" value="{t}"'
+                          f'{" checked" if t in pa["exc"].get(d, set()) else ""}></td>' for t in (1, 2, 3)) + '</tr>'
+                for d in COC_ATA_ORDEM)
+            form_html = f"""
+            <form method="post" action="/conselho/particularidades" class="card" style="padding:14px 16px;margin-bottom:16px;border:2px solid var(--accent);">
+              <input type="hidden" name="ano" value="{ano}"><input type="hidden" name="aluno_id" value="{alvo}">
+              <div style="font-weight:800;font-size:15px;margin-bottom:8px;">📌 {html.escape(al["nome"])} — Turma {html.escape(str(al["turma_nome"]))}, nº {al["numero"] if al["numero"] is not None else "—"}</div>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;">
+                <div>
+                  <label>Data da matrícula<input type="date" name="data_matricula" value="{pa["data"] or ""}"></label>
+                  <label>Origem<select name="origem">{org}</select></label>
+                  <div style="font-weight:600;font-size:13px;margin:6px 0 4px;">Trimestres em que foi avaliado(a) nesta escola</div>
+                  <div style="display:flex;gap:12px;flex-wrap:wrap;">{tri_chk}</div>
+                  <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px;">Ex.: veio de outra rede em agosto → marque só 2º e 3º. Aluno da rede com notas do
+                    1º trimestre no e-cidade → deixe os três marcados. A média e a frequência passam a usar só os trimestres marcados.</div>
+                </div>
+                <div>
+                  <div style="font-weight:600;font-size:13px;margin-bottom:4px;">Disciplina sem nota em algum trimestre (não entra na média dela)</div>
+                  <table style="font-size:12.5px;border-collapse:collapse;"><thead><tr><th style="text-align:left;padding:3px 8px;">Componente</th>
+                    <th>1º</th><th>2º</th><th>3º</th></tr></thead><tbody>{exc_rows}</tbody></table>
+                  <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px;">Ex.: Arte do 1º trimestre sem professor na disciplina.</div>
+                </div>
+              </div>
+              <label style="margin-top:8px;">Observação (vai para a ata; ex.: "Sem professor na disciplina", "Não foi avaliada no 2º trimestre")
+                <input type="text" name="observacao" maxlength="300" value="{html.escape(pa["obs"] or "")}"></label>
+              <div class="page-actions" style="margin-top:10px;">
+                <button type="submit" class="btn btn-primary">💾 Salvar particularidade</button>
+                {'<button type="submit" name="excluir" value="1" class="btn" style="color:var(--red);" onclick="return confirm(&quot;Apagar a particularidade deste aluno?&quot;);">🗑️ Apagar</button>' if alvo in parts else ''}
+                <a class="btn" href="/conselho/particularidades?ano={ano}">Cancelar</a>
+              </div>
+            </form>"""
+    conn.close()
+    linhas = ""
+    for aid, pa in sorted(parts.items(), key=lambda x: (tnome.get(alunos_info[x[0]]["turma_id"], "") if x[0] in alunos_info else "",
+                                                       (alunos_info[x[0]]["numero"] or 0) if x[0] in alunos_info else 0)):
+        al = alunos_info.get(aid)
+        if not al:
+            continue
+        exc = "; ".join(f'{COC_ATA_ABREV.get(d, d)}: sem {"/".join(f"{t}º" for t in sorted(ts))}' for d, ts in pa["exc"].items() if ts)
+        linhas += (f'<tr><td>{html.escape(tnome.get(al["turma_id"], "?"))}</td><td class="c">{al["numero"] if al["numero"] is not None else ""}</td>'
+                   f'<td><strong>{html.escape(al["nome"])}</strong></td><td>{_coc_data_br(pa["data"]) if pa["data"] else "—"}</td>'
+                   f'<td style="font-size:12px;">{html.escape(COC_ORIGENS.get(pa["origem"], "")) if pa["origem"] else "—"}</td>'
+                   f'<td style="font-size:12px;">{_coc_texto_trimestres(pa["tri"])}</td><td style="font-size:12px;">{html.escape(exc) or "—"}</td>'
+                   f'<td style="font-size:12px;">{html.escape(pa["obs"])}</td>'
+                   f'<td><a class="btn" style="padding:2px 10px;font-size:12px;" href="/conselho/particularidades?ano={ano}&aluno_id={aid}">✏️</a></td></tr>')
+    sug_html = ""
+    if sugestoes:
+        itens = "".join(
+            f'<li><strong>{html.escape(a["nome"])}</strong> ({html.escape(str(tn))}, nº {a["numero"] if a["numero"] is not None else "—"}) — falta nota: '
+            + "; ".join(f'{t}º tri ({", ".join(ds)})' for t, ds in sorted(ft.items()))
+            + f' · <a href="/conselho/particularidades?ano={ano}&aluno_id={a["id"]}">📌 registrar</a></li>'
+            for tn, a, ft in sugestoes)
+        sug_html = f"""
+        <div class="card" style="padding:12px 16px;margin-bottom:16px;border:1px solid #f59e0b;">
+          <div style="font-weight:700;margin-bottom:4px;">⏳ Alunos com nota faltando em algum trimestre ({len(sugestoes)})</div>
+          <div style="font-size:12px;color:var(--text-muted);margin-bottom:6px;">Se o aluno chegou no meio do ano ou não foi avaliado em algum trimestre/disciplina,
+            registre a particularidade. Se for nota que ainda vai ser lançada/importada, é só aguardar.</div>
+          <ul style="margin:0;padding-left:18px;font-size:13px;line-height:1.7;">{itens}</ul></div>"""
+    escolher = ""
+    content = f"""
+    <style>.pt-tab {{ width:100%; border-collapse:collapse; font-size:13px; }}
+      .pt-tab th {{ background:var(--bg-subtle); padding:6px 8px; text-align:left; font-size:12px; }}
+      .pt-tab td {{ padding:6px 8px; border-top:1px solid var(--border); }} .pt-tab .c {{ text-align:center; }}</style>
+    <div class="page-header"><h1>📌 Particularidades dos alunos ({ano})</h1>
+      <p class="subtitle">Alunos matriculados em curso, vindos de outra rede ou da rede, que não foram avaliados em algum trimestre ou ficaram sem nota em
+      alguma disciplina. O Resultado Final e as atas usam só os trimestres cursados (doc. Encerramento {ano}: “o cômputo das médias será feito com base
+      nas notas obtidas nos trimestres cursados na Unidade Escolar atual”) e o texto entra nas observações da ata.</p></div>
+    {'<div style="background:var(--green-bg);color:var(--green);border:1px solid var(--green);padding:10px 14px;border-radius:6px;margin-bottom:12px;font-size:13px;">Particularidade salva.</div>' if msg == "ok" else ''}
+    {form_html}
+    {sug_html}
+    <div class="card" style="padding:0;overflow-x:auto;">
+      <div style="padding:10px 14px;font-weight:700;">Particularidades registradas ({len(linhas and parts)})</div>
+      <table class="pt-tab"><thead><tr><th>Turma</th><th class="c">Nº</th><th>Aluno</th><th>Matrícula</th><th>Origem</th><th>Avaliação</th>
+        <th>Disciplina sem nota</th><th>Observação</th><th></th></tr></thead>
+      <tbody>{linhas or '<tr><td colspan="9" style="padding:12px;color:var(--text-muted);">Nenhuma ainda. Para registrar, use o link 📌 ao lado do aluno (aqui em cima, no Resultado Final ou na tela ⚖️ Conselho do aluno), ou procure o aluno abaixo.</td></tr>'}</tbody></table>
+    </div>
+    <form method="get" class="card" style="padding:12px 16px;margin-top:14px;display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;">
+      <input type="hidden" name="ano" value="{ano}">
+      <label style="margin:0;flex:1 1 320px;">Registrar para outro aluno (escolha)
+        <select name="aluno_id" id="pt-aluno"><option value="">— escolha a turma e o aluno —</option>{escolher}</select></label>
+      <button type="submit" class="btn">📌 Abrir</button>
+    </form>
+    <script>
+    fetch('/conselho/particularidades/alunos?ano={ano}').then(r => r.json()).then(function(lista) {{
+        var s = document.getElementById('pt-aluno');
+        lista.forEach(function(a) {{ var o = document.createElement('option'); o.value = a[0]; o.textContent = a[1]; s.appendChild(o); }});
+    }});
+    </script>"""
+    return HTMLResponse(render_page("Particularidades", content, active="conselho-particularidades"))
+
+
+@app.get("/conselho/particularidades/alunos")
+def coc_particularidades_alunos(request: Request, ano: int):
+    prof = get_current_professor(request)
+    if not _coc_eh_gestao(prof):
+        return JSONResponse([])
+    conn = get_db()
+    rows = conn.execute("""SELECT a.id, a.nome, a.numero, t.nome AS turma FROM alunos a JOIN turmas t ON t.id = a.turma_id
+                           WHERE t.ano_letivo = ? AND COALESCE(a.status,'ativo')='ativo' AND COALESCE(a.remanejado,0)=0
+                           ORDER BY t.nome, a.numero, a.nome""", (ano,)).fetchall()
+    conn.close()
+    return JSONResponse([[r["id"], f'{r["turma"]} · nº {r["numero"] if r["numero"] is not None else "—"} · {r["nome"]}'] for r in rows])
+
+
+@app.post("/conselho/particularidades")
+async def coc_particularidades_salvar(request: Request):
+    prof = get_current_professor(request)
+    if not _coc_eh_gestao(prof):
+        return RedirectResponse("/conselho", status_code=303)
+    form = await request.form()
+    ano = int(form.get("ano") or 0)
+    aid = int(form.get("aluno_id") or 0)
+    conn = get_db()
+    if form.get("excluir"):
+        conn.execute("DELETE FROM coc_particularidade WHERE aluno_id = ? AND ano = ?", (aid, ano))
+    else:
+        tri = sorted({int(t) for t in form.getlist("tri") if str(t) in ("1", "2", "3")}) or [1, 2, 3]
+        exc = {}
+        for d in COC_ATA_ORDEM:
+            ts = sorted({int(t) for t in form.getlist(f"exc_{d}") if str(t) in ("1", "2", "3")})
+            if ts:
+                exc[d] = ts
+        org = str(form.get("origem") or "")
+        org = org if org in COC_ORIGENS else ""
+        conn.execute("""INSERT INTO coc_particularidade (aluno_id, ano, data_matricula, origem, tri_avaliados, excecoes_json, observacao,
+                            atualizado_por, atualizado_em) VALUES (?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+                        ON CONFLICT(aluno_id, ano) DO UPDATE SET data_matricula = excluded.data_matricula, origem = excluded.origem,
+                            tri_avaliados = excluded.tri_avaliados, excecoes_json = excluded.excecoes_json,
+                            observacao = excluded.observacao, atualizado_por = excluded.atualizado_por, atualizado_em = CURRENT_TIMESTAMP""",
+                     (aid, ano, str(form.get("data_matricula") or "")[:10] or None, org, ",".join(map(str, tri)),
+                      json.dumps(exc, ensure_ascii=False), " ".join(str(form.get("observacao") or "").split())[:300] or None, prof["id"]))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(f"/conselho/particularidades?ano={ano}&msg=ok", status_code=303)
+
+
 # ---------------- PAINEL DO CONSELHO DE CLASSE ----------------
 @app.get("/conselho", response_class=HTMLResponse)
 def coc_painel(request: Request, ano: Optional[int] = None):
@@ -18292,7 +18626,8 @@ def coc_painel(request: Request, ano: Optional[int] = None):
         ("🎓", "Resultado Final e Prova Final", "/boletim/resultado-final", "Médias anuais, lançamento da Prova Final, AP / AP-D / Rep."),
     ]
     if sou_gestao:
-        passos += [("⚖️", "Decisões do Conselho", "/boletim/resultado-final", "Em cada aluno: aprovar alterando a nota, reclassificar, amparo legal."),
+        passos += [("📌", "Particularidades dos alunos", "/conselho/particularidades", "Matrícula em curso, trimestres avaliados, disciplina sem nota."),
+                   ("⚖️", "Decisões do Conselho", "/boletim/resultado-final", "Em cada aluno: aprovar alterando a nota, reclassificar, amparo legal."),
                    ("📜", "Atas (Anexo II e III)", "/conselho/ata", "Ata do COC do 3º trimestre e Final preenchida e Relatório de Reclassificação."),
                    ("🧭", "Enturmação do próximo ano", "/boletim/enturmacao", "Possível montagem das turmas a partir das indicações.")]
     cards = "".join(f'<a href="{u}" class="coc-passo"><div class="coc-n">{i + 1}</div><div><div class="coc-t">{e} {t}</div>'
