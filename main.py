@@ -9176,7 +9176,7 @@ def render_page(title: str, content: str, active: str = "", head_extra: str = ""
                 {nav_item("/norteador", "norteador", "🧭", "Meus Documentos Norteadores") if professor else ""}
                 {nav_item("/norteador/calendario", "norteador-calendario", "📅", "Calendário do Trimestre") if (professor and (professor.get("is_admin") or professor.get("is_gestor"))) else ""}
                 {horarios.itens_menu(professor, nav_item)}
-                {('<div class="sidebar-section">Conselho de Classe</div>' + nav_item("/conselho", "conselho-painel", "🏛️", "Painel do Conselho") + nav_item("/boletim/analise", "boletim-analise", "📝", "Análise COC") + nav_item("/boletim/estudantes", "boletim-estudantes", "👥", "Mapa de notas") + nav_item("/boletim/soma-trimestres", "boletim-soma-trimestres", "➕", "Soma dos trimestres") + nav_item("/conselho/frequencia", "conselho-frequencia", "🗓️", "Frequência (reprov. por falta)") + nav_item("/boletim/resultado-final", "boletim-resultado-final", "🎓", "Resultado Final e Prova Final") + ((nav_item("/conselho/particularidades", "conselho-particularidades", "📌", "Particularidades dos alunos") + nav_item("/conselho/ata", "conselho-ata", "📜", "Atas do Conselho") + nav_item("/boletim/enturmacao", "boletim-enturmacao", "🧭", "Enturmação (próximo ano)")) if (professor.get("is_admin") or professor.get("is_gestor")) else "")) if professor else ""}
+                {('<div class="sidebar-section">Conselho de Classe</div>' + nav_item("/conselho", "conselho-painel", "🏛️", "Painel do Conselho") + nav_item("/boletim/analise", "boletim-analise", "📝", "Análise COC") + nav_item("/boletim/estudantes", "boletim-estudantes", "👥", "Mapa de notas") + nav_item("/boletim/soma-trimestres", "boletim-soma-trimestres", "➕", "Soma dos trimestres") + nav_item("/conselho/frequencia", "conselho-frequencia", "🗓️", "Frequência (reprov. por falta)") + nav_item("/boletim/resultado-final", "boletim-resultado-final", "🎓", "Resultado Final e Prova Final") + ((nav_item("/conselho/particularidades", "conselho-particularidades", "📌", "Particularidades dos alunos") + nav_item("/conselho/reclassificacoes", "conselho-reclassificacao", "📄", "Reclassificação (Anexo III)") + nav_item("/conselho/ata", "conselho-ata", "📜", "Atas do Conselho") + nav_item("/boletim/enturmacao", "boletim-enturmacao", "🧭", "Enturmação (próximo ano)")) if (professor.get("is_admin") or professor.get("is_gestor")) else "")) if professor else ""}
                 <div class="sidebar-section">Análises pedagógicas</div>
                 {(nav_item("/boletim/dashboard", "boletim-dashboard", "📊", "Dashboard Pedagógico") + nav_item("/boletim/comparativo", "boletim-comparativo", "🔄", "Comparativo") + nav_item("/boletim/relatorio-geral", "boletim-relatorio-geral", "📄", "Relatório Geral") + nav_item("/boletim/relatorio-turma", "boletim-relatorio-turma", "📄", "Relatório por Turma")) if professor else ""}
                 {nav_item("/boletim/produtividade", "boletim-produtividade", "📈", "Produtividade SME") if (professor and (professor.get("is_admin") or professor.get("is_gestor"))) else ""}
@@ -18809,6 +18809,78 @@ async def coc_ata_salvar(request: Request):
 
 
 # ---------------- RELATÓRIO DE RECLASSIFICAÇÃO (ANEXO III) ----------------
+@app.get("/conselho/reclassificacoes", response_class=HTMLResponse)
+def coc_reclassificacoes_tela(request: Request, ano: Optional[int] = None, turma_id: Optional[str] = None):
+    """Tela da Reclassificação (09/12/2026): lista quem está abaixo de 75% de frequência (já
+    descontado o abono de atestados), mostra a situação de cada um e leva direto para a decisão
+    do Conselho e para a impressão do Anexo III."""
+    prof = get_current_professor(request)
+    if not _coc_eh_gestao(prof):
+        return RedirectResponse("/conselho", status_code=303)
+    turma_id = int(turma_id) if turma_id and str(turma_id).strip().isdigit() else None
+    conn = get_db()
+    if ano is None:
+        ano = _coc_ano_padrao(conn)
+    turmas = conn.execute("SELECT id, nome FROM turmas WHERE ano_letivo = ? ORDER BY nome", (ano,)).fetchall()
+    linhas = ""
+    n_reclass = n_pend = n_amparo = 0
+    for t in turmas:
+        if turma_id and t["id"] != turma_id:
+            continue
+        for a in _rf_calcular_turma(conn, ano, t["id"])["alunos"]:
+            if a["resultado"] == "saida" or a["freq"] is None or not a.get("freq_bruta_baixa"):
+                continue
+            fs = a["freq_situacao"]
+            if a["usou_abono"] and not fs:
+                continue  # o abono de atestado já resolveu: não precisa reclassificar
+            if fs == "reclassificado":
+                n_reclass += 1
+                sit = '<span style="color:#15803d;font-weight:700;">✅ Reclassificado</span>'
+                acao = (f'<a class="btn btn-primary" style="padding:3px 10px;font-size:12px;" target="_blank" '
+                        f'href="/conselho/reclassificacao?ano={ano}&aluno_id={a["id"]}">📄 Imprimir Anexo III</a>')
+            elif fs:
+                n_amparo += 1
+                sit = f'<span style="color:#0f766e;font-weight:600;">{html.escape(COC_FREQ_SITUACOES[fs].split(" (")[0])}</span>'
+                acao = '<span style="font-size:12px;color:var(--text-muted);">amparo legal (sem Anexo III)</span>'
+            else:
+                n_pend += 1
+                sit = '<span style="color:#b91c1c;font-weight:700;">⏳ Aguarda decisão do Conselho</span>'
+                acao = ""
+            freq_txt = f'{_rf_fmt(a["freq"], 1)}%'
+            if a["abono"]:
+                freq_txt += f'<div style="font-size:11px;color:#0f766e;">🩺 com abono: {_rf_fmt(a["freq_abono"], 1)}%</div>' if a["freq_abono"] is not None else ""
+            linhas += (f'<tr><td>{html.escape(str(t["nome"]))}</td><td class="c">{a["numero"] if a["numero"] is not None else ""}</td>'
+                       f'<td><strong>{html.escape(a["nome"])}</strong></td><td class="c">{a["faltas"]} / {a["aulas"]}</td>'
+                       f'<td class="c" style="font-weight:700;color:var(--red);">{freq_txt}</td><td>{sit}</td>'
+                       f'<td style="white-space:nowrap;"><a class="btn" style="padding:3px 10px;font-size:12px;" href="/conselho/aluno/{a["id"]}?ano={ano}">⚖️ Decidir</a> {acao}</td></tr>')
+    conn.close()
+    turma_opts = '<option value="">Todas as turmas</option>' + "".join(
+        f'<option value="{t["id"]}"{" selected" if t["id"] == turma_id else ""}>Turma {html.escape(str(t["nome"]))}</option>' for t in turmas)
+    content = f"""
+    <style>.rc-tab {{ width:100%; border-collapse:collapse; font-size:13px; }}
+      .rc-tab th {{ background:var(--bg-subtle); padding:7px 8px; text-align:left; font-size:12px; }}
+      .rc-tab td {{ padding:7px 8px; border-top:1px solid var(--border); }} .rc-tab .c {{ text-align:center; }}</style>
+    <div class="page-header"><h1>📄 Reclassificação (Anexo III) — {ano}</h1>
+      <p class="subtitle">Alunos com frequência anual abaixo de 75% (já descontadas as faltas abonadas por atestado). Para reclassificar: clique em
+      <strong>⚖️ Decidir</strong> → no quadro Frequência escolha <strong>“Reclassificado”</strong> → Salvar. Depois é só imprimir o Anexo III aqui.</p></div>
+    <form method="get" style="background:var(--bg-subtle);padding:12px 16px;border-radius:8px;margin-bottom:14px;display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;">
+      <input type="hidden" name="ano" value="{ano}">
+      <label style="margin:0;flex:1 1 200px;">Turma<select name="turma_id" onchange="this.form.submit()">{turma_opts}</select></label>
+      <a class="btn btn-primary" target="_blank" href="/conselho/reclassificacao?ano={ano}{f'&turma_id={turma_id}' if turma_id else ''}">🖨️ Imprimir todos os Anexos III {"da turma" if turma_id else "da escola"} ({n_reclass})</a>
+    </form>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px;font-size:13px;">
+      <div class="card" style="padding:8px 14px;"><strong style="color:#15803d;font-size:20px;">{n_reclass}</strong> reclassificado(s)</div>
+      <div class="card" style="padding:8px 14px;"><strong style="color:#b91c1c;font-size:20px;">{n_pend}</strong> aguardando decisão</div>
+      <div class="card" style="padding:8px 14px;"><strong style="color:#0f766e;font-size:20px;">{n_amparo}</strong> com amparo legal</div>
+    </div>
+    <div class="card" style="padding:0;overflow-x:auto;">
+      <table class="rc-tab"><thead><tr><th>Turma</th><th class="c">Nº</th><th>Estudante</th><th class="c">Faltas / aulas</th><th class="c">Frequência</th>
+        <th>Situação</th><th></th></tr></thead>
+      <tbody>{linhas or '<tr><td colspan="7" style="padding:14px;color:var(--text-muted);">Nenhum aluno abaixo de 75% de frequência. Se as faltas do 3º trimestre ainda não foram importadas do e-cidade, importe primeiro.</td></tr>'}</tbody></table>
+    </div>"""
+    return HTMLResponse(render_page("Reclassificação", content, active="conselho-reclassificacao"))
+
+
 @app.get("/conselho/reclassificacao", response_class=HTMLResponse)
 def coc_reclassificacao(request: Request, ano: Optional[int] = None, aluno_id: Optional[str] = None, turma_id: Optional[str] = None):
     prof = get_current_professor(request)
@@ -19112,6 +19184,7 @@ def coc_painel(request: Request, ano: Optional[int] = None):
     ]
     if sou_gestao:
         passos += [("📌", "Particularidades dos alunos", "/conselho/particularidades", "Matrícula em curso, trimestres avaliados, disciplina sem nota."),
+                   ("📄", "Reclassificação (Anexo III)", "/conselho/reclassificacoes", "Quem está abaixo de 75%, reclassificar e imprimir o Relatório de Reclassificação."),
                    ("⚖️", "Decisões do Conselho", "/boletim/resultado-final", "Em cada aluno: aprovar alterando a nota, reclassificar, amparo legal."),
                    ("📜", "Atas (Anexo II e III)", "/conselho/ata", "Ata do COC do 3º trimestre e Final preenchida e Relatório de Reclassificação."),
                    ("🧭", "Enturmação do próximo ano", "/boletim/enturmacao", "Possível montagem das turmas a partir das indicações.")]
