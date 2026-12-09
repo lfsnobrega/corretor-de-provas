@@ -15162,6 +15162,284 @@ def pagina_carometro(request: Request):
     return HTMLResponse(render_page("Carômetro", content, active="carometro"))
 
 
+
+
+# ============ DASHBOARD DO 3º TRIMESTRE: RESULTADO DO ANO (09/12/2026) ============
+# No 3º trimestre não há mais socioemocional/encaminhamentos na Análise COC: o Dashboard
+# passa a mostrar o resultado consolidado do ano (pela média anual), quem está aprovado e quem
+# está em Recuperação Final (com a nota que precisa tirar), o quadro de proficiência por
+# disciplina e — no 8º ano — Português e Matemática em destaque com as habilidades dos
+# Simulados consolidadas e pendentes (recomposição no ano seguinte).
+
+DASH_HAB_CONSOLIDADA = 60.0   # % de acerto a partir do qual a habilidade é considerada consolidada
+DASH_HAB_CRITICA = 40.0
+
+
+def _dash_turmas_escopo(conn, ano, turma_id, ano_esc):
+    turmas = conn.execute("SELECT id, nome FROM turmas WHERE ano_letivo = ? ORDER BY nome", (ano,)).fetchall()
+    if turma_id:
+        return [t for t in turmas if t["id"] == turma_id]
+    if ano_esc:
+        return [t for t in turmas if _boletim_ano_da_turma(t["nome"]) == ano_esc]
+    return list(turmas)
+
+
+def _dash_niveis_vazios():
+    return {"n1": 0, "n2": 0, "n3": 0, "n4": 0}
+
+
+def _dash_quadro_proficiencia(alunos, discs, titulo="📐 Proficiência por disciplina — média anual"):
+    """Quadro N1–N4 (escala SAEB do sistema) por disciplina, a partir da média anual."""
+    linhas = ""
+    for disc in discs:
+        niveis = _dash_niveis_vazios()
+        mas = []
+        for a in alunos:
+            d = next((x for x in a["discs"] if x["disc"] == disc), None)
+            if not d or d["ma_original"] is None:
+                continue
+            mas.append(d["ma_original"])
+            niveis[_boletim_saeb_nivel(d["ma_original"])["key"]] += 1
+        n = len(mas)
+        if not n:
+            continue
+        media = sum(mas) / n
+        sae = _boletim_saeb_nivel(media)
+        barra = "".join(f'<div title="{k.upper()}: {niveis[k]}" style="width:{niveis[k] / n * 100:.1f}%;background:{c};height:100%;"></div>'
+                        for k, c in (("n1", "#dc2626"), ("n2", "#ea580c"), ("n3", "#16a34a"), ("n4", "#6366f1")))
+        celulas = "".join(f'<td style="padding:6px 8px;text-align:center;">{niveis[k]} <span style="font-size:10.5px;color:var(--text-muted);">'
+                          f'({round(niveis[k] / n * 100)}%)</span></td>' for k in ("n1", "n2", "n3", "n4"))
+        pct_adeq = round((niveis["n3"] + niveis["n4"]) / n * 100)
+        linhas += (f'<tr><td style="padding:6px 8px;"><strong>{COC_NOME_COMPLETO.get(disc, disc)}</strong></td>'
+                   f'<td style="padding:6px 8px;text-align:center;font-weight:700;color:{sae["color"]};">{_rf_fmt(media)}</td>{celulas}'
+                   f'<td style="padding:6px 8px;min-width:150px;"><div style="display:flex;height:12px;border-radius:4px;overflow:hidden;background:var(--border);">{barra}</div></td>'
+                   f'<td style="padding:6px 8px;text-align:center;font-weight:700;color:{"#16a34a" if pct_adeq >= 50 else "var(--red)"};">{pct_adeq}%</td></tr>')
+    if not linhas:
+        return ""
+    return f"""
+    <div class="card" style="padding:0;overflow-x:auto;margin-bottom:14px;">
+      <div style="padding:12px 16px;font-weight:700;">{titulo}</div>
+      <table style="width:100%;border-collapse:collapse;font-size:13px;">
+        <thead><tr style="background:var(--bg-subtle);"><th style="padding:6px 8px;text-align:left;">Disciplina</th><th style="padding:6px 8px;">Média anual</th>
+          <th style="padding:6px 8px;color:#dc2626;">N1 Insuf.</th><th style="padding:6px 8px;color:#ea580c;">N2 Básico</th>
+          <th style="padding:6px 8px;color:#16a34a;">N3 Adequado</th><th style="padding:6px 8px;color:#6366f1;">N4 Avançado</th>
+          <th style="padding:6px 8px;">Distribuição</th><th style="padding:6px 8px;">% Adequado + Avançado</th></tr></thead>
+        <tbody>{linhas}</tbody></table>
+      <div style="padding:8px 16px;font-size:11.5px;color:var(--text-muted);">Escala do sistema: N1 abaixo de 5,0 · N2 5,0 a 6,9 · N3 7,0 a 8,4 · N4 8,5 a 10 —
+        aplicada à média anual de cada aluno (1 casa decimal cortada).</div>
+    </div>"""
+
+
+def _dash_habilidades_simulados(conn, ano, turmas_8):
+    """Habilidades BNCC de Português e Matemática nos Simulados do 8º ano, por turma:
+    % de acerto de cada habilidade somando todos os simulados do ano.
+    Retorna {turma_id: {"Português": [hab...], "Matemática": [...]}} com hab = {codigo, descricao, pct, acertos, total, n_q}."""
+    if not turmas_8:
+        return {}
+    ids_turmas = [t["id"] for t in turmas_8]
+    hab_por_q = {}
+    for r in conn.execute("""SELECT qh.questao_id, h.codigo, COALESCE(h.descricao, '') AS descricao
+                             FROM questao_habilidades qh JOIN habilidades_bncc h ON h.id = qh.habilidade_id"""):
+        hab_por_q.setdefault(r["questao_id"], []).append((r["codigo"], r["descricao"]))
+    agreg = {}
+    questoes_por_hab = {}
+    for s in conn.execute("SELECT id FROM simulados WHERE ano = ? AND ano_escolaridade = 8", (ano,)).fetchall():
+        base = _relnotas_base_simulado(conn, s["id"])
+        if not base:
+            continue
+        _prova_id, aplic_ids, _tot, _v = base
+        ph_a = ",".join("?" * len(aplic_ids))
+        ph_t = ",".join("?" * len(ids_turmas))
+        vistos = set()
+        for r in conn.execute(f"""SELECT a.turma_id, r.aluno_id, r.questao_id, d.nome AS disc, COALESCE(alt.correta, 0) AS correta
+                                  FROM respostas r JOIN alunos a ON a.id = r.aluno_id
+                                  JOIN questoes q ON q.id = r.questao_id JOIN disciplinas d ON d.id = q.disciplina_id
+                                  LEFT JOIN alternativas alt ON alt.questao_id = r.questao_id AND alt.letra = r.alternativa_letra
+                                  WHERE r.aplicacao_id IN ({ph_a}) AND a.turma_id IN ({ph_t})
+                                    AND COALESCE(a.status,'ativo')='ativo' AND COALESCE(a.remanejado,0)=0
+                                    AND COALESCE(a.educacao_especial,0)=0""", list(aplic_ids) + ids_turmas):
+            chave = (r["aluno_id"], r["questao_id"])
+            if chave in vistos:
+                continue
+            vistos.add(chave)
+            disc = _boletim_normalizar_disciplina(r["disc"])
+            if disc not in ("Português", "Matemática"):
+                continue
+            for cod, desc in hab_por_q.get(r["questao_id"], []):
+                k = (r["turma_id"], disc, cod)
+                ac = agreg.setdefault(k, [0, 0, desc])
+                ac[1] += 1
+                if r["correta"]:
+                    ac[0] += 1
+                questoes_por_hab.setdefault(k, set()).add(r["questao_id"])
+    saida = {}
+    for (tid, disc, cod), (ac, tot, desc) in agreg.items():
+        if not tot:
+            continue
+        saida.setdefault(tid, {}).setdefault(disc, []).append(
+            {"codigo": cod, "descricao": desc, "pct": ac / tot * 100, "acertos": ac, "total": tot, "n_q": len(questoes_por_hab[(tid, disc, cod)])})
+    for tid in saida:
+        for disc in saida[tid]:
+            saida[tid][disc].sort(key=lambda h: h["pct"])
+    return saida
+
+
+def _dash_hab_lista_html(habs):
+    if not habs:
+        return ('<div style="font-size:12px;color:var(--text-muted);">Sem habilidades BNCC cadastradas nas questões dos simulados deste ano '
+                '(cadastre as habilidades nas questões para esta análise aparecer).</div>')
+    pend = [h for h in habs if h["pct"] < DASH_HAB_CONSOLIDADA]
+    cons = [h for h in habs if h["pct"] >= DASH_HAB_CONSOLIDADA]
+
+    def item(h):
+        cor = "#dc2626" if h["pct"] < DASH_HAB_CRITICA else ("#ea580c" if h["pct"] < DASH_HAB_CONSOLIDADA else "#16a34a")
+        return (f'<li style="margin-bottom:4px;"><strong style="color:{cor};">{html.escape(h["codigo"])} — {_rf_fmt(h["pct"], 1)}%</strong>'
+                f' <span style="font-size:11px;color:var(--text-muted);">({h["acertos"]}/{h["total"]} respostas, {h["n_q"]} questão(ões))</span>'
+                + (f'<div style="font-size:11.5px;color:var(--text-muted);">{html.escape(h["descricao"][:220])}</div>' if h["descricao"] else "") + '</li>')
+    return f"""
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;">
+        <div><div style="font-weight:700;color:#dc2626;font-size:13px;margin-bottom:4px;">⏳ Pendentes para recomposição ({len(pend)})</div>
+          <ul style="margin:0;padding-left:18px;font-size:12.5px;">{"".join(item(h) for h in pend) or '<li style="color:var(--text-muted);">Nenhuma.</li>'}</ul></div>
+        <div><div style="font-weight:700;color:#16a34a;font-size:13px;margin-bottom:4px;">✅ Consolidadas ({len(cons)})</div>
+          <ul style="margin:0;padding-left:18px;font-size:12.5px;">{"".join(item(h) for h in sorted(cons, key=lambda h: -h["pct"])) or '<li style="color:var(--text-muted);">Nenhuma.</li>'}</ul></div>
+      </div>"""
+
+
+def _dash_resultado_ano_html(conn, ano, turma_id, ano_esc):
+    """Bloco do Dashboard no 3º trimestre: resultado do ano, recuperação, proficiência e 8º ano."""
+    turmas = _dash_turmas_escopo(conn, ano, turma_id, ano_esc)
+    if not turmas:
+        return ""
+    por_turma = []
+    todos = []
+    for t in turmas:
+        calc = _rf_calcular_turma(conn, ano, t["id"])
+        al = [a for a in calc["alunos"] if a["resultado"] not in ("saida",)]
+        por_turma.append((t, al, calc["disciplinas"]))
+        todos += [dict(a, turma_nome=str(t["nome"]), turma_id=t["id"]) for a in al]
+    if not todos:
+        return ""
+    cont = {k: sum(1 for a in todos if a["resultado"] == k) for k in RF_RESULTADOS}
+    aprov_direto = sum(1 for a in todos if a["resultado"] in ("aprovado", "aprovado_conselho", "aprovado_rf", "aprovado_dep") and not a["teve_pf"])
+    em_rec = [a for a in todos if a["resultado"] != "fora" and (a["resultado"] == "recuperacao" or any(d["sit"] == "rf_pendente" for d in a["discs"]))]
+    aprov_total = cont["aprovado"] + cont["aprovado_rf"] + cont["aprovado_conselho"] + cont["aprovado_dep"]
+    freq_baixa = sum(1 for a in todos if a.get("freq_baixa"))
+    avaliados = len([a for a in todos if a["resultado"] != "fora"]) or 1
+    cards = [
+        ("👥", "Alunos avaliados", len(todos), "var(--accent)"),
+        ("✅", "Aprovados direto (sem Prova Final)", aprov_direto, "#16a34a"),
+        ("📝", "Em Recuperação Final", len(em_rec), "#b45309"),
+        ("🎓", "Aprovados no total", aprov_total, "#15803d"),
+        ("🟦", "Aprovados c/ Dependência", cont["aprovado_dep"], "#1d4ed8"),
+        ("⚖️", "Aguardando Conselho", cont["conselho"], "#7c3aed"),
+        ("❌", "Reprovados", cont["retido"], "#b91c1c"),
+        ("🗓️", "Frequência < 75%", freq_baixa, "var(--red)"),
+    ]
+    if cont["incompleto"]:
+        cards.append(("⏳", "Notas incompletas", cont["incompleto"], "#475569"))
+    cards_html = "".join(f'<div class="metric"><div class="metric-label">{e} {l}</div><div class="metric-value" style="color:{c};">{v}</div>'
+                         + (f'<div style="font-size:11px;color:var(--text-muted);">{round(v / avaliados * 100)}% dos avaliados</div>' if l not in ("Alunos avaliados",) else "")
+                         + '</div>' for e, l, v, c in cards)
+
+    # por turma (escola toda / ano de escolaridade)
+    tab_turmas = ""
+    if len(por_turma) > 1:
+        linhas = ""
+        for t, al, _d in por_turma:
+            if not al:
+                continue
+            ap_d = sum(1 for a in al if a["resultado"] in ("aprovado", "aprovado_conselho", "aprovado_rf", "aprovado_dep") and not a["teve_pf"])
+            rec = sum(1 for a in al if a["resultado"] != "fora" and (a["resultado"] == "recuperacao" or any(d["sit"] == "rf_pendente" for d in a["discs"])))
+            mas = [d["ma_original"] for a in al for d in a["discs"] if d["ma_original"] is not None]
+            media = sum(mas) / len(mas) if mas else None
+            sae = _boletim_saeb_nivel(media)
+            linhas += (f'<tr><td style="padding:6px 8px;"><strong>{html.escape(str(t["nome"]))}</strong></td><td style="padding:6px 8px;text-align:center;">{len(al)}</td>'
+                       f'<td style="padding:6px 8px;text-align:center;color:#16a34a;font-weight:700;">{ap_d} <span style="font-size:11px;color:var(--text-muted);">({round(ap_d / len(al) * 100)}%)</span></td>'
+                       f'<td style="padding:6px 8px;text-align:center;color:#b45309;font-weight:700;">{rec}</td>'
+                       f'<td style="padding:6px 8px;text-align:center;color:#b91c1c;font-weight:700;">{sum(1 for a in al if a["resultado"] == "retido") or "—"}</td>'
+                       f'<td style="padding:6px 8px;text-align:center;font-weight:700;color:{sae["color"] if sae else "inherit"};">{_rf_fmt(media) if media is not None else "—"}</td>'
+                       f'<td style="padding:6px 8px;"><a href="/boletim/resultado-final?ano={ano}&turma_id={t["id"]}">Resultado Final</a></td></tr>')
+        tab_turmas = f"""
+        <div class="card" style="padding:0;overflow-x:auto;margin-bottom:14px;">
+          <div style="padding:12px 16px;font-weight:700;">🏫 Resultado por turma</div>
+          <table style="width:100%;border-collapse:collapse;font-size:13px;"><thead><tr style="background:var(--bg-subtle);">
+            <th style="padding:6px 8px;text-align:left;">Turma</th><th style="padding:6px 8px;">Alunos</th><th style="padding:6px 8px;">Aprovados direto</th>
+            <th style="padding:6px 8px;">Em Recuperação Final</th><th style="padding:6px 8px;">Reprovados</th><th style="padding:6px 8px;">Média anual da turma</th><th></th></tr></thead>
+            <tbody>{linhas}</tbody></table></div>"""
+
+    # quem está em recuperação (com a nota que precisa)
+    rec_html = ""
+    por_t = {}
+    for a in em_rec:
+        por_t.setdefault(a["turma_nome"], []).append(a)
+    blocos = ""
+    for tn in sorted(por_t):
+        lis = ""
+        for a in sorted(por_t[tn], key=lambda a: (a["numero"] or 0, a["nome"])):
+            ds = [d for d in a["discs"] if d["sit"] in ("rf_pendente", "aprovado_rf", "reprovado_rf")]
+            itens = " · ".join(
+                f'<span style="white-space:nowrap;"><strong>{COC_ATA_ABREV.get(d["disc"], d["disc"])}</strong> {_rf_fmt(d["ma"])} → '
+                + (f'<span style="color:#b45309;font-weight:700;">precisa {_rf_fmt(d["precisa"])}</span>' if d["rf"] is None
+                   else f'PF {_rf_fmt(d["rf"])} ({"✅" if d["sit"] == "aprovado_rf" else "❌"})') + '</span>' for d in ds)
+            lis += (f'<li style="margin-bottom:3px;"><strong>{html.escape(a["nome"])}</strong> '
+                    f'<span style="font-size:11px;color:var(--text-muted);">nº {a["numero"] if a["numero"] is not None else "—"} · {len(ds)} disciplina(s)</span><br>'
+                    f'<span style="font-size:12.5px;">{itens}</span></li>')
+        blocos += (f'<details{" open" if len(por_t) == 1 else ""} style="margin-bottom:6px;"><summary style="cursor:pointer;font-weight:700;">Turma {html.escape(tn)} — '
+                   f'{len(por_t[tn])} aluno(s) em Recuperação Final</summary><ul style="margin:6px 0 0;padding-left:18px;">{lis}</ul></details>')
+    if blocos:
+        rec_html = f"""
+        <div class="card" style="padding:12px 16px;margin-bottom:14px;border:1px solid #f59e0b;">
+          <div style="font-weight:700;margin-bottom:4px;">📝 Alunos em Recuperação Final — média anual e nota necessária</div>
+          <div style="font-size:12px;color:var(--text-muted);margin-bottom:8px;">Nota necessária na Prova Final = 10 − média anual (média final = (MA + PF) ÷ 2 ≥ 5,0, sem arredondar).
+            Também sai junto com a Ata do Conselho (Atas do Conselho → Imprimir).</div>
+          {blocos}
+        </div>"""
+
+    # disciplinas presentes
+    discs = []
+    for _t, _al, ds in por_turma:
+        for d in ds:
+            if d not in discs:
+                discs.append(d)
+    discs = [d for d in COC_ATA_ORDEM if d in discs]
+    quadro = _dash_quadro_proficiencia(todos, discs)
+
+    # 8º ano: Português e Matemática em destaque + habilidades dos simulados
+    bloco_8 = ""
+    turmas_8 = [t for t, _al, _d in por_turma if _boletim_ano_da_turma(t["nome"]) == "8°"]
+    if turmas_8:
+        habs = _dash_habilidades_simulados(conn, ano, turmas_8)
+        cards8 = ""
+        for t in turmas_8:
+            al = next(x[1] for x in por_turma if x[0]["id"] == t["id"])
+            quad = _dash_quadro_proficiencia(al, ["Português", "Matemática"], titulo=f"Turma {html.escape(str(t['nome']))} — proficiência pela média anual")
+            hab_t = habs.get(t["id"], {})
+            cards8 += f"""
+            <div class="card" style="padding:12px 16px;margin-bottom:12px;">
+              <div style="font-weight:800;font-size:15px;margin-bottom:8px;">Turma {html.escape(str(t["nome"]))}</div>
+              {quad}
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px;">
+                <div><div style="font-weight:700;margin-bottom:6px;">📖 Língua Portuguesa — habilidades nos Simulados {ano}</div>{_dash_hab_lista_html(hab_t.get("Português"))}</div>
+                <div><div style="font-weight:700;margin-bottom:6px;">🔢 Matemática — habilidades nos Simulados {ano}</div>{_dash_hab_lista_html(hab_t.get("Matemática"))}</div>
+              </div>
+            </div>"""
+        bloco_8 = f"""
+        <div style="margin:18px 0 6px;"><h2 style="font-size:18px;margin:0;">🎯 8º ano — Português e Matemática em destaque</h2>
+          <div style="font-size:12.5px;color:var(--text-muted);">Proficiência pela média anual e habilidades BNCC dos Simulados de {ano} (todas as aplicações do ano somadas).
+            Consolidada = {DASH_HAB_CONSOLIDADA:.0f}% de acerto ou mais; pendente (recomposição em {ano + 1}) = abaixo disso; em vermelho, abaixo de {DASH_HAB_CRITICA:.0f}%.</div></div>
+        {cards8}"""
+
+    return f"""
+    <div style="margin:4px 0 10px;"><h2 style="font-size:19px;margin:0;">🎓 Resultado do ano {ano} — pela média anual</h2>
+      <div style="font-size:12.5px;color:var(--text-muted);">No 3º trimestre a análise passa a ser o resultado final do ano (a Análise COC fica só com a enturmação).
+        Média anual = (1º + 2º + 3º) ÷ 3, cortada em 1 casa decimal.</div></div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:14px;">{cards_html}</div>
+    {tab_turmas}
+    {quadro}
+    {rec_html}
+    {bloco_8}"""
+
+
 @app.get("/boletim/dashboard", response_class=HTMLResponse)
 def boletim_dashboard(request: Request, trimestre: Optional[int] = None, ano: Optional[int] = None,
                        turma_id: Optional[str] = None, ano_esc: Optional[str] = None):
@@ -15197,6 +15475,8 @@ def boletim_dashboard(request: Request, trimestre: Optional[int] = None, ano: Op
             carometro_label_extra = f' — {turma_sel["nome"]}'
 
     enriquecidos = _boletim_enriquecer_alunos(conn, trimestre, ano, turma_id=turma_id)
+    # 3º trimestre: resultado do ano no lugar do socioemocional/encaminhamentos (09/12/2026)
+    bloco_t3 = _dash_resultado_ano_html(conn, ano, turma_id, ano_esc if not turma_id else None) if trimestre == 3 else ""
     conn.close()
 
     if ano_esc and not turma_id:
@@ -15235,6 +15515,8 @@ def boletim_dashboard(request: Request, trimestre: Optional[int] = None, ano: Op
         ("🤝", "Precisam de Apoio", n_apoio, "var(--orange)", None),
         ("📖", "Dif. de Alfabetização", n_alfab, "var(--purple)", None),
     ]
+    if trimestre == 3:
+        stat_cards = stat_cards[:3]
     stat_cards_html = "".join(
         f'<div class="metric"><div class="metric-label">{lbl}</div><div class="metric-value" style="color:{cor};">{val}</div>'
         + (f'<div style="font-size:11px; color:{cor}; font-weight:600; margin-top:2px;">{sub}</div>' if sub else '')
@@ -15634,6 +15916,26 @@ def boletim_dashboard(request: Request, trimestre: Optional[int] = None, ano: Op
                 </div>
             </div>"""
 
+    # 3º trimestre: sem socioemocional/encaminhamentos (Análise COC só com enturmação) — 09/12/2026
+    if trimestre == 3:
+        card_emocional_html = ""
+        cards_falt_alfab_html = ""
+    else:
+        card_emocional_html = """
+            <div class="card">
+                <h3 style="margin-top:0;">😊 Estado Emocional</h3>
+                <div style="max-width:260px; height:180px; margin:0 auto; position:relative;"><canvas id="ch-emo"></canvas></div>
+            </div>"""
+        cards_falt_alfab_html = f"""
+            <div class="card">
+                <h3 style="margin-top:0;">🚫 Faltosos ({n_faltosos_lista})</h3>
+                {faltosos_html}
+            </div>
+            <div class="card">
+                <h3 style="margin-top:0;">📖 Dificuldade de Alfabetização ({n_alfab_lista})</h3>
+                {alfab_html}
+            </div>"""
+
     content = f"""
         <div class="page-header" style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:10px;">
             <div>
@@ -15665,6 +15967,8 @@ def boletim_dashboard(request: Request, trimestre: Optional[int] = None, ano: Op
             {stat_cards_html}
         </div>
 
+        {bloco_t3}
+
         {panorama_html}
 
         {panorama_turma_html}
@@ -15687,21 +15991,11 @@ def boletim_dashboard(request: Request, trimestre: Optional[int] = None, ano: Op
                 <div style="height:180px; position:relative;"><canvas id="ch-saeb-mt"></canvas></div>
                 <div style="margin-top:10px;">{abaixo_html(abaixo_mt)}</div>
             </div>
-            <div class="card">
-                <h3 style="margin-top:0;">😊 Estado Emocional</h3>
-                <div style="max-width:260px; height:180px; margin:0 auto; position:relative;"><canvas id="ch-emo"></canvas></div>
-            </div>
+            {card_emocional_html}
         </div>
 
         <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(240px, 1fr)); gap:16px; margin-bottom:18px;">
-            <div class="card">
-                <h3 style="margin-top:0;">🚫 Faltosos ({n_faltosos_lista})</h3>
-                {faltosos_html}
-            </div>
-            <div class="card">
-                <h3 style="margin-top:0;">📖 Dificuldade de Alfabetização ({n_alfab_lista})</h3>
-                {alfab_html}
-            </div>
+            {cards_falt_alfab_html}
             <div class="card">
                 <h3 style="margin-top:0;">🧑🏾 Raça/Etnia</h3>
                 {raca_html}
@@ -18244,8 +18538,59 @@ def _coc_pct(n, tot):
     return _rf_fmt(100 * n / tot, 1) + "%" if tot else "—"
 
 
-def _coc_ata_html(conn, ano, turma):
+def _coc_relatorio_rec_html(alunos, turma, ano):
+    """Relatório que acompanha a Ata do COC do 3º trimestre: quem está em Recuperação Final, em
+    quais disciplinas, com a média anual e a nota que precisa tirar na Prova Final (09/12/2026)."""
+    ativos = [a for a in alunos if a["resultado"] not in ("saida", "fora")]
+    em_rf = []
+    for a in ativos:
+        ds = {d["disc"]: d for d in a["discs"] if d["sit"] in ("rf_pendente", "aprovado_rf", "reprovado_rf", "cocf")}
+        if ds:
+            em_rf.append((a, ds))
+    sem_rf = [a for a in ativos if not any(d["sit"] in ("rf_pendente", "aprovado_rf", "reprovado_rf", "cocf") for d in a["discs"])
+              and not any(d["sit"] == "incompleta" for d in a["discs"])]
+    incompletos = [a for a in ativos if any(d["sit"] == "incompleta" for d in a["discs"])]
+    cab = "".join(f'<th>{COC_ATA_ABREV[d]}<div class="sub">MA → precisa</div></th>' for d in COC_ATA_ORDEM)
+    trs = ""
+    for a, ds in em_rf:
+        tds = ""
+        for disc in COC_ATA_ORDEM:
+            d = ds.get(disc)
+            if not d:
+                tds += '<td class="c"></td>'
+                continue
+            extra = ""
+            if d["sit"] == "cocf":
+                extra = '<div class="sub">aprovado pelo COC Final</div>'
+            elif d["rf"] is not None:
+                extra = f'<div class="sub">PF {_rf_fmt(d["rf"])} → MF {_rf_fmt(d["mf"])}</div>'
+            tds += f'<td class="c"><b>{_rf_fmt(d["ma"])}</b> → <b class="prec">{_rf_fmt(d["precisa"])}</b>{extra}</td>'
+        trs += (f'<tr><td class="c">{a["numero"] if a["numero"] is not None else ""}</td><td class="n">{html.escape(a["nome"])}</td>{tds}'
+                f'<td class="c"><b>{len(ds)}</b></td></tr>')
+    por_disc = "".join(
+        f'<td class="c"><b>{sum(1 for _a, ds in em_rf if disc in ds)}</b></td>' for disc in COC_ATA_ORDEM)
+    lista_ap = ", ".join(f'{a["numero"] if a["numero"] is not None else "—"} {html.escape(a["nome"])}' for a in sem_rf)
+    inc = ("<p class='rr-p'><b>Com nota incompleta</b> (falta nota de algum trimestre — conferir antes do COC): "
+           + ", ".join(html.escape(a["nome"]) for a in incompletos) + ".</p>") if incompletos else ""
+    return f"""
+    <section class="ata-pag">
+      {_coc_cabecalho_oficial()}
+      <div class="ata-tit">RELATÓRIO PARA O CONSELHO DE CLASSE DO 3º TRIMESTRE — RECUPERAÇÃO FINAL · {ano} · Turma <b>{html.escape(str(turma["nome"]))}</b></div>
+      <p class="rr-p">Média anual (MA) = (1º + 2º + 3º trimestre) ÷ 3, com 1 casa decimal cortada (sem arredondar). Nota necessária na Prova Final =
+        10 − MA (média final = (MA + Prova Final) ÷ 2 ≥ 5,0). <b>{len(sem_rf)}</b> aluno(s) aprovado(s) sem Prova Final ·
+        <b>{len(em_rf)}</b> aluno(s) em Recuperação Final.</p>
+      {inc}
+      <table class="ata rr"><thead><tr><th>Nº</th><th>NOME</th>{cab}<th>Nº de disc.</th></tr></thead>
+        <tbody>{trs or '<tr><td colspan="11" class="c">Nenhum aluno em Recuperação Final.</td></tr>'}</tbody>
+        <tfoot><tr><td></td><td class="n"><b>Alunos em recuperação por disciplina</b></td>{por_disc}<td class="c"><b>{len(em_rf)}</b></td></tr></tfoot></table>
+      <p class="rr-p" style="margin-top:8px;"><b>Aprovados sem Prova Final:</b> {lista_ap or "—"}.</p>
+    </section>"""
+
+
+def _coc_ata_html(conn, ano, turma, so_rec=False):
     calc = _rf_calcular_turma(conn, ano, turma["id"], incluir_saidas=True)
+    if so_rec:
+        return _coc_relatorio_rec_html(calc["alunos"], turma, ano)
     alunos, ata = calc["alunos"], calc["ata"]
     discs = COC_ATA_ORDEM
     cab1 = "".join(f'<th colspan="3">{COC_ATA_ABREV[d]}</th>' for d in discs)
@@ -18325,30 +18670,44 @@ def _coc_ata_html(conn, ano, turma):
         <tbody>{assin}</tbody></table>
       <div class="obs"><b>Observações COC 3º Trimestre:</b><ol>{li3}</ol></div>
       <div class="obs"><b>Observações Conselho de Classe Final:</b><ol>{lif}</ol></div>
-    </section>"""
+    </section>
+    {_coc_relatorio_rec_html(alunos, turma, ano)}"""
 
 
 _COC_CSS_ATA = _COC_CSS_OFICIAL + """
-    @media print { @page { size: A4 landscape; margin: 8mm; } .ata-pag { break-after: page; } .ata-pag:last-child { break-after: auto; } }
-    .ata-pag { padding: 8px 14px; max-width: 1160px; margin: 0 auto; }
-    .ata-tit { text-align:center; font-weight:700; font-size:12.5px; margin:4px 0 6px; }
-    table.ata { width:100%; border-collapse:collapse; font-size:8.6px; }
-    table.ata th, table.ata td { border:1px solid #555; padding:1px 2px; }
-    table.ata th { background:#e5e7eb; font-size:8.2px; }
-    table.ata td.c { text-align:center; } table.ata td.n { white-space:nowrap; font-size:8.8px; }
-    table.ata td.ob { font-size:7.6px; max-width:110px; }
+    @media print { @page { size: A4 landscape; margin: 7mm; } .ata-pag { break-after: page; } .ata-pag:last-child { break-after: auto; } }
+    /* 09/12/2026: letras maiores (a ata estava pequena demais para ler) — na impressão continua cabendo no A4 deitado */
+    .ata-pag { padding: 8px 14px; max-width: 1500px; margin: 0 auto; }
+    .ata-tit { text-align:center; font-weight:700; font-size:14px; margin:4px 0 8px; }
+    table.ata { width:100%; border-collapse:collapse; font-size:10.4px; }
+    table.ata th, table.ata td { border:1px solid #555; padding:2px 3px; }
+    table.ata th { background:#e5e7eb; font-size:9.8px; }
+    table.ata td.c { text-align:center; } table.ata td.n { white-space:nowrap; font-size:10.6px; }
+    table.ata td.ob { font-size:9px; max-width:120px; }
+    table.ata .sub { font-size:8.4px; font-weight:400; color:#333; }
+    table.rr td { padding:3px 4px; } table.rr b.prec { color:#b45309; }
+    .rr-p { font-size:11.5px; margin:4px 0; }
     .res-grid { display:grid; grid-template-columns: 1fr 1.6fr 1.4fr; gap:10px; margin:6px 0 12px; align-items:start; }
-    table.res { width:100%; border-collapse:collapse; font-size:10px; } table.res td, table.res th { border:1px solid #555; padding:2px 5px; }
-    table.res td.c { text-align:center; width:44px; }
-    table.ass { width:100%; border-collapse:collapse; font-size:10px; } table.ass th, table.ass td { border:1px solid #555; padding:4px 5px; height:16px; }
+    table.res { width:100%; border-collapse:collapse; font-size:11.5px; } table.res td, table.res th { border:1px solid #555; padding:3px 6px; }
+    table.res td.c { text-align:center; width:50px; }
+    table.ass { width:100%; border-collapse:collapse; font-size:11.5px; } table.ass th, table.ass td { border:1px solid #555; padding:5px 6px; height:18px; }
     table.ass .sep { border-left:3px solid #000; }
-    .obs { font-size:10px; margin-top:8px; } .obs ol { margin:3px 0 0; padding-left:18px; }
+    .obs { font-size:11.5px; margin-top:8px; } .obs ol { margin:3px 0 0; padding-left:18px; }
+    @media screen {
+      body { background:#f1f5f9; }
+      .ata-pag { background:#fff; margin:12px auto; box-shadow:0 1px 6px rgba(0,0,0,.12); border-radius:6px; padding:16px 20px; overflow-x:auto; }
+      .of-cab img { width:62px; } .of-cab-t { font-size:12.5px; } .of-sme { font-size:14px; }
+      .ata-tit { font-size:17px; }
+      table.ata { font-size:13.5px; } table.ata th { font-size:12.5px; } table.ata td.n { font-size:13.5px; }
+      table.ata td.ob { font-size:11.5px; } table.ata .sub { font-size:10.5px; }
+      table.res, table.ass, .obs { font-size:14px; } .rr-p { font-size:14px; }
+    }
 """
 
 
 @app.get("/conselho/ata", response_class=HTMLResponse)
 def coc_ata(request: Request, ano: Optional[int] = None, turma_id: Optional[str] = None, imprimir: Optional[int] = None,
-            todas: Optional[int] = None, msg: str = ""):
+            todas: Optional[int] = None, msg: str = "", so_rec: Optional[int] = None):
     prof = get_current_professor(request)
     if not _coc_eh_gestao(prof):
         return RedirectResponse("/boletim/resultado-final", status_code=303)
@@ -18362,7 +18721,7 @@ def coc_ata(request: Request, ano: Optional[int] = None, turma_id: Optional[str]
     turma = next((t for t in turmas if t["id"] == turma_id), None)
     if imprimir:
         alvo = turmas if todas else ([turma] if turma else [])
-        corpo = "".join(_coc_ata_html(conn, ano, t) for t in alvo)
+        corpo = "".join(_coc_ata_html(conn, ano, t, so_rec=bool(so_rec)) for t in alvo)
         conn.close()
         titulo = f"Atas do Conselho — {ano}" if todas else f"Ata do Conselho — Turma {turma['nome'] if turma else ''} — {ano}"
         return HTMLResponse(f"""<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><title>{html.escape(titulo)}</title>
@@ -18383,7 +18742,8 @@ def coc_ata(request: Request, ano: Optional[int] = None, turma_id: Optional[str]
     reclass = [a for a in calc["alunos"] if a.get("freq_situacao") == "reclassificado" and a.get("freq_baixa")]
     content = f"""
     <div class="page-header"><h1>📜 Atas do Conselho de Classe ({ano})</h1>
-      <p class="subtitle">A Ata de Conselho de Classe do 3º Trimestre e Final (Anexo II) sai preenchida com as notas, a Prova Final, os resultados,
+      <p class="subtitle">A Ata de Conselho de Classe do 3º Trimestre e Final (Anexo II) sai preenchida — junto com o relatório de Recuperação Final
+      (média anual e nota necessária de cada aluno, para o COC do 3º trimestre) — com as notas, a Prova Final, os resultados,
       o resumo da turma, os participantes e as observações geradas pelas decisões do Conselho. O Relatório de Reclassificação (Anexo III) sai
       para cada aluno reclassificado. A ata de dependência (Anexo I) não é gerada pelo sistema.</p></div>
     {'<div style="background:var(--green-bg);color:var(--green);border:1px solid var(--green);padding:10px 14px;border-radius:6px;margin-bottom:12px;font-size:13px;">Dados da ata salvos.</div>' if msg == "ok" else ''}
@@ -18392,6 +18752,7 @@ def coc_ata(request: Request, ano: Optional[int] = None, turma_id: Optional[str]
       <label style="margin:0;flex:1 1 180px;">Turma<select name="turma_id" onchange="this.form.submit()">{turma_opts}</select></label>
       <a class="btn btn-primary" target="_blank" href="/conselho/ata?ano={ano}&turma_id={turma_id or ''}&imprimir=1">🖨️ Imprimir ata desta turma</a>
       <a class="btn" target="_blank" href="/conselho/ata?ano={ano}&imprimir=1&todas=1">🖨️ Imprimir atas de todas as turmas</a>
+      <a class="btn" target="_blank" href="/conselho/ata?ano={ano}&turma_id={turma_id or ''}&imprimir=1&so_rec=1">📝 Só o relatório de Recuperação Final</a>
       <a class="btn" target="_blank" href="/conselho/reclassificacao?ano={ano}&turma_id={turma_id or ''}">📄 Anexo III desta turma ({len(reclass)})</a>
       <a class="btn" target="_blank" href="/conselho/reclassificacao?ano={ano}">📄 Anexo III — escola toda</a>
     </form>
