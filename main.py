@@ -13324,6 +13324,98 @@ def _ecidade_nome_bate(nome_sistema, nome_csv):
     return bruto.startswith(csv_norm) or csv_norm.startswith(bruto)
 
 
+def _ecidade_fonetico(t):
+    """Forma "sonora" de um pedaço de nome, para tolerar grafias diferentes entre o e-cidade e o
+    cadastro: Akilla = Akylla, Kauã = Cauã, Thayná = Taina, Matheus = Mateus, Luiz = Luis."""
+    t = t.replace("y", "i").replace("ph", "f").replace("w", "v").replace("k", "c").replace("z", "s").replace("ç", "s")
+    t = re.sub(r"(?<![cln])h", "", t)  # mantém ch / lh / nh
+    t = re.sub(r"(.)\1+", r"\1", t)
+    return t
+
+
+def _ecidade_lev(a, b):
+    """Distância de edição (quantas letras trocar/incluir/tirar)."""
+    if a == b:
+        return 0
+    ant = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        atual = [i]
+        for j, cb in enumerate(b, 1):
+            atual.append(min(ant[j] + 1, atual[j - 1] + 1, ant[j - 1] + (ca != cb)))
+        ant = atual
+    return ant[-1]
+
+
+def _ecidade_token_igual(a, b):
+    fa, fb = _ecidade_fonetico(a), _ecidade_fonetico(b)
+    if fa == fb:
+        return True
+    return len(fa) >= 5 and len(fb) >= 5 and _ecidade_lev(fa, fb) <= 1
+
+
+def _ecidade_semelhanca(nome_sistema, nome_csv):
+    """0 a 1: fração dos nomes do arquivo encontrados no nome do sistema (com tolerância de grafia).
+    O PRIMEIRO nome precisa bater; nomes do meio abreviados ('A.') valem pela inicial; sobrenome a mais
+    no cadastro não atrapalha (09/12/2026)."""
+    ts = [t for t in _ecidade_normalizar(nome_sistema).split() if t not in ECIDADE_CONECTIVOS_NOME]
+    tc = [t for t in _ecidade_normalizar(nome_csv).split() if t not in ECIDADE_CONECTIVOS_NOME]
+    if not ts or not tc or not _ecidade_token_igual(ts[0], tc[0]):
+        return 0.0
+    usados = {0}
+    achados = 1
+    for t in tc[1:]:
+        for j, s_ in enumerate(ts):
+            if j in usados:
+                continue
+            if (len(t) == 1 and s_.startswith(t)) or _ecidade_token_igual(t, s_):
+                usados.add(j)
+                achados += 1
+                break
+    return achados / len(tc)
+
+
+def _ecidade_gravar_aluno(conn, aid, aluno_csv, trimestre, ano, disc_ids):
+    """Grava notas e faltas de um aluno do arquivo. Nota em branco no arquivo não apaga a do sistema.
+    Aluno de Educação Especial (AEE) não recebe nota numérica — só falta (12/09/2026). Retorna (n_notas, n_faltas)."""
+    n_medias = n_faltas = 0
+    aee = conn.execute("SELECT educacao_especial FROM alunos WHERE id=?", (aid,)).fetchone()
+    aee = bool(aee["educacao_especial"]) if aee else False
+    if not aee:
+        for disciplina, valor in aluno_csv["notas"].items():
+            did = disc_ids.get(disciplina)
+            if not did or valor is None:
+                continue
+            if isinstance(valor, (int, float)):
+                conn.execute("""INSERT INTO boletim_medias (aluno_id, disciplina_id, trimestre, ano, nota, nota_texto)
+                                 VALUES (?,?,?,?,?,NULL)
+                                 ON CONFLICT(aluno_id, disciplina_id, trimestre, ano) DO UPDATE SET nota = excluded.nota, nota_texto = NULL""",
+                             (aid, did, trimestre, ano, float(valor)))
+            else:
+                conn.execute("""INSERT INTO boletim_medias (aluno_id, disciplina_id, trimestre, ano, nota, nota_texto)
+                                 VALUES (?,?,?,?,NULL,?)
+                                 ON CONFLICT(aluno_id, disciplina_id, trimestre, ano) DO UPDATE SET nota = NULL, nota_texto = excluded.nota_texto""",
+                             (aid, did, trimestre, ano, str(valor).strip()))
+            n_medias += 1
+    for disciplina, faltas_val in aluno_csv["faltas"].items():
+        did = disc_ids.get(disciplina)
+        if not did or faltas_val is None:
+            continue
+        conn.execute("""INSERT INTO boletim_faltas (aluno_id, disciplina_id, trimestre, ano, faltas)
+                         VALUES (?,?,?,?,?)
+                         ON CONFLICT(aluno_id, disciplina_id, trimestre, ano) DO UPDATE SET faltas = excluded.faltas""",
+                     (aid, did, trimestre, ano, faltas_val))
+        n_faltas += 1
+    return n_medias, n_faltas
+
+
+def _ecidade_disc_ids(conn):
+    disc_ids = {}
+    for s_ in BOLETIM_CANONICAL_SUBJECTS:
+        row = conn.execute("SELECT id FROM disciplinas WHERE nome = ?", (s_,)).fetchone()
+        disc_ids[s_] = row["id"] if row else conn.execute("INSERT INTO disciplinas (nome) VALUES (?)", (s_,)).lastrowid
+    return disc_ids
+
+
 def _ecidade_parse_csv(content_bytes):
     """Lê o CSV "Conselho de Classe" exportado do e-cidade.
     Retorna dict: {turma_detectada, periodo_detectado, alunos: [{num, nome, codigo_rede, situacao,
@@ -14136,85 +14228,104 @@ async def importar_ecidade(request: Request, trimestre: int = Form(...), ano: in
             f"'{turma['nome']}'. Conferido? Segui com a turma que você selecionou."
         )
 
-    # Garante que as 9 disciplinas canônicas existem
-    disc_ids = {}
-    for s in BOLETIM_CANONICAL_SUBJECTS:
-        row = conn.execute("SELECT id FROM disciplinas WHERE nome = ?", (s,)).fetchone()
-        if row:
-            disc_ids[s] = row["id"]
-        else:
-            cur = conn.execute("INSERT INTO disciplinas (nome) VALUES (?)", (s,))
-            disc_ids[s] = cur.lastrowid
+    disc_ids = _ecidade_disc_ids(conn)
 
-    # Alunos já cadastrados NESSA turma — casamento por código da rede primeiro, nome-reduzido depois
-    alunos_turma = conn.execute("SELECT id, nome, codigo_rede FROM alunos WHERE turma_id = ?", (turma_id,)).fetchall()
+    # Casamento: 1) código da rede  2) nome (forma reduzida/prefixo, como o e-cidade antigo)
+    # 3) nome parecido (tolerante a grafia: Akilla = Akylla, sobrenome a mais) — 09/12/2026
+    alunos_turma = conn.execute("""SELECT id, nome, codigo_rede FROM alunos WHERE turma_id = ?
+                                   AND COALESCE(remanejado,0) = 0""", (turma_id,)).fetchall()
     por_codigo_rede = {a["codigo_rede"]: a["id"] for a in alunos_turma if a["codigo_rede"]}
     candidatos_nome = [(a["id"], a["nome"]) for a in alunos_turma]
+    nome_por_id = {a["id"]: a["nome"] for a in alunos_turma}
 
     n_medias = n_faltas = n_pd = n_codigo_gravado = 0
     nao_casados = []
+    pendentes = []        # alunos do arquivo sem par no sistema (a gestão liga na hora)
+    parecidos = []        # casados pelo nome parecido (para conferência)
+    ja_usados = set()
+    ordem = []
 
     for aluno_csv in resultado["alunos"]:
-        aid = por_codigo_rede.get(aluno_csv["codigo_rede"])
-        if not aid:
-            # Casamento por nome reduzido (o e-cidade abrevia nomes do meio pra uma letra
-            # e ainda trunca a string toda em ~20 caracteres — ver _ecidade_nome_bate)
-            matches = [cid for cid, nome_sistema in candidatos_nome if _ecidade_nome_bate(nome_sistema, aluno_csv["nome"])]
-            if len(matches) == 1:
-                aid = matches[0]
-                # Grava o código da rede pra próxima importação casar direto
-                if aluno_csv["codigo_rede"]:
-                    conn.execute("UPDATE alunos SET codigo_rede = ? WHERE id = ?", (aluno_csv["codigo_rede"], aid))
-                    n_codigo_gravado += 1
-            elif len(matches) > 1:
-                nao_casados.append(f"{aluno_csv['nome']} (nº{aluno_csv['num']}) — {len(matches)} alunos da turma batem com esse nome, ambíguo, pulado")
-                continue
-            else:
-                nao_casados.append(f"{aluno_csv['nome']} (nº{aluno_csv['num']}) — nenhum aluno da turma encontrado com esse nome, pulado")
-                continue
+        aid = por_codigo_rede.get(aluno_csv["codigo_rede"]) if aluno_csv["codigo_rede"] else None
+        ordem.append([aluno_csv, aid, "codigo" if aid else None])
+        if aid:
+            ja_usados.add(aid)
+    for item in ordem:
+        aluno_csv, aid, _ = item
+        if aid:
+            continue
+        matches = [cid for cid, nome_sistema in candidatos_nome
+                   if cid not in ja_usados and _ecidade_nome_bate(nome_sistema, aluno_csv["nome"])]
+        if len(matches) == 1:
+            item[1], item[2] = matches[0], "nome"
+            ja_usados.add(matches[0])
+    for item in ordem:
+        aluno_csv, aid, _ = item
+        if aid:
+            continue
+        notas_ = sorted(((_ecidade_semelhanca(nome_sistema, aluno_csv["nome"]), cid) for cid, nome_sistema in candidatos_nome
+                         if cid not in ja_usados), reverse=True)
+        if notas_ and notas_[0][0] >= 0.75 and (len(notas_) == 1 or notas_[1][0] < notas_[0][0]):
+            item[1], item[2] = notas_[0][1], "parecido"
+            ja_usados.add(notas_[0][1])
+            parecidos.append(f"{aluno_csv['nome']} (arquivo) → {nome_por_id[notas_[0][1]]} (sistema)")
 
+    for aluno_csv, aid, como in ordem:
+        if not aid:
+            sit = (aluno_csv.get("situacao") or "").upper()
+            if sit and sit != "MA" and not any(v is not None and v != "PD" for v in aluno_csv["notas"].values()):
+                nao_casados.append(f"{aluno_csv['nome']} (nº{aluno_csv['num']}) — situação {sit} no e-cidade e sem notas, ignorado")
+                continue
+            pendentes.append(aluno_csv)
+            continue
+        if como in ("nome", "parecido") and aluno_csv["codigo_rede"]:
+            conn.execute("UPDATE alunos SET codigo_rede = ? WHERE id = ?", (aluno_csv["codigo_rede"], aid))
+            n_codigo_gravado += 1
         if aluno_csv["pd"]:
             n_pd += 1
+        a_, f_ = _ecidade_gravar_aluno(conn, aid, aluno_csv, trimestre, ano, disc_ids)
+        n_medias += a_
+        n_faltas += f_
 
-        aluno_eh_aee = conn.execute("SELECT educacao_especial FROM alunos WHERE id=?", (aid,)).fetchone()
-        aluno_eh_aee = bool(aluno_eh_aee["educacao_especial"]) if aluno_eh_aee else False
-
-        if not aluno_eh_aee:
-            # Aluno de Educação Especial (AEE) não recebe nota numérica — só falta. Se
-            # já foi marcado como AEE no sistema, a importação do e-cidade não volta a
-            # inserir nota pra ele, mesmo que a planilha traga um valor (12/09/2026, a
-            # pedido de Felipe).
-            for disciplina, valor in aluno_csv["notas"].items():
-                did = disc_ids.get(disciplina)
-                if not did or valor is None:
-                    continue
-                if isinstance(valor, (int, float)):
-                    conn.execute("""INSERT INTO boletim_medias (aluno_id, disciplina_id, trimestre, ano, nota, nota_texto)
-                                     VALUES (?,?,?,?,?,NULL)
-                                     ON CONFLICT(aluno_id, disciplina_id, trimestre, ano) DO UPDATE SET nota = excluded.nota, nota_texto = NULL""",
-                                 (aid, did, trimestre, ano, float(valor)))
-                else:
-                    conn.execute("""INSERT INTO boletim_medias (aluno_id, disciplina_id, trimestre, ano, nota, nota_texto)
-                                     VALUES (?,?,?,?,NULL,?)
-                                     ON CONFLICT(aluno_id, disciplina_id, trimestre, ano) DO UPDATE SET nota = NULL, nota_texto = excluded.nota_texto""",
-                                 (aid, did, trimestre, ano, str(valor).strip()))
-                n_medias += 1
-
-        for disciplina, faltas_val in aluno_csv["faltas"].items():
-            did = disc_ids.get(disciplina)
-            if not did or faltas_val is None:
-                continue
-            conn.execute("""INSERT INTO boletim_faltas (aluno_id, disciplina_id, trimestre, ano, faltas)
-                             VALUES (?,?,?,?,?)
-                             ON CONFLICT(aluno_id, disciplina_id, trimestre, ano) DO UPDATE SET faltas = excluded.faltas""",
-                         (aid, did, trimestre, ano, faltas_val))
-            n_faltas += 1
+    if parecidos:
+        avisos.append(f"{len(parecidos)} aluno(s) casados pelo nome parecido (grafia diferente entre o e-cidade e o sistema) — confira: "
+                      + "; ".join(parecidos))
+    livres = [(a["id"], a["nome"]) for a in alunos_turma if a["id"] not in ja_usados]
+    form_pend = ""
+    if pendentes:
+        import json as _json_ec
+        linhas_p = ""
+        for k, a in enumerate(pendentes):
+            import difflib as _dl_ec
+            sug = sorted(((max(_ecidade_semelhanca(n, a["nome"]),
+                                _dl_ec.SequenceMatcher(None, _ecidade_normalizar(n), _ecidade_normalizar(a["nome"])).ratio()), i_)
+                          for i_, n in livres), reverse=True)
+            sug_id = sug[0][1] if sug and sug[0][0] >= 0.7 else None
+            opts = '<option value="">— não importar —</option>' + "".join(
+                f'<option value="{i_}"{" selected" if i_ == sug_id else ""}>{html.escape(n)}</option>' for i_, n in sorted(livres, key=lambda x: x[1]))
+            dados = html.escape(_json_ec.dumps(a, ensure_ascii=False))
+            linhas_p += (f'<tr><td style="padding:6px;">{html.escape(a["num"])}</td><td style="padding:6px;"><strong>{html.escape(a["nome"])}</strong>'
+                         f'<div style="font-size:11px;color:var(--text-muted);">código {html.escape(a["codigo_rede"] or "—")}</div></td>'
+                         f'<td style="padding:6px;"><select name="liga_{k}" style="margin:0;">{opts}</select>'
+                         f'<input type="hidden" name="dados_{k}" value="{dados}"></td></tr>')
+        form_pend = f"""
+        <form method="post" action="/boletim/importar-ecidade/ligar" class="card" style="padding:14px 16px;margin-top:16px;border:2px solid var(--orange);">
+          <div style="font-weight:700;margin-bottom:4px;">🔗 {len(pendentes)} aluno(s) do arquivo não foram encontrados na turma — ligue cada um ao aluno certo</div>
+          <div style="font-size:12px;color:var(--text-muted);margin-bottom:8px;">O sistema já sugere o nome mais parecido. Ao salvar, as notas e faltas desses alunos
+            são gravadas agora e o código da rede fica guardado — nas próximas importações eles casam sozinhos.</div>
+          <input type="hidden" name="trimestre" value="{trimestre}"><input type="hidden" name="ano" value="{ano}">
+          <input type="hidden" name="turma_id" value="{turma_id}"><input type="hidden" name="n" value="{len(pendentes)}">
+          <table style="width:100%;border-collapse:collapse;font-size:13px;"><thead><tr><th style="padding:6px;">Nº</th>
+            <th style="padding:6px;text-align:left;">No arquivo do e-cidade</th><th style="padding:6px;text-align:left;">Aluno no sistema</th></tr></thead>
+            <tbody>{linhas_p}</tbody></table>
+          <div class="page-actions" style="margin-top:10px;"><button type="submit" class="btn btn-primary">💾 Ligar e importar estes alunos</button></div>
+        </form>"""
 
     conn.commit()
     conn.close()
 
     if nao_casados:
-        avisos.append(f"{len(nao_casados)} aluno(s) do arquivo não foram casados com ninguém da turma:")
+        avisos.append(f"{len(nao_casados)} aluno(s) do arquivo não foram importados:")
         avisos.extend(nao_casados)
 
     resumo_html = f"""
@@ -14223,6 +14334,7 @@ async def importar_ecidade(request: Request, trimestre: int = Form(...), ano: in
         <li>{n_faltas} registros de falta gravados/atualizados</li>
         <li>{n_codigo_gravado} aluno(s) tiveram o código da rede gravado agora (próximas importações casam direto por ele)</li>
         <li>{n_pd} aluno(s) com parecer descritivo (PD) — gravados como PD em todas as disciplinas, texto do parecer não importado</li>
+        {f'<li style="color:var(--orange);font-weight:700;">{len(pendentes)} aluno(s) ainda sem par no sistema — veja abaixo</li>' if pendentes else ''}
     """
     avisos_html = ""
     if avisos:
@@ -14235,12 +14347,54 @@ async def importar_ecidade(request: Request, trimestre: int = Form(...), ano: in
         </div>
         <ul style="line-height:1.9;">{resumo_html}</ul>
         {avisos_html}
+        {form_pend}
         <div class="page-actions" style="margin-top:18px;">
             <a href="/boletim/importar-ecidade" class="btn">Importar outro arquivo</a>
             <a href="/painel-gestao" class="btn btn-primary">Voltar ao painel</a>
         </div>
     """
     return HTMLResponse(render_page("Importação concluída", content, active="boletim-importar"))
+
+
+@app.post("/boletim/importar-ecidade/ligar", response_class=HTMLResponse)
+async def importar_ecidade_ligar(request: Request):
+    """Liga alunos do arquivo do e-cidade que não casaram sozinhos aos alunos certos da turma,
+    grava as notas/faltas deles e guarda o código da rede (09/12/2026)."""
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+    import json as _json_ec
+    form = await request.form()
+    trimestre = int(form.get("trimestre") or 0)
+    ano = int(form.get("ano") or 0)
+    turma_id = int(form.get("turma_id") or 0)
+    n = int(form.get("n") or 0)
+    conn = get_db()
+    ids_turma = {r["id"]: r["nome"] for r in conn.execute("SELECT id, nome FROM alunos WHERE turma_id = ?", (turma_id,))}
+    disc_ids = _ecidade_disc_ids(conn)
+    feitos = []
+    for k in range(n):
+        alvo = str(form.get(f"liga_{k}") or "")
+        if not alvo.isdigit() or int(alvo) not in ids_turma:
+            continue
+        try:
+            a = _json_ec.loads(form.get(f"dados_{k}") or "{}")
+        except ValueError:
+            continue
+        if not isinstance(a.get("notas"), dict) or not isinstance(a.get("faltas"), dict):
+            continue
+        aid = int(alvo)
+        if a.get("codigo_rede"):
+            conn.execute("UPDATE alunos SET codigo_rede = ? WHERE id = ?", (str(a["codigo_rede"])[:30], aid))
+        _ecidade_gravar_aluno(conn, aid, a, trimestre, ano, disc_ids)
+        feitos.append(f"{a.get('nome', '?')} → {ids_turma[aid]}")
+    conn.commit()
+    conn.close()
+    itens = "".join(f"<li>{html.escape(f)}</li>" for f in feitos) or "<li>Nenhum aluno foi ligado.</li>"
+    content = f"""
+        <div class="page-header"><h1>🔗 Alunos ligados — {trimestre}º Trimestre {ano}</h1></div>
+        <p>Notas e faltas gravadas e código da rede guardado para:</p><ul style="line-height:1.8;">{itens}</ul>
+        <div class="page-actions"><a href="/boletim/importar-ecidade" class="btn btn-primary">Importar outro arquivo</a></div>"""
+    return HTMLResponse(render_page("Alunos ligados", content, active="boletim-importar"))
 
 
 @app.get("/boletim/importar", response_class=HTMLResponse)
