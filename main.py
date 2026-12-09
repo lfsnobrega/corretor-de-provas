@@ -2807,6 +2807,10 @@ def init_db():
         conn.execute("ALTER TABLE boletim_medias ADD COLUMN externa INTEGER NOT NULL DEFAULT 0")
     conn.execute("""CREATE TABLE IF NOT EXISTS coc_config (
         ano INTEGER PRIMARY KEY, dias_t1 INTEGER, dias_t2 INTEGER, dias_t3 INTEGER)""")
+    _cols_cfg = {r[1] for r in conn.execute("PRAGMA table_info(coc_config)")}
+    for _c in ("t1_ini", "t1_fim", "t2_ini", "t2_fim", "t3_ini", "t3_fim"):
+        if _c not in _cols_cfg:
+            conn.execute(f"ALTER TABLE coc_config ADD COLUMN {_c} TEXT")
     conn.execute("""CREATE TABLE IF NOT EXISTS coc_aprovacao_disc (
         id INTEGER PRIMARY KEY AUTOINCREMENT, aluno_id INTEGER NOT NULL, ano INTEGER NOT NULL, disciplina TEXT NOT NULL,
         etapa TEXT NOT NULL, criado_por INTEGER, criado_em TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -14749,7 +14753,7 @@ def boletim_hub(request: Request, trimestre: Optional[int] = None, ano: Optional
             (SELECT COUNT(*) FROM boletim_medias WHERE trimestre=? AND ano=?) AS n_medias,
             (SELECT COUNT(DISTINCT aluno_id) FROM boletim_medias WHERE trimestre=? AND ano=?) AS n_alunos_medias,
             (SELECT COUNT(*) FROM boletim_faltas WHERE trimestre=? AND ano=?) AS n_faltas,
-            (SELECT COUNT(*) FROM boletim_analise WHERE trimestre=? AND ano=?) AS n_analise
+            (SELECT COUNT(*) FROM boletim_analise WHERE trimestre=? AND ano=? AND trimestre < 3) AS n_analise
     """, (trimestre, ano, trimestre, ano, trimestre, ano, trimestre, ano)).fetchone()
 
     turmas = conn.execute("""
@@ -14838,7 +14842,7 @@ def boletim_ver_turma(request: Request, trimestre: int, ano: int, turma_id: int)
     analise_count = {}
     for row in conn.execute("""
         SELECT aluno_id, COUNT(*) AS n FROM boletim_analise
-        WHERE trimestre = ? AND ano = ? AND aluno_id IN (SELECT id FROM alunos WHERE turma_id = ?)
+        WHERE trimestre = ? AND ano = ? AND trimestre < 3 AND aluno_id IN (SELECT id FROM alunos WHERE turma_id = ?)
         GROUP BY aluno_id
     """, (trimestre, ano, turma_id)).fetchall():
         analise_count[row["aluno_id"]] = row["n"]
@@ -15055,7 +15059,7 @@ def _boletim_enriquecer_alunos(conn, trimestre, ano, turma_id=None):
 
     analise_rows = conn.execute("""
         SELECT aluno_id, emocional, apoio, alfabetizacao, faltoso, observacao FROM boletim_analise
-        WHERE trimestre = ? AND ano = ?
+        WHERE trimestre = ? AND ano = ? AND trimestre < 3
     """, (trimestre, ano)).fetchall()
     analise_por_aluno = {}
     for r in analise_rows:
@@ -15833,7 +15837,7 @@ def _boletim_dados_turma_multitrimestre(conn, ano, turma_id, somente_ativos=Fals
 
     analise_rows = conn.execute(f"""
         SELECT aluno_id, trimestre, emocional, apoio, alfabetizacao, faltoso, observacao
-        FROM boletim_analise WHERE ano = ? AND aluno_id IN ({placeholders})
+        FROM boletim_analise WHERE ano = ? AND trimestre < 3 AND aluno_id IN ({placeholders})
         ORDER BY trimestre
     """, [ano] + aluno_ids).fetchall()
     analise_por_aluno = {}
@@ -16245,6 +16249,16 @@ def form_boletim_individual(request: Request):
     return render_page("Boletim Individual", content, active="boletim-individual")
 
 
+def _boletim_abono_html(ab, faltas_total):
+    """Linha do boletim com as faltas abonadas por atestado médico (09/12/2026)."""
+    if not ab or not ab["faltas"]:
+        return ""
+    n = min(ab["faltas"], faltas_total or 0) if faltas_total else ab["faltas"]
+    por_tri = (" (" + ", ".join(f"{t}º tri: {v}" for t, v in sorted(ab["tri"].items())) + ")") if ab["tri"] else ""
+    return (f'<div style="font-size:10px; color:#0f766e; margin-top:3px;">🩺 {n} falta(s) abonada(s) por {ab["atestados"]} atestado(s) médico(s)'
+            f'{por_tri}</div>')
+
+
 @app.get("/boletim/boletim-individual/gerar", response_class=HTMLResponse)
 def gerar_boletim_individual(ano: int, turma_id: str, aluno_id: Optional[str] = None):
     # Liberado pra todos os docentes (antes só admin/gestão) — 25/08/2026
@@ -16264,6 +16278,7 @@ def gerar_boletim_individual(ano: int, turma_id: str, aluno_id: Optional[str] = 
         return RedirectResponse("/boletim/boletim-individual", status_code=303)
 
     dados_turma_completo = _boletim_dados_turma_multitrimestre(conn, ano, turma_id)
+    abonos_bol = _coc_abonos(conn, ano, [e["id"] for e in dados_turma_completo])
 
     # Faltas ACUMULADAS por disciplina (a função acima só soma por trimestre, perdendo
     # a quebra por disciplina que o modelo do boletim precisa mostrar) — 24/08/2026.
@@ -16456,6 +16471,7 @@ def gerar_boletim_individual(ano: int, turma_id: str, aluno_id: Optional[str] = 
                 <div style="flex:1; text-align:center; padding:8px; background:#f5f5f5; border-radius:6px;">
                     <div style="font-size:18px; font-weight:700;">{faltas_total}</div>
                     <div style="font-size:10px; color:#555;">Total de faltas · {ranking_str}</div>
+                    {_boletim_abono_html(abonos_bol.get(e["id"]), faltas_total)}
                 </div>
                 <div style="flex:1; text-align:center; padding:8px; background:#f5f5f5; border-radius:6px;">
                     <div style="font-size:18px;">{emoji}</div>
@@ -16536,6 +16552,7 @@ def boletim_relatorio_turma(ano: Optional[int] = None, turma_id: Optional[str] =
         conn.close()
         return RedirectResponse("/boletim", status_code=303)
     lista = _boletim_dados_turma_multitrimestre(conn, ano, turma_id)
+    abonos_rel = _coc_abonos(conn, ano, [e["id"] for e in lista])
     conn.close()
 
     paginas_html = ""
@@ -16609,7 +16626,7 @@ def boletim_relatorio_turma(ano: Optional[int] = None, turma_id: Optional[str] =
                 <tr><td style="padding:6px 8px; width:25%;"><strong>Média Geral</strong></td>
                     <td style="padding:6px 8px;"><span style="font-size:16px; font-weight:800;">{media_geral_str}</span> {saeb_html}</td></tr>
                 <tr><td style="padding:6px 8px;"><strong>Faltas</strong></td>
-                    <td style="padding:6px 8px;">{faltas_cols}<strong>Total: {faltas_total}</strong></td></tr>
+                    <td style="padding:6px 8px;">{faltas_cols}<strong>Total: {faltas_total}</strong>{_boletim_abono_html(abonos_rel.get(e["id"]), faltas_total)}</td></tr>
                 <tr><td style="padding:6px 8px;"><strong>Estado Emocional</strong></td><td style="padding:6px 8px;">{emo_str}</td></tr>
                 {f'<tr><td style="padding:6px 8px; vertical-align:top;"><strong>Alertas</strong></td><td style="padding:6px 8px;">{alertas_html}</td></tr>' if alertas else ''}
                 {f'<tr><td style="padding:6px 8px; vertical-align:top;"><strong>Observações</strong></td><td style="padding:6px 8px; font-size:12px;">{e["observacoes"]}</td></tr>' if e["observacoes"] else ''}
@@ -17182,6 +17199,65 @@ def _coc_dias(conn, ano) -> dict:
     return dict(COC_DIAS_PADRAO)
 
 
+def _coc_periodos(conn, ano) -> dict:
+    """{trimestre: (inicio, fim)} — datas dos trimestres (opcional, configuradas na tela de Frequência)."""
+    r = conn.execute("SELECT * FROM coc_config WHERE ano = ?", (ano,)).fetchone()
+    saida = {}
+    if r:
+        r = dict(r)
+        for t in (1, 2, 3):
+            try:
+                ini, fim = date.fromisoformat(r.get(f"t{t}_ini") or ""), date.fromisoformat(r.get(f"t{t}_fim") or "")
+                if ini <= fim:
+                    saida[t] = (ini, fim)
+            except ValueError:
+                pass
+    return saida
+
+
+def _coc_abonos(conn, ano, ids) -> dict:
+    """Faltas ABONADAS por atestado médico registrado no sistema (09/12/2026).
+    Cada dia útil (seg–sex) coberto por atestado no ano letivo vale 6 aulas (aulas por dia).
+    Dias repetidos em atestados sobrepostos contam uma vez só. Se as datas dos trimestres estiverem
+    configuradas, separa por trimestre e ignora dias fora deles (férias/recesso).
+    NÃO altera as faltas registradas: só é usado para refazer a conta de quem ficaria reprovado por falta.
+    Retorna {aluno_id: {"faltas": n, "dias": d, "tri": {t: n}, "atestados": k}}."""
+    if not ids:
+        return {}
+    periodos = _coc_periodos(conn, ano)
+    ini_ano, fim_ano = date(ano, 1, 1), date(ano, 12, 31)
+    ph = ",".join("?" * len(ids))
+    dias_por = {}
+    qtd = {}
+    for r in conn.execute(f"SELECT aluno_id, data_inicio, data_fim FROM atestados_alunos WHERE aluno_id IN ({ph})", list(ids)):
+        try:
+            ini, fim = date.fromisoformat(r["data_inicio"]), date.fromisoformat(r["data_fim"])
+        except (ValueError, TypeError):
+            continue
+        ini, fim = max(ini, ini_ano), min(fim, fim_ano)
+        if fim < ini:
+            continue
+        qtd[r["aluno_id"]] = qtd.get(r["aluno_id"], 0) + 1
+        conj = dias_por.setdefault(r["aluno_id"], set())
+        for i in range((fim - ini).days + 1):
+            d = ini + timedelta(days=i)
+            if d.weekday() < 5:
+                conj.add(d)
+    saida = {}
+    for aid, dias in dias_por.items():
+        tri = {}
+        validos = 0
+        for d in dias:
+            if periodos:
+                t = next((t for t, (a, b) in periodos.items() if a <= d <= b), None)
+                if t is None:
+                    continue
+                tri[t] = tri.get(t, 0) + COC_AULAS_DIA
+            validos += 1
+        saida[aid] = {"faltas": validos * COC_AULAS_DIA, "dias": validos, "tri": tri, "atestados": qtd.get(aid, 0)}
+    return saida
+
+
 def _coc_aulas(dias: dict) -> dict:
     """Aulas previstas no ano: total e por componente (aulas semanais × dias ÷ 5)."""
     total_dias = sum(dias.values())
@@ -17259,6 +17335,7 @@ def _rf_calcular_turma(conn, ano, turma_id, incluir_saidas=False):
     ativos = [b for b in base if not _saiu(b)]
     parts = _coc_particularidades(conn, ano, ids)
     dias_ano = _coc_dias(conn, ano)
+    abonos = _coc_abonos(conn, ano, ids)
     externas = set()
     if ids:
         for r in conn.execute(f"""SELECT bm.aluno_id, d.nome AS disc, bm.trimestre FROM boletim_medias bm JOIN disciplinas d ON d.id = bm.disciplina_id
@@ -17359,6 +17436,23 @@ def _rf_calcular_turma(conn, ano, turma_id, incluir_saidas=False):
             fal = dict(fal, total=sum(n for t, n in fal["tri"].items() if t in tri_base))
         freq = max(0.0, 100.0 * (aulas_al - fal["total"]) / aulas_al) if aulas_al else None
         freq_baixa = fal["total"] > limite_al
+        freq_bruta_baixa = freq_baixa
+        # Abono por atestado médico: as faltas NÃO mudam; só se o aluno ficaria reprovado por falta
+        # a conta é refeita sem as faltas abonadas (09/12/2026).
+        ab = abonos.get(b["id"])
+        abono = 0
+        if ab:
+            abono = (sum(ab["tri"].get(t, 0) for t in tri_base) if (tri_base != {1, 2, 3} and ab["tri"]) else ab["faltas"])
+            abono = min(abono, fal["total"])
+        freq_abono, usou_abono = None, False
+        if freq_baixa and abono and aulas_al:
+            faltas_aj = fal["total"] - abono
+            freq_abono = max(0.0, 100.0 * (aulas_al - faltas_aj) / aulas_al)
+            if faltas_aj <= limite_al:
+                freq_baixa, usou_abono = False, True
+                obsf.append(f"Aluno nº {num}: frequência apurada de {_rf_fmt(freq, 1)}%; considerando {abono} falta(s) abonada(s) por "
+                            f"atestado(s) médico(s) apresentado(s) à Unidade Escolar ({ab['dias']} dia(s) letivo(s)), a frequência é de "
+                            f"{_rf_fmt(freq_abono, 1)}%, atingindo o mínimo de 75%. Os registros de faltas não foram alterados.")
         fsit = decd.get("freq_situacao") or ""
         freq_ok = (not freq_baixa) or bool(fsit)
         if freq_baixa and fsit:
@@ -17433,7 +17527,9 @@ def _rf_calcular_turma(conn, ano, turma_id, incluir_saidas=False):
         if n_rep:
             motivos.append("abaixo de 5,0 após a Prova Final em " + ", ".join(d["disc"] for d in discs if d["sit"] == "reprovado_rf"))
         if freq_baixa:
-            motivos.append(f"frequência {_rf_fmt(freq, 1)}% (mínimo 75%)" + (f" — {COC_FREQ_SITUACOES[fsit].split(' (')[0]}" if fsit else ""))
+            motivos.append(f"frequência {_rf_fmt(freq, 1)}% (mínimo 75%)"
+                           + (f"; mesmo com {abono} falta(s) abonada(s) por atestado: {_rf_fmt(freq_abono, 1)}%" if freq_abono is not None else "")
+                           + (f" — {COC_FREQ_SITUACOES[fsit].split(' (')[0]}" if fsit else ""))
         curta = []
         if any(s == "coc3" for s in sits):
             curta.append("COC 3º tri")
@@ -17454,12 +17550,15 @@ def _rf_calcular_turma(conn, ano, turma_id, incluir_saidas=False):
             curta.append("Média sem tri.: " + ", ".join(COC_ATA_ABREV.get(d, d) for d, ts in part["exc"].items() if ts))
         if sig_ec in ("RE", "CL", "INF"):
             curta.append(sig_ec)
+        if usou_abono:
+            curta.append("Freq. c/ abono atestado")
         if any(d["externas"] for d in discs):
             curta.append("* nota externa")
         alunos.append({
             "id": b["id"], "nome": b["nome"], "numero": b["numero"], "discs": discs, "faltas": fal["total"],
             "faltas_tri": fal["tri"], "faltas_disc": fal["disc"], "freq": freq, "freq_baixa": freq_baixa,
             "freq_ok": freq_ok, "freq_situacao": fsit, "resultado": res, "res3": res3, "aulas": aulas_al, "limite": limite_al,
+            "abono": abono, "abono_info": ab, "freq_abono": freq_abono, "usou_abono": usou_abono, "freq_bruta_baixa": freq_bruta_baixa,
             "particularidade": part, "sigla_ecidade": sig_ec,
             "final": COC_SIGLA_FINAL.get(res, ""), "motivos": motivos, "decisao": decd, "obs3": obs3, "obsf": obsf,
             "obs_curta": " · ".join(curta), "dependencias": dependencias, "n_rf": sum(1 for s in sits if s != "aprovado"),
@@ -17595,6 +17694,9 @@ def boletim_resultado_final(request: Request, ano: Optional[int] = None, turma_i
         else:
             freq_html = (f'<div class="{"rf-baixo" if a["freq_baixa"] else ""}" style="font-weight:700;">{_rf_fmt(a["freq"], 1)}%</div>'
                          f'<div class="rf-sub rf-muted">{a["faltas"]} faltas</div>')
+            if a["abono"]:
+                freq_html += (f'<div class="rf-sub" style="color:#0f766e;" title="Faltas abonadas por atestado médico registrado no sistema">'
+                              f'🩺 {a["abono"]} abonada(s)' + (f' → {_rf_fmt(a["freq_abono"], 1)}%' if a["freq_abono"] is not None else "") + '</div>')
         res_html = _rf_selo(a["resultado"])
         if a["fora_motivo"]:
             res_html += f'<div class="rf-sub rf-muted">{a["fora_motivo"]} — o Conselho define o resultado</div>'
@@ -17850,6 +17952,8 @@ def coc_aluno(request: Request, aluno_id: int, ano: Optional[int] = None, msg: s
     obs_todas = a["obs3"] + a["obsf"]
     prev_obs = "".join(f"<li>{html.escape(o)}</li>" for o in obs_todas) or '<li class="rf-muted">Nenhuma observação gerada.</li>'
     freq_txt = (f'{_rf_fmt(a["freq"], 1)}% — {a["faltas"]} falta(s) de {a["aulas"]} aulas (limite {a["limite"]})'
+                + (f' · 🩺 {a["abono"]} falta(s) abonada(s) por {a["abono_info"]["atestados"]} atestado(s)' if a["abono"] else "")
+                + (f' → com abono: {_rf_fmt(a["freq_abono"], 1)}%' if a["freq_abono"] is not None else "")
                 if a["freq"] is not None else "—")
     content = f"""
     <style>
@@ -17962,6 +18066,7 @@ def coc_frequencia(request: Request, ano: Optional[int] = None, turma_id: Option
         ano = _coc_ano_padrao(conn)
     turmas = conn.execute("SELECT id, nome FROM turmas WHERE ano_letivo = ? ORDER BY nome", (ano,)).fetchall()
     dias = _coc_dias(conn, ano)
+    per = _coc_periodos(conn, ano)
     aulas = _coc_aulas(dias)
     limite = _coc_limite_faltas(aulas["total"])
     lista = []
@@ -17978,7 +18083,7 @@ def coc_frequencia(request: Request, ano: Optional[int] = None, turma_id: Option
     if mostrar == "atencao":
         lista = [a for a in lista if a["faltas"] > limite80]
     elif mostrar != "todos":
-        lista = [a for a in lista if a["freq_baixa"]]
+        lista = [a for a in lista if a["freq_bruta_baixa"]]
     lista.sort(key=lambda a: (-a["faltas"], a["nome"]))
     ordem_disc = ["Português", "Matemática", "Ciências", "História", "Geografia", "Inglês", "Arte", "Ed. Física"]
     linhas = ""
@@ -17992,16 +18097,19 @@ def coc_frequencia(request: Request, ano: Optional[int] = None, turma_id: Option
         if a["freq_baixa"]:
             situacao = (f'<span style="color:#15803d;font-weight:600;">{html.escape(sit)}</span>' if sit else
                         ('<span style="color:#b91c1c;font-weight:700;">Reprovado' + (' (decidido)' if a["resultado"] == "retido" else ' por falta — aguarda Conselho') + '</span>'))
+        elif a["usou_abono"]:
+            situacao = f'<span style="color:#0f766e;font-weight:700;">OK com abono de atestado ({_rf_fmt(a["freq_abono"], 1)}%)</span>'
         else:
             situacao = '<span class="rf-muted">frequência OK</span>' if a["faltas"] <= limite80 else '<span style="color:#b45309;font-weight:600;">atenção (75% a 80%)</span>'
         acao = f'<a class="btn" style="padding:2px 10px;font-size:12px;" href="/conselho/aluno/{a["id"]}?ano={ano}">⚖️ Conselho</a>' if sou_gestao else ""
         linhas += (f'<tr><td>{html.escape(a["turma_nome"])}</td><td class="c">{a["numero"] if a["numero"] is not None else ""}</td>'
                    f'<td><strong>{html.escape(a["nome"])}</strong></td>{tri}<td class="c"><strong>{a["faltas"]}</strong></td>'
                    f'<td class="c" style="font-weight:700;{"color:var(--red);" if a["freq_baixa"] else ""}">{_rf_fmt(a["freq"], 1)}%</td>'
-                   f'<td class="c">{max(0, a["faltas"] - a["limite"]) or "—"}</td><td style="font-size:11.5px;">{pior}</td>'
+                   f'<td class="c">{max(0, a["faltas"] - a["limite"]) or "—"}</td>'
+                   f'<td class="c" style="color:#0f766e;">{a["abono"] or "—"}</td><td style="font-size:11.5px;">{pior}</td>'
                    f'<td>{situacao}</td><td class="no-print">{acao}</td></tr>')
     if not linhas:
-        linhas = '<tr><td colspan="11" style="padding:14px;color:var(--text-muted);">Nenhum aluno nesta seleção.</td></tr>'
+        linhas = '<tr><td colspan="12" style="padding:14px;color:var(--text-muted);">Nenhum aluno nesta seleção.</td></tr>'
     turma_opts = '<option value="">Todas as turmas</option>' + "".join(
         f'<option value="{t["id"]}"{" selected" if t["id"] == turma_id else ""}>Turma {html.escape(str(t["nome"]))}</option>' for t in turmas)
     mostrar_opts = "".join(f'<option value="{k}"{" selected" if mostrar == k else ""}>{v}</option>' for k, v in (
@@ -18016,6 +18124,9 @@ def coc_frequencia(request: Request, ano: Optional[int] = None, turma_id: Option
           <label style="margin:0;width:110px;">1º tri (dias)<input type="number" name="d1" min="1" max="120" value="{dias[1]}"></label>
           <label style="margin:0;width:110px;">2º tri (dias)<input type="number" name="d2" min="1" max="120" value="{dias[2]}"></label>
           <label style="margin:0;width:110px;">3º tri (dias)<input type="number" name="d3" min="1" max="120" value="{dias[3]}"></label>
+          <div style="flex-basis:100%;font-size:12px;font-weight:600;margin-top:4px;">Datas dos trimestres (opcional — separa os abonos de atestado por trimestre e ignora férias)</div>
+          {"".join(f'<label style="margin:0;width:150px;">{t}º tri — início<input type="date" name="t{t}_ini" value="{per[t][0].isoformat() if t in per else ""}"></label>'
+                   f'<label style="margin:0;width:150px;">{t}º tri — fim<input type="date" name="t{t}_fim" value="{per[t][1].isoformat() if t in per else ""}"></label>' for t in (1, 2, 3))}
           <button type="submit" class="btn">💾 Salvar dias letivos</button>
         </form>"""
     content = f"""
@@ -18028,7 +18139,9 @@ def coc_frequencia(request: Request, ano: Optional[int] = None, turma_id: Option
     </style>
     <div class="page-header"><h1>🗓️ Frequência — reprovados por falta ({ano})</h1>
       <p class="subtitle">Frequência anual = (aulas do ano − faltas) ÷ aulas do ano. Mínimo 75%: com {aulas["total"]} aulas no ano,
-      reprova por falta quem tem <strong>mais de {limite} faltas</strong> (mais de 25% de faltas). O Conselho pode reclassificar
+      reprova por falta quem tem <strong>mais de {limite} faltas</strong> (mais de 25% de faltas). 🩺 <strong>Atestados médicos</strong> registrados
+      no sistema entram como faltas abonadas (6 aulas por dia útil do atestado): as faltas não mudam, mas quem ficaria reprovado por falta tem a conta
+      refeita sem as abonadas. O Conselho pode reclassificar
       (Art. 171, I + Del. CME 48/2023) ou registrar amparo legal (DL 1.044/69, Lei 6.202/75, Lei 14.952/24).</p></div>
     {'<div style="background:var(--green-bg);color:var(--green);border:1px solid var(--green);padding:10px 14px;border-radius:6px;margin-bottom:12px;font-size:13px;">Dias letivos salvos.</div>' if msg == "dias" else ''}
     <form method="get" class="no-print" style="background:var(--bg-subtle);padding:12px 16px;border-radius:8px;margin-bottom:12px;display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;">
@@ -18039,7 +18152,7 @@ def coc_frequencia(request: Request, ano: Optional[int] = None, turma_id: Option
     </form>
     <div class="card" style="padding:0;overflow-x:auto;margin-bottom:14px;">
       <table class="fr-tab"><thead><tr><th>Turma</th><th class="c">Nº</th><th>Estudante</th><th class="c">Faltas 1º</th><th class="c">2º</th><th class="c">3º</th>
-        <th class="c">Total</th><th class="c">Frequência</th><th class="c">Faltas acima do limite</th><th>Componentes com mais faltas</th><th>Situação</th><th class="no-print"></th></tr></thead>
+        <th class="c">Total</th><th class="c">Frequência</th><th class="c">Faltas acima do limite</th><th class="c">🩺 Abonadas (atestado)</th><th>Componentes com mais faltas</th><th>Situação</th><th class="no-print"></th></tr></thead>
       <tbody>{linhas}</tbody></table>
     </div>
     <div class="card no-print" style="padding:12px 14px;">
@@ -18066,10 +18179,21 @@ async def coc_frequencia_dias(request: Request):
         v = str(form.get(k) or "").strip()
         ds.append(int(v) if v.isdigit() and 0 < int(v) <= 120 else None)
     if all(ds):
+        datas = []
+        for k in ("t1_ini", "t1_fim", "t2_ini", "t2_fim", "t3_ini", "t3_fim"):
+            v = str(form.get(k) or "").strip()[:10]
+            try:
+                date.fromisoformat(v)
+            except ValueError:
+                v = None
+            datas.append(v)
         conn = get_db()
-        conn.execute("""INSERT INTO coc_config (ano, dias_t1, dias_t2, dias_t3) VALUES (?,?,?,?)
-                        ON CONFLICT(ano) DO UPDATE SET dias_t1 = excluded.dias_t1, dias_t2 = excluded.dias_t2, dias_t3 = excluded.dias_t3""",
-                     (ano, *ds))
+        conn.execute("""INSERT INTO coc_config (ano, dias_t1, dias_t2, dias_t3, t1_ini, t1_fim, t2_ini, t2_fim, t3_ini, t3_fim)
+                        VALUES (?,?,?,?,?,?,?,?,?,?)
+                        ON CONFLICT(ano) DO UPDATE SET dias_t1 = excluded.dias_t1, dias_t2 = excluded.dias_t2, dias_t3 = excluded.dias_t3,
+                            t1_ini = excluded.t1_ini, t1_fim = excluded.t1_fim, t2_ini = excluded.t2_ini, t2_fim = excluded.t2_fim,
+                            t3_ini = excluded.t3_ini, t3_fim = excluded.t3_fim""",
+                     (ano, *ds, *datas))
         conn.commit()
         conn.close()
     return RedirectResponse(f"/conselho/frequencia?ano={ano}&msg=dias", status_code=303)
@@ -19105,6 +19229,13 @@ def boletim_analise_form(request: Request, trimestre: Optional[int] = None, ano:
 
     linhas = ""
     for a in alunos:
+        if trimestre == 3:
+            # 3º trimestre: só a indicação de enturmação do próximo ano (sem socioemocional e
+            # encaminhamentos — pedido de Felipe, 09/12/2026)
+            linhas += (f'<tr><td style="padding:6px;">{a["numero"] or "—"}</td>'
+                       f'<td colspan="6" style="padding:6px;"><strong>{a["nome"]}</strong>'
+                       f'<input type="hidden" name="aluno_id" value="{a["id"]}"></td></tr>' + ent_linhas.get(a["id"], ""))
+            continue
         ex = analises_existentes.get(a["id"])
         emo_atual = ex["emocional"] if ex else ""
         apoio_atual = bool(ex["apoio"]) if ex else False
@@ -19163,7 +19294,7 @@ def boletim_analise_form(request: Request, trimestre: Optional[int] = None, ano:
             <input type="hidden" name="disciplina_id" value="{disciplina_id}">
             {f'''<input type="hidden" name="ent_on" value="1">
             <div style="background:#f5f3ff; border:1px solid #c4b5fd; border-radius:8px; padding:10px 14px; margin-bottom:12px; font-size:13px;">
-                🧭 <strong>Enturmação {ano + 1}</strong> — embaixo de cada aluno, indique se ele deve <strong>se manter na turma</strong>,
+                🧭 <strong>Enturmação {ano + 1}</strong> — no 3º trimestre a análise é só a indicação de enturmação. Para cada aluno, indique se ele deve <strong>se manter na turma</strong>,
                 <strong>trocar de turma</strong> (escolha para qual) e/ou ser <strong>separado</strong> de algum colega (escolha o colega e a turma dele).
                 Deixe “sem indicação” se não tiver opinião. A gestão junta as indicações de todos os professores para montar as turmas de {ano + 1}.
                 {'<a href="/boletim/enturmacao?ano=' + str(ano) + '" style="margin-left:6px;">🧭 Abrir o painel de enturmação</a>' if eh_admin else ''}
@@ -19171,9 +19302,9 @@ def boletim_analise_form(request: Request, trimestre: Optional[int] = None, ano:
             <div style="overflow-x:auto;">
             <table style="width:100%; border-collapse:collapse; font-size:13px;">
                 <thead><tr style="background:var(--bg-subtle);">
-                    <th style="padding:6px; text-align:left;">Nº</th><th style="padding:6px; text-align:left;">Aluno</th>
+                    {f'''<th style="padding:6px; text-align:left;">Nº</th><th colspan="6" style="padding:6px; text-align:left;">Aluno · indicação de enturmação para {ano + 1}</th>''' if trimestre == 3 else '''<th style="padding:6px; text-align:left;">Nº</th><th style="padding:6px; text-align:left;">Aluno</th>
                     <th style="padding:6px;">Estado emocional</th><th style="padding:6px;">Apoio</th>
-                    <th style="padding:6px;">Alfabetização</th><th style="padding:6px;">Faltoso</th><th style="padding:6px; text-align:left;">Observação</th>
+                    <th style="padding:6px;">Alfabetização</th><th style="padding:6px;">Faltoso</th><th style="padding:6px; text-align:left;">Observação</th>'''}
                 </tr></thead>
                 <tbody>{linhas}</tbody>
             </table>
@@ -19202,7 +19333,7 @@ async def boletim_analise_salvar(request: Request):
 
     conn = get_db()
     n_salvos = 0
-    for aid_str in alunos_ids:
+    for aid_str in (alunos_ids if trimestre != 3 else []):  # 3º tri: só enturmação
         aid = int(aid_str)
         emocional = form.get(f"emocional_{aid}") or None
         apoio = form.get(f"apoio_{aid}") is not None
