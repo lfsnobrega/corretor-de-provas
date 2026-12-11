@@ -9186,7 +9186,7 @@ def render_page(title: str, content: str, active: str = "", head_extra: str = ""
                 {('<div class="sidebar-section">Justificativas para o Ponto</div>' + nav_item("/administrativo/afastamentos/novo", "administrativo-novo", "📄", "Nova Justificativa") + nav_item("/administrativo/afastamentos", "administrativo-minhas", "📋", "Minhas Justificativas") + nav_item("/administrativo/contingencia", "administrativo-contingencia", "🛟", "Contingência do Ponto") + (nav_item("/administrativo/relatorio", "administrativo-relatorio", "📊", "Relatório") + nav_item("/administrativo/conferencia-ponto", "administrativo-conferencia", "🔎", "Conferência com o Ponto") + nav_item("/administrativo/tre", "administrativo-tre", "🗳️", "Folgas e Abonos TRE") if (professor.get("is_admin") or professor.get("is_gestor")) else "")) if professor else ""}
                 {('<div class="sidebar-section">Atestados de Alunos</div>' + nav_item("/administrativo/atestados-alunos/novo", "atestados-alunos-novo", "🩺", "Novo atestado") + nav_item("/administrativo/atestados-alunos", "atestados-alunos", "📋", "Atestados cadastrados")) if _pode_ver_atestados_alunos(professor) else ""}
                 {('<div class="sidebar-section">Ocorrências Disciplinares</div>' + nav_item("/orientacao/ocorrencias/novo", "ocorrencias-novo", "📋", "Nova ocorrência") + nav_item("/orientacao/ocorrencias", "ocorrencias", "📊", "Ocorrências registradas")) if _pode_ver_ocorrencias(professor) else ""}
-                {('<div class="sidebar-section">Matrícula</div>' + nav_item("/gestao-pre-matricula", "pre-matricula", "🎒", "Pré-matrícula")) if _pode_prematricula(professor) else ""}
+                {('<div class="sidebar-section">Matrícula</div>' + nav_item("/gestao-pre-matricula", "pre-matricula", "🎒", "Pré-matrícula") + nav_item("/gestao-pre-matricula/nova", "pre-matricula-balcao", "📝", "Nova matrícula")) if _pode_prematricula(professor) else ""}
                 {('<div class="sidebar-section">Patrimônio</div>' + nav_item("/patrimonio", "patrimonio", "🏷️", "Patrimônio da escola")) if _pode_patrimonio(professor) else ""}
                 {nav_item("/admin/usuarios", "admin-usuarios", "👥", "Usuários") if (professor and professor.get("is_admin")) else ""}
         """
@@ -34834,9 +34834,15 @@ PM_CAMPOS_FORM = [
     "ano_solicitado", "origem_escola", "origem_outra", "transporte", "turno_pref", "horario_especifico", "horario_motivo",
 ]
 PM_CAMPOS_SECRETARIA = ["registrado", "reg_termo", "reg_livro", "reg_folhas", "registrado_pai",
-                        "status", "matricula_data", "matricula_por", "obs_secretaria"]
+                        "status", "matricula_data", "matricula_por", "obs_secretaria",
+                        # 11/12/2026: dados que vão para os 3 termos de autorização de imagem e
+                        # quem assina a ficha/termos (mãe, pai ou outro por decisão judicial)
+                        "turma_definida", "turno_definido", "numero_matricula",
+                        "assinante_tipo", "assinante_nome", "assinante_qualif", "assinante_doc"]
+PM_ASSINANTES = {"resp1": "Responsável 1", "resp2": "Responsável 2", "respleg": "Responsável pela matrícula",
+                 "outro": "Outro (decisão judicial / guarda)"}
 PM_TITULO = {"aluno_nome", "naturalidade", "logradouro", "complemento", "bairro", "municipio", "resp1_nome", "resp2_nome",
-             "respleg_nome", "respleg_trabalho", "origem_outra", "matricula_por"}
+             "respleg_nome", "respleg_trabalho", "origem_outra", "matricula_por", "assinante_nome"}
 PM_FRASE = {"deficiencia_desc", "horario_motivo", "programa_qual"}
 PM_ROTULOS = {
     "aluno_nome": "Nome do estudante", "data_nascimento": "Data de nascimento", "sexo": "Sexo", "cpf": "CPF do estudante",
@@ -34853,6 +34859,9 @@ PM_ROTULOS = {
     "registrado": "Registrado", "reg_termo": "Nº do termo", "reg_livro": "Livro", "reg_folhas": "Folhas",
     "registrado_pai": "Registrado em nome do pai", "status": "Situação", "matricula_data": "Matrícula realizada em",
     "matricula_por": "Matrícula realizada por", "obs_secretaria": "Observações da secretaria",
+    "turma_definida": "Turma", "turno_definido": "Turno", "numero_matricula": "Nº da matrícula",
+    "assinante_tipo": "Quem assina", "assinante_nome": "Assinante (outro) — nome", "assinante_qualif": "Assinante (outro) — qualificação",
+    "assinante_doc": "Assinante (outro) — documento",
 }
 
 _PM_PARTICULAS = {"da", "de", "do", "das", "dos", "e", "di", "du", "del", "della", "van", "von", "y"}
@@ -34962,6 +34971,8 @@ def _pm_init():
     for c in PM_CAMPOS_FORM + PM_CAMPOS_SECRETARIA:
         if c not in existentes:
             conn.execute(f"ALTER TABLE prematriculas ADD COLUMN {c} TEXT")
+    if "canal" not in existentes:
+        conn.execute("ALTER TABLE prematriculas ADD COLUMN canal TEXT")
     conn.execute("""CREATE TABLE IF NOT EXISTS prematricula_historico (
         id INTEGER PRIMARY KEY AUTOINCREMENT, prematricula_id INTEGER, acao TEXT, detalhe TEXT,
         professor_id INTEGER, em TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""")
@@ -35014,6 +35025,13 @@ def _pm_ler_form(form, staff: bool = False) -> dict:
     if staff:
         if d["status"] not in PM_STATUS:
             d["status"] = "recebida"
+        if d.get("assinante_tipo") not in PM_ASSINANTES:
+            d["assinante_tipo"] = ""
+        if d.get("turno_definido") not in PM_TURNOS:
+            d["turno_definido"] = ""
+        d["turma_definida"] = (d.get("turma_definida") or "").upper()[:20]
+        d["numero_matricula"] = (d.get("numero_matricula") or "")[:30]
+        d["assinante_doc"] = (d.get("assinante_doc") or "").upper()[:40]
         try:
             d["matricula_data"] = date.fromisoformat(d["matricula_data"]).isoformat() if d["matricula_data"] else ""
         except ValueError:
@@ -35302,6 +35320,22 @@ def _pm_secoes_html(d: dict, erros: dict, staff: bool = False) -> dict:
             {txt("reg_folhas", "Folhas", req=False, curto=True, extra_attr='maxlength="20"')}
         </div>
         {reg("registrado_pai", "A criança/adolescente é registrada em nome do pai?")}
+        <div class="pm-linha">
+            {txt("turma_definida", "Turma (quando definida)", req=False, curto=True, extra_attr='maxlength="20" placeholder="ex.: 601"')}
+            <div class="pm-campo pm-curto" data-campo="turno_definido"><label for="pm-turno_definido">Turno (quando definido)</label>
+                <select id="pm-turno_definido" name="turno_definido"><option value="">— ainda não —</option>{"".join(f'<option value="{k}"{" selected" if (d.get("turno_definido") or "") == k else ""}>{t}</option>' for k, t in PM_TURNOS.items())}</select></div>
+            {txt("numero_matricula", "Nº da matrícula (e-cidade)", req=False, curto=True, extra_attr='maxlength="30"')}
+        </div>
+        <div class="pm-campo" style="margin-top:6px;"><span class="pm-rot">✍️ Quem assina a ficha e os termos de autorização</span>
+          <div style="display:flex; flex-wrap:wrap; gap:6px 14px;">{"".join(
+              f'<label style="display:inline-flex; gap:5px; align-items:center; margin:0;"><input type="radio" name="assinante_tipo" value="{k}"'
+              f'{" checked" if (d.get("assinante_tipo") or "") == k else ""}> {t}</label>' for k, t in [("", "Automático (responsável pela matrícula)")] + list(PM_ASSINANTES.items()))}</div>
+          <div style="font-size:11.5px; color:var(--text-muted);">Também dá para escolher na hora de imprimir. Os campos abaixo são para “Outro”.</div></div>
+        <div class="pm-linha">
+            {txt("assinante_nome", "Outro — nome completo", req=False, tc=True, extra_attr='maxlength="120"')}
+            {txt("assinante_qualif", "Outro — qualificação", req=False, extra_attr='maxlength="120" placeholder="ex.: avó, guarda judicial — processo nº ..."')}
+            {txt("assinante_doc", "Outro — RG/CPF", req=False, curto=True, extra_attr='maxlength="40"')}
+        </div>
         <div class="pm-campo"><label for="pm-obs_secretaria">Observações da secretaria</label>
             <textarea id="pm-obs_secretaria" name="obs_secretaria" rows="3" maxlength="1000">{html.escape(d.get("obs_secretaria") or "")}</textarea></div>"""
     return s
@@ -35722,8 +35756,40 @@ _PM_FICHA_CSS = """
   .fm-tab td { height:17px; }
   .fm-linha-vazia { border-bottom:1px solid #000; height:17px; margin:0 8px; font-size:11px; padding-top:2px; }
   .fm-linha-vazia:last-child { margin-bottom:6px; }
-  body.sem-anexo .fm-anexo, body.sem-anexo .fm-branca, body.sem-branca .fm-branca { display:none !important; }
-  @media screen { .fm-branca { display:none; } .fm-pag { border-bottom: 2px dashed #bbb; margin-bottom: 8mm; } }
+  .fm-branca { display:none; }
+  @media print { body.com-branca .fm-branca { display:block; } }
+  body.sem-anexo .fm-anexo, body.sem-termos .fm-termo { display:none !important; }
+  .fm-img-velha { display:none; }
+  body.sem-termos .fm-img-velha { display:block; }
+  body.sem-termos .fm-img-nova { display:none; }
+  @media screen { .fm-pag { border-bottom: 2px dashed #bbb; margin-bottom: 8mm; } }
+  /* termos de autorização de imagem e voz */
+  .fm-termo { font-size: 13.2px; line-height: 1.55; }
+  .fm-termo p { margin: 0 0 3.2mm; text-align: justify; }
+  .fm-termo ul { margin: 0 0 3.2mm 4mm; padding-left: 5mm; }
+  .fm-termo li { margin-bottom: 0.6mm; }
+  .tm-cab { display:flex; justify-content:space-between; align-items:flex-start; gap:10px; margin-bottom:7mm; }
+  .tm-id { border:1px solid #999; padding:4px 8px; font-size:10px; max-width:78mm; line-height:1.35; }
+  .tm-tit { text-align:center; font-weight:700; font-size:13.5px; margin-bottom:3mm; }
+  .tm-tit2 { text-align:center; font-weight:700; font-size:13px; margin:0 8mm 6mm; }
+  .tm-v { font-weight:700; text-decoration: underline; text-underline-offset: 2px; }
+  .tm-branco { display:inline-block; border-bottom:1px solid #000; }
+  .tm-eu { margin-top: 6mm !important; line-height: 1.8 !important; }
+  .tm-op { display:flex; justify-content:center; gap:28mm; margin: 4mm 0 5mm; font-size: 13px; }
+  .tm-data { text-align:center; font-weight:700; margin-top: 7mm !important; }
+  .tm-ass { display:flex; align-items:flex-end; gap:8px; margin-top: 14mm; }
+  .tm-ass > div { flex:1; }
+  .tm-linha { border-bottom:1px solid #000; height: 6mm; }
+  .tm-nome { text-align:center; font-size:10.5px; margin-top:2px; }
+  .fm-assin { max-width: 760px; margin: 10px auto; text-align:left; border:2px solid #f59e0b; background:#fffbeb; border-radius:8px; padding:12px 16px; font-size:14px; }
+  .fm-assin.ok { border-color:#10b981; background:#ecfdf5; }
+  .fm-assin h3 { margin:0 0 6px; font-size:16px; }
+  .fm-assin label.op { display:block; padding:5px 6px; border-radius:6px; cursor:pointer; }
+  .fm-assin label.op:hover { background:rgba(0,0,0,.04); }
+  .fm-assin .outro { display:none; margin:4px 0 6px 26px; gap:8px; flex-wrap:wrap; }
+  .fm-assin .outro.on { display:flex; }
+  .fm-assin .outro input { padding:6px 8px; font-size:14px; border:1px solid #bbb; border-radius:5px; }
+  .fm-assin button { font-size:15px; padding:8px 18px; margin-top:6px; cursor:pointer; background:#0369a1; color:#fff; border:none; border-radius:6px; }
   .fm-acoes { text-align:center; margin: 10px 0; }
   .fm-acoes button, .fm-acoes a { font-size: 14px; padding: 8px 16px; margin: 0 4px; cursor: pointer; }
 </style>"""
@@ -35757,16 +35823,21 @@ def _pm_verso_html(r) -> str:
       {alteracao()}
       {alteracao()}
       <div class="fm-box"><div class="fm-box-t">OBSERVAÇÕES SOBRE A SAÚDE DO ALUNO:</div>{linhas(4, saude)}</div>
-      <div class="fm-box">
+      <div class="fm-box fm-img-antiga">
         <div class="fm-box-t">AUTORIZAÇÃO PARA A EXIBIÇÃO DE IMAGENS E VOZ</div>
-        <div style="padding:6px 10px; font-size:11px; line-height:1.7; text-align:justify;">
+        <div class="fm-img-nova" style="padding:10px 12px; font-size:11.5px; line-height:1.6; text-align:justify;">
+          As autorizações de uso de imagem e voz do(a) estudante <strong>{nome}</strong> são feitas nos <strong>3 TERMOS DE AUTORIZAÇÃO</strong>
+          anexos a esta ficha (1. uso pedagógico interno · 2. comunicação informativa institucional · 3. divulgação externa – SME/Prefeitura),
+          conforme a LGPD (Lei nº 13.709/2018) e o ECA (Lei nº 8.069/1990). Cada termo deve ser marcado (SIM ou NÃO) e assinado pelo responsável legal.
+        </div>
+        <div class="fm-img-velha" style="padding:6px 10px; font-size:11px; line-height:1.7; text-align:justify;">
           &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;No decorrer do ano letivo, realizamos diversos trabalhos e atividades durante as quais fotografamos e filmamos nossos alunos.
           Algumas dessas fotos, imagens e voz serão divulgadas em murais, jornais, vídeos, projetos, cartazes e eventos da SME e redes sociais.
           Você autoriza a divulgação das fotos, imagens e voz de seu filho(a)?<br>
           &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;(&nbsp;&nbsp;&nbsp;) SIM &nbsp;&nbsp; (&nbsp;&nbsp;&nbsp;) NÃO<br>
           &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;Caso concorde, preencha e assine a autorização abaixo:
         </div>
-        <div style="border-top:1px solid #000; padding:6px 10px; font-size:11px; font-weight:700; line-height:1.6;">
+        <div class="fm-img-velha" style="border-top:1px solid #000; padding:6px 10px; font-size:11px; font-weight:700; line-height:1.6;">
           AUTORIZO A EXIBIÇÃO DA IMAGEM E DA VOZ DO MEU (MINHA), FILHO(A) <span class="fm-v" style="display:inline-block; min-width:70mm;">{nome}</span>,
           NAS ATIVIDADES DIVULGADAS PELA ESCOLA, considerando os direitos assegurados nos incisos X do art. 5º da Constituição Federal e o art. 20
           do Código Civil Brasileiro e demais leis aplicadas à espécie.
@@ -35778,6 +35849,154 @@ def _pm_verso_html(r) -> str:
       </div>
       <div class="fm-box"><div class="fm-box-t">OBSERVAÇÕES:</div>{linhas(4)}</div>
     </div>"""
+
+
+# ---- Termos de autorização de uso de imagem e voz (modelo e-cidade "FICHA DE AUTORIZAÇÕES", 11/12/2026) ----
+PM_TERMOS_LEGAL = ("O presente termo encontra-se em conformidade com a Lei nº 13.709/2018, <strong>Lei Geral de Proteção de Dados Pessoais (LGPD)</strong>, "
+                   "com a Lei nº 8.069/1990, <strong>Estatuto da Criança e do Adolescente (ECA)</strong>, com o Decreto nº 12.880, de 2026, "
+                   "que <strong>regulamenta</strong> a Lei nº 15.211/2025, e demais normas aplicáveis.")
+PM_TERMOS = [
+    {"titulo": "1. AUTORIZAÇÃO PARA USO DE IMAGEM E VOZ - USO PEDAGÓGICO INTERNO",
+     "termo": "TERMO DE AUTORIZAÇÃO DE USO DE IMAGEM E VOZ EM AMBIENTE DIGITAL PARA USO PEDAGÓGICO INTERNO",
+     "finalidade": "registro e acompanhamento pedagógico",
+     "texto": "a unidade escolar a utilizar a imagem (foto, vídeo e/ou voz) do(a) estudante exclusivamente para fins pedagógicos internos, tais como:",
+     "itens": ["portfólio individual", "mural interno da escola", "Projeto Político-Pedagógico (PPP)", "registros de atividades educativas"],
+     "ciente": ["o uso será restrito ao ambiente escolar e institucional interno;",
+                "os dados de identificação do(a) estudante serão utilizados conforme Lei Geral de Proteção de Dados;",
+                "esta autorização pode ser revogada a qualquer momento, mediante solicitação formal."]},
+    {"titulo": "2. AUTORIZAÇÃO PARA USO DE IMAGEM E VOZ - COMUNICAÇÃO INFORMATIVA INSTITUCIONAL",
+     "termo": "TERMO DE AUTORIZAÇÃO DE USO DE IMAGEM E VOZ EM AMBIENTE DIGITAL PARA COMUNICAÇÃO INFORMATIVA INSTITUCIONAL",
+     "finalidade": "informar ações pedagógicas à comunidade",
+     "texto": "a utilização de sua imagem (foto, vídeo e/ou voz) para fins de comunicação institucional informativa, incluindo:",
+     "itens": ["site oficial da escola", "comunicados institucionais", "relatórios e materiais informativos", "apresentações institucionais",
+               "redes sociais da escola", "outras plataformas institucionais"],
+     "ciente": ["o uso terá caráter informativo e não comercial;",
+                "as redes sociais possuem amplo alcance e possibilidades de compartilhamento;",
+                "os dados de identificação do(a) estudante serão utilizados conforme Lei Geral de Proteção de Dados;",
+                "a imagem será utilizada de forma ética, respeitosa e contextualizada, exclusivamente para fins pedagógicos e institucionais;",
+                "esta autorização pode ser revogada a qualquer momento, mediante solicitação formal."]},
+    {"titulo": "3. AUTORIZAÇÃO PARA USO DE IMAGEM E VOZ - DIVULGAÇÃO EXTERNA",
+     "termo": "TERMO DE AUTORIZAÇÃO DE USO DE IMAGEM E VOZ EM AMBIENTE DIGITAL PARA DIVULGAÇÃO EXTERNA (SME / PREFEITURA)",
+     "finalidade": "divulgação institucional ampliada (rede pública)",
+     "texto": "a utilização de sua imagem (foto, vídeo e/ou voz) para fins de divulgação institucional externa, podendo ocorrer em:",
+     "itens": ["canais oficiais da Secretaria Municipal de Educação (SME)", "canais oficiais da Prefeitura", "campanhas institucionais públicas",
+               "materiais institucionais impressos ou digitais"],
+     "ciente": ["a divulgação poderá ocorrer em meios de maior alcance público;",
+                "os dados de identificação do(a) estudante serão utilizados conforme Lei Geral de Proteção de Dados;",
+                "uso restrito para fins institucionais;",
+                "esta autorização pode ser revogada a qualquer momento, mediante solicitação formal."]},
+]
+PM_MESES = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"]
+
+
+def _pm_campo(r, c) -> str:
+    try:
+        return str(r[c] or "") if c in r.keys() else ""
+    except (KeyError, IndexError):
+        return ""
+
+
+def _pm_assinantes(r) -> list:
+    """Responsáveis cadastrados que podem assinar: [(chave, rótulo, nome, parentesco, documento)].
+    O 'responsável pela matrícula' só entra separado quando não é o mesmo nome do Responsável 1 ou 2."""
+    ops = []
+    for n in ("1", "2"):
+        nome = _pm_campo(r, f"resp{n}_nome").strip()
+        if nome:
+            par = _pm_campo(r, f"resp{n}_parentesco")
+            ops.append((f"resp{n}", par or f"Responsável {n}", nome, par, _pm_campo(r, f"resp{n}_rg")))
+    leg = _pm_campo(r, "respleg_nome").strip()
+    if leg and _nome_comparavel(leg) not in {_nome_comparavel(o[2]) for o in ops}:
+        ops.append(("respleg", "Responsável pela matrícula", leg, "", ""))
+    return ops
+
+
+def _pm_assinante(r) -> dict:
+    """Quem assina a ficha e os 3 termos: a escolha salva (mãe/pai/outro por decisão judicial);
+    sem escolha, o responsável pela matrícula. Devolve {tipo, nome, qualif, doc, escolhido}."""
+    tipo = _pm_campo(r, "assinante_tipo")
+    ops = {o[0]: o for o in _pm_assinantes(r)}
+    if tipo == "outro" and _pm_campo(r, "assinante_nome").strip():
+        return {"tipo": "outro", "nome": _pm_campo(r, "assinante_nome").strip(),
+                "qualif": _pm_campo(r, "assinante_qualif").strip() or "responsável legal por decisão judicial",
+                "doc": _pm_campo(r, "assinante_doc").strip(), "escolhido": True}
+    escolhido = tipo in ops
+    if not escolhido:
+        tipo = "respleg"
+        leg = _nome_comparavel(_pm_campo(r, "respleg_nome"))
+        for k, o in ops.items():
+            if leg and _nome_comparavel(o[2]) == leg:
+                tipo = k
+                break
+    if tipo == "respleg" and "respleg" not in ops:
+        # responsável pela matrícula = Resp. 1 ou 2 (já está em ops com o parentesco)
+        tipo = next(iter(ops), "")
+    if tipo not in ops:
+        return {"tipo": "", "nome": "", "qualif": "", "doc": "", "escolhido": False}
+    o = ops[tipo]
+    return {"tipo": tipo, "nome": o[2], "qualif": o[3], "doc": o[4], "escolhido": escolhido}
+
+
+def _pm_data_extenso(r) -> str:
+    try:
+        d = date.fromisoformat(_pm_campo(r, "matricula_data")) if _pm_campo(r, "matricula_data") else date.today()
+    except ValueError:
+        d = date.today()
+    return f"{d.day} de {PM_MESES[d.month - 1]} de {d.year}"
+
+
+def _pm_termos_html(r, assin: dict) -> str:
+    """Os 3 termos de autorização de uso de imagem e voz, já preenchidos (1 página cada)."""
+    e = lambda t: html.escape(str(t or ""))
+    branco = lambda mm: f'<span class="tm-branco" style="min-width:{mm}mm;">&nbsp;</span>'
+    aluno = e(_pm_campo(r, "aluno_nome").upper())
+    nasc = _fmt_data_br(_pm_campo(r, "data_nascimento")) if _pm_campo(r, "data_nascimento") else ""
+    turma = _pm_campo(r, "turma_definida").strip()
+    turno = PM_TURNOS.get(_pm_campo(r, "turno_definido"), "").upper()
+    matr = _pm_campo(r, "numero_matricula").strip()
+    ano = _pm_campo(r, "ano_letivo") or str(date.today().year + 1)
+    if assin.get("nome"):
+        quem = f'<span class="tm-v">{e(assin["nome"].upper())}</span>'
+        extra = []
+        if assin.get("doc"):
+            extra.append(f'{"RG" if assin.get("tipo") in ("resp1", "resp2") else "documento"} nº {e(assin["doc"])}')
+        if assin.get("tipo") == "outro" and assin.get("qualif"):
+            extra.append(e(assin["qualif"]))
+        if extra:
+            quem += ", " + ", ".join(extra)
+        rodape_ass = e(assin["nome"].upper()) + (f' — {e(assin["qualif"])}' if assin.get("qualif") else "")
+    else:
+        quem, rodape_ass = branco(110), ""
+    id_cab = e((matr or _pm_campo(r, "protocolo")) + " - " + _pm_campo(r, "aluno_nome").upper())
+    paginas = ""
+    for t in PM_TERMOS:
+        itens = "".join(f"<li>{e(i)}</li>" for i in t["itens"])
+        ciente = "".join(f"<li>{e(i)}</li>" for i in t["ciente"])
+        paginas += f"""
+    <div class="fm-pag fm-termo">
+      <div class="tm-cab">
+        <div class="fm-cab"><img src="/static/imagens/brasao_vr.png" alt="" onerror="this.style.visibility='hidden'">
+          <div class="t">Estado do Rio de Janeiro<br>Prefeitura Municipal de Volta Redonda<br>Secretaria Municipal de Educação<br><strong>E.M. WALMIR DE FREITAS MONTEIRO</strong></div></div>
+        <div class="tm-id"><strong>FICHA DE AUTORIZAÇÕES</strong><br>{id_cab}</div>
+      </div>
+      <div class="tm-tit">{e(t["titulo"])}</div>
+      <div class="tm-tit2">{e(t["termo"])}</div>
+      <p>{PM_TERMOS_LEGAL}</p>
+      <p><strong>Finalidade:</strong> {e(t["finalidade"])}</p>
+      <p class="tm-eu">Eu, {quem}, responsável legal pelo(a) estudante <span class="tm-v">{aluno}</span> nascido(a) em <span class="tm-v">{nasc or "____/____/______"}</span>,
+        devidamente matriculado(a), na turma {f'<span class="tm-v">{e(turma)}</span>' if turma else branco(22)} do(a) EM WALMIR DE FREITAS MONTEIRO,
+        turno(s) {f'<span class="tm-v">{turno}</span>' if turno else branco(22)}, MATRÍCULA {f'<span class="tm-v">{e(matr)}</span>' if matr else branco(28)},</p>
+      <div class="tm-op"><span>(&nbsp;&nbsp;&nbsp;) <strong>NÃO</strong> AUTORIZO</span><span>(&nbsp;&nbsp;&nbsp;) <strong>SIM</strong> AUTORIZO</span></div>
+      <p>{e(t["texto"])}</p>
+      <ul>{itens}</ul>
+      <p>Declaro estar ciente de que:</p>
+      <ul>{ciente}</ul>
+      <p style="margin-top:7mm;">Validade: Ano letivo de <strong>{e(ano)}</strong>.</p>
+      <p class="tm-data">VOLTA REDONDA, {_pm_data_extenso(r)}.</p>
+      <div class="tm-ass"><strong>Assinatura do responsável:</strong>
+        <div><div class="tm-linha"></div><div class="tm-nome">{rodape_ass}</div></div></div>
+    </div>"""
+    return paginas
 
 
 def _pm_ficha_html(r, cfg: dict, anexo: bool = True) -> str:
@@ -35794,6 +36013,15 @@ def _pm_ficha_html(r, cfg: dict, anexo: bool = True) -> str:
     mdata = r["matricula_data"] if "matricula_data" in r.keys() and r["matricula_data"] else ""
     md = mdata.split("-") if mdata else ["", "", ""]
     ano = r["ano_solicitado"] or ""
+    assin = _pm_assinante(r)
+    balcao = _pm_campo(r, "canal") == "balcao"
+    # quadro "NOME DO RESPONSÁVEL": quem assina. Local/telefone de trabalho só quando é o responsável pela matrícula.
+    mesmo_leg = bool(assin["nome"]) and _nome_comparavel(assin["nome"]) == _nome_comparavel(r["respleg_nome"] or "")
+    nome_resp = html.escape(assin["nome"] + (f' ({assin["qualif"]})' if assin["qualif"] else "")) if assin["nome"] else g("respleg_nome")
+    trab_resp = g("respleg_trabalho") if (mesmo_leg or not assin["nome"]) else ""
+    tel_trab = g("respleg_tel_trabalho") if (mesmo_leg or not assin["nome"]) else ""
+    ass_nome = (f'<div style="font-size:10px; font-weight:700; margin-top:1px;">{html.escape(assin["nome"].upper())}'
+                f'{(" — " + html.escape(assin["qualif"])) if assin["qualif"] else ""}{((" — RG " if assin["tipo"] in ("resp1", "resp2") else " — doc. ") + html.escape(assin["doc"])) if assin["doc"] else ""}</div>') if assin["nome"] else ""
     def lin(*partes):
         return '<div class="fm-lin">' + "".join(partes) + "</div>"
     def campo(rot, val, flex="1"):
@@ -35830,8 +36058,8 @@ def _pm_ficha_html(r, cfg: dict, anexo: bool = True) -> str:
         <div style="height:5px;"></div>
       </div>
       <div class="fm-box">
-        {lin(campo("NOME DO RESPONSÁVEL :", g("respleg_nome")))}
-        {lin(campo("EMPRESA OU LOCAL DE TRABALHO:", g("respleg_trabalho"), "2"), campo("TEL:", g("respleg_tel_trabalho")))}
+        {lin(campo("NOME DO RESPONSÁVEL :", nome_resp))}
+        {lin(campo("EMPRESA OU LOCAL DE TRABALHO:", trab_resp, "2"), campo("TEL:", tel_trab))}
         <div style="height:5px;"></div>
       </div>
       <div class="fm-box"><div class="fm-box-t">SOLICITA MATRÍCULA:</div>
@@ -35849,24 +36077,27 @@ def _pm_ficha_html(r, cfg: dict, anexo: bool = True) -> str:
       <div class="fm-decl">
         &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;Comprometo-me cumprir fielmente o Regimento Escolar Único da Rede Municipal de Ensino .<br>
         &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;Declaro estar ciente de que o não comparecimento às aulas até 31 de março, sem justificativa por escrito, implicará no cancelamento da matrícula.
-        <div class="fm-ass"><div>Assinatura do Responsável</div></div>
+        <div class="fm-ass"><div>Assinatura do Responsável{ass_nome}</div></div>
       </div>
-      <div style="font-size:8px; color:#555; text-align:right; margin-top:3px;">Pré-matrícula online · protocolo {g("protocolo")}</div>
+      <div style="font-size:8px; color:#555; text-align:right; margin-top:3px;">{"Matrícula feita na secretaria" if balcao else "Pré-matrícula online"} · protocolo {g("protocolo")}</div>
     </div>"""
     frente += _pm_verso_html(r)
+    frente += _pm_termos_html(r, assin)
+    branca = '<div class="fm-pag fm-branca"><div style="text-align:center; color:#999; font-size:10px; margin-top:120mm;">(página deixada em branco para impressão frente e verso)</div></div>'
     if not anexo:
-        return frente
+        return frente + branca
     orig = PM_ORIGENS.get(r["origem_escola"] or "", "")
     if r["origem_escola"] == "outra" and r["origem_outra"]:
         orig += f' — {r["origem_outra"]}'
     idade = _pm_idade(r["data_nascimento"], date(int(r["ano_letivo"] or date.today().year), 3, 31)) if r["data_nascimento"] else None
-    linhas = [("Protocolo", r["protocolo"]), ("Enviada em", _pm_quando(r["criado_em"])),
+    linhas = [("Protocolo", r["protocolo"]), ("Registrada na secretaria em" if balcao else "Enviada em", _pm_quando(r["criado_em"])),
               ("Estudante", r["aluno_nome"]), ("Idade em 31/03", f"{idade} anos" if idade is not None else ""),
               ("Ano solicitado", f'{ano}º ano' if ano else ""), ("Escola de origem", orig),
               ("Transporte", PM_TRANSPORTES.get(r["transporte"] or "", "")), ("Turno de preferência", PM_TURNOS.get(r["turno_pref"] or "", "") + " (preferência, não garantia)"),
               ("Horário específico", ("Sim — " + (r["horario_motivo"] or "")) if r["horario_especifico"] == "sim" else "Não"),
               ("Deficiência", ("Sim — " + (r["deficiencia_desc"] or "")) if r["deficiencia"] == "sim" else "Não"),
-              ("Contato", " · ".join(t for t in [r["contato_celular"], r["telefone"], r["contato_email"]] if t))]
+              ("Contato", " · ".join(t for t in [r["contato_celular"], r["telefone"], r["contato_email"]] if t)),
+              ("Assina a ficha e os termos", (assin["nome"] + (f' — {assin["qualif"]}' if assin["qualif"] else "")) if assin["nome"] else "")]
     tab = "".join(f'<tr><td class="k">{html.escape(k)}</td><td>{html.escape(str(v or ""))}</td></tr>' for k, v in linhas)
     docs = ["Certidão de Nascimento do aluno (cópia)", "Identidade e CPF do aluno (cópia)", "Cartão Auxílio Brasil / Bolsa Família (se possuir)",
             "Cartão do SUS (cópia)", "Comprovante de residência atualizado em nome do responsável", "Identidade e CPF do responsável (cópia)",
@@ -35876,32 +36107,85 @@ def _pm_ficha_html(r, cfg: dict, anexo: bool = True) -> str:
     <div class="fm-pag fm-anexo">
       <div class="fm-cab"><img src="/static/imagens/brasao_vr.png" alt="" onerror="this.style.visibility='hidden'">
         <div class="t">Estado do Rio de Janeiro<br>Prefeitura Municipal de Volta Redonda<br>Secretaria Municipal de Educação<br><strong>E.M. WALMIR DE FREITAS MONTEIRO</strong></div></div>
-      <h3>Informações da pré-matrícula online</h3>
+      <h3>{"Informações da matrícula feita na secretaria" if balcao else "Informações da pré-matrícula online"}</h3>
       <table>{tab}</table>
       <h3>Conferência de documentos (secretaria)</h3>
       <table>{chk}</table>
       <h3>Observações da secretaria</h3>
       <div style="min-height:30mm; border:1px solid #999; padding:6px; font-size:11px; white-space:pre-wrap;">{g("obs_secretaria")}</div>
     </div>
-    <div class="fm-pag fm-branca"><div style="text-align:center; color:#999; font-size:10px; margin-top:120mm;">(página deixada em branco para impressão frente e verso)</div></div>"""
+    {branca}"""
 
 
-def _pm_pagina_fichas(fichas_html: str, titulo: str) -> HTMLResponse:
-    """Página de impressão: frente + verso do modelo da SME (+ folha de conferência, na equipe)."""
-    if "fm-anexo" in fichas_html:
-        opcoes = ('<div style="font-size:12px; margin-top:8px; color:#333;">'
-                  '<label style="margin-right:14px;"><input type="checkbox" checked onchange="pmOpc(\'sem-anexo\', !this.checked)"> Incluir folha de conferência da secretaria</label>'
-                  '<label><input type="checkbox" checked onchange="pmOpc(\'sem-branca\', !this.checked)"> Impressão frente e verso (cada ficha começa em folha nova)</label>'
-                  '<div style="color:#666; margin-top:4px;">Ficha = frente + verso do modelo da SME. Na impressora, escolha <strong>frente e verso</strong>.</div></div>')
-    else:
-        opcoes = '<div style="font-size:12px; margin-top:8px; color:#666;">Ficha = frente + verso. Na impressora, escolha <strong>frente e verso</strong>.</div>'
+def _pm_pagina_fichas(fichas_html: str, titulo: str, seletor: str = "", auto: bool = True) -> HTMLResponse:
+    """Página de impressão: frente + verso do modelo da SME + 3 termos de autorização de imagem e voz
+    (+ folha de conferência, na equipe). seletor = quadro 'quem assina' (ficha individual da equipe);
+    auto = abre a janela de impressão sozinho."""
+    tem_anexo = "fm-anexo" in fichas_html
+    opcoes = ('<div style="font-size:12px; margin-top:8px; color:#333;">'
+              '<label style="margin-right:14px;"><input type="checkbox" id="op-termos" checked onchange="pmParidade()"> Incluir os 3 termos de autorização de imagem e voz</label>'
+              + ('<label style="margin-right:14px;"><input type="checkbox" id="op-anexo" checked onchange="pmParidade()"> Incluir folha de conferência da secretaria</label>' if tem_anexo else "")
+              + '<label><input type="checkbox" id="op-fv" checked onchange="pmParidade()"> Impressão frente e verso (cada ficha começa em folha nova)</label>'
+              '<div style="color:#666; margin-top:4px;">Ficha = frente + verso do modelo da SME + 3 termos (1 página cada). Na impressora, escolha <strong>frente e verso</strong>.</div></div>')
     return HTMLResponse(f"""<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><title>{html.escape(titulo)}</title>{_PM_FICHA_CSS}</head><body>
     <div class="fm-acoes no-print"><button onclick="window.print()">🖨️ Imprimir / Salvar PDF</button> <a href="javascript:window.close()">Fechar</a>
       {opcoes}
     </div>
+    <div class="no-print">{seletor}</div>
     {fichas_html}
-    <script>function pmOpc(c, on) {{ document.body.classList.toggle(c, on); }}
-    window.onload = function() {{ setTimeout(function() {{ window.print(); }}, 500); }};</script></body></html>""")
+    <script>
+    function pmParidade() {{
+      var el = function(id) {{ return document.getElementById(id); }};
+      var T = el('op-termos') ? el('op-termos').checked : true;
+      var A = el('op-anexo') ? el('op-anexo').checked : false;
+      var fv = el('op-fv') ? el('op-fv').checked : true;
+      document.body.classList.toggle('sem-termos', !T);
+      document.body.classList.toggle('sem-anexo', !A);
+      /* páginas por ficha = 2 (frente/verso) + 3 termos + 1 conferência: folha em branco só se der ímpar */
+      var paginas = 2 + (T ? 3 : 0) + (A ? 1 : 0);
+      document.body.classList.toggle('com-branca', fv && paginas % 2 === 1);
+    }}
+    pmParidade();
+    {"window.onload = function() { setTimeout(function() { window.print(); }, 500); };" if auto else ""}
+    </script></body></html>""")
+
+
+def _pm_seletor_assinante_html(r, acao: str, imprimiu: bool = False) -> str:
+    """Quadro (não sai na impressão) para escolher quem assina a ficha e os 3 termos."""
+    assin = _pm_assinante(r)
+    atual = _pm_campo(r, "assinante_tipo") if assin["escolhido"] or assin["tipo"] == "outro" else ""
+    e = lambda t: html.escape(str(t or ""), quote=True)
+    ops = ""
+    for k, rot, nome, par, doc in _pm_assinantes(r):
+        ops += (f'<label class="op"><input type="radio" name="assina" value="{k}"{" checked" if atual == k else ""} onchange="pmOutro()"> '
+                f'<strong>{e(rot)}</strong> — {e(nome)}{f" <span style=color:#666>(RG {e(doc)})</span>" if doc else ""}</label>')
+    if not ops:
+        ops = '<div style="color:#b91c1c;">Nenhum responsável cadastrado nesta matrícula — use “Outro” ou complete os dados.</div>'
+    outro_on = atual == "outro"
+    ops += (f'<label class="op"><input type="radio" name="assina" value="outro"{" checked" if outro_on else ""} onchange="pmOutro()"> '
+            '<strong>Outro responsável</strong> (decisão judicial, guarda, tutela…)</label>'
+            f'<div class="outro{" on" if outro_on else ""}" id="pm-outro">'
+            f'<input name="outro_nome" placeholder="Nome completo de quem assina" value="{e(_pm_campo(r, "assinante_nome"))}" style="flex:2 1 260px;" maxlength="120">'
+            f'<input name="outro_qualif" placeholder="Qualificação (ex.: avó — guarda judicial, proc. nº ...)" value="{e(_pm_campo(r, "assinante_qualif"))}" style="flex:2 1 260px;" maxlength="120">'
+            f'<input name="outro_doc" placeholder="RG ou CPF" value="{e(_pm_campo(r, "assinante_doc"))}" style="flex:1 1 140px;" maxlength="40"></div>')
+    if assin["nome"]:
+        situacao = (f'Vai sair assinando: <strong>{html.escape(assin["nome"])}</strong>'
+                    f'{(" — " + html.escape(assin["qualif"])) if assin["qualif"] else ""}'
+                    + ("" if assin["escolhido"] else ' <span style="color:#92400e;">(automático: responsável pela matrícula — confirme abaixo)</span>'))
+    else:
+        situacao = '<span style="color:#b91c1c;">Ninguém definido — os termos sairão com o nome em branco.</span>'
+    return f"""<form method="post" action="{acao}" class="fm-assin{" ok" if assin["escolhido"] else ""}">
+      <h3>✍️ Quem vai assinar a ficha e os 3 termos?</h3>
+      <div style="margin-bottom:6px;">{situacao}{" · ✅ escolha salva" if imprimiu else ""}</div>
+      {ops}
+      <button type="submit">✅ Confirmar e imprimir</button>
+      <span style="font-size:12px; color:#666; margin-left:8px;">A escolha fica salva nesta matrícula (vale também para a impressão em lote).</span>
+    </form>
+    <script>function pmOutro() {{
+      var o = document.querySelector('input[name=assina][value=outro]');
+      document.getElementById('pm-outro').classList.toggle('on', o && o.checked);
+      if (o && o.checked) {{ var n = document.querySelector('input[name=outro_nome]'); if (n && !n.value) n.focus(); }}
+    }}</script>"""
 
 
 @app.get("/pre-matricula/ficha/{token}", response_class=HTMLResponse)
@@ -35963,6 +36247,8 @@ def _pm_buscar(conn, f: dict) -> list:
 def _pm_cabecalho_equipe(aba: str, qs: str = "") -> str:
     abas = [("lista", "📋 Pré-matrículas"), ("analises", "📊 Análises"), ("config", "⚙️ Configurações")]
     botoes = "".join(f'<a href="/gestao-pre-matricula?aba={k}{("&" + qs) if qs and k != "config" else ""}" class="btn{" btn-primary" if k == aba else ""}">{t}</a>' for k, t in abas)
+    botoes += ('<a href="/gestao-pre-matricula/nova" class="btn" style="margin-left:auto; background:#0369a1; color:#fff; border-color:#0369a1;">'
+               '📝 Nova matrícula</a>')
     return f"""<div class="page-header"><h1>🎒 Pré-matrícula</h1>
         <p class="subtitle">Formulário público para os responsáveis: <a href="/pre-matricula" target="_blank">{html.escape(BASE_URL.rstrip("/"))}/pre-matricula</a>
         <button type="button" class="btn" style="padding:2px 8px; font-size:11px;" onclick="navigator.clipboard.writeText('{html.escape(BASE_URL.rstrip("/"))}/pre-matricula'); this.textContent='✓ copiado';">📋 copiar link</button></p></div>
@@ -36124,6 +36410,8 @@ def gestao_pre_matricula(request: Request, aba: str = "lista", msg: str = ""):
             selos += ' <span style="background:#fee2e2; color:#991b1b; font-size:10px; padding:1px 6px; border-radius:8px;">sem CPF</span>'
         if r["deficiencia"] == "sim":
             selos += ' <span style="background:#ede9fe; color:#5b21b6; font-size:10px; padding:1px 6px; border-radius:8px;">deficiência</span>'
+        if r.get("canal") == "balcao":
+            selos += ' <span title="Matrícula digitada pela equipe na secretaria" style="background:#e0f2fe; color:#075985; font-size:10px; padding:1px 6px; border-radius:8px;">📝 secretaria</span>'
         cor_st = {"recebida": "#e0e7ff;#3730a3", "conferida": "#fef3c7;#92400e", "efetivada": "#dcfce7;#166534", "cancelada": "#e5e7eb;#374151"}.get(r["status"], "#e5e7eb;#374151").split(";")
         linhas += f"""<tr style="border-top:1px solid var(--border);">
             <td style="padding:6px 8px; white-space:nowrap; font-size:12px;">{html.escape(r["protocolo"] or "")}<div style="color:var(--text-muted);">{_pm_quando(r["criado_em"])[:10]}</div></td>
@@ -36193,15 +36481,15 @@ def _pm_tela_edicao(request, r: dict, erros: dict, aviso: str = "") -> HTMLRespo
     content = f"""
         {_PM_CSS}
         <div class="page-header"><h1>✏️ {html.escape(r.get("aluno_nome") or "Pré-matrícula")}</h1>
-            <p class="subtitle">Protocolo <strong>{html.escape(r.get("protocolo") or "")}</strong> · enviada em {_pm_quando(r.get("criado_em"))} ·
+            <p class="subtitle">Protocolo <strong>{html.escape(r.get("protocolo") or "")}</strong> · {"📝 registrada na secretaria em" if r.get("canal") == "balcao" else "enviada em"} {_pm_quando(r.get("criado_em"))} ·
             <a href="{voltar}">← voltar à lista</a></p></div>
         {aviso}{erro_html}
         <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px;">
-            <a href="/gestao-pre-matricula/{r["id"]}/ficha" target="_blank" class="btn btn-primary">🖨️ Imprimir ficha</a>
+            <a href="/gestao-pre-matricula/{r["id"]}/ficha" target="_blank" class="btn btn-primary">🖨️ Imprimir ficha + 3 termos</a>
             <form method="post" action="/gestao-pre-matricula/{r["id"]}/excluir" onsubmit="return confirm('Excluir esta pré-matrícula? Não dá para desfazer. (Para desistência, prefira mudar a Situação para Cancelada.)');" style="display:inline;">
                 <button type="submit" class="btn" style="color:var(--red);">🗑️ Excluir</button></form>
         </div>
-        <form method="post" action="/gestao-pre-matricula/{r["id"]}?{request.url.query}" class="pm" style="max-width:900px;">
+        <form method="post" action="/gestao-pre-matricula/{r["id"]}?{request.url.query}" class="pm" style="max-width:900px;" novalidate>
             <section class="pm-sec" style="border-color:#f59e0b;">{secoes["secretaria"]}</section>
             <section class="pm-sec">{secoes["aluno"]}</section>
             <section class="pm-sec">{secoes["endereco"]}</section>
@@ -36235,8 +36523,9 @@ def gestao_pre_matricula_exportar(request: Request):
     ws["A2"] = f"Gerado em {datetime.now().strftime('%d/%m/%Y %H:%M')} · {len(itens)} registro(s)"
     ws["A2"].font = Font(italic=True, size=9, color="555555")
     cols = (["protocolo", "criado_em", "status", "ano_letivo"] + PM_CAMPOS_FORM
-            + ["registrado", "reg_termo", "reg_livro", "reg_folhas", "registrado_pai", "matricula_data", "matricula_por", "obs_secretaria"])
-    rot = {**PM_ROTULOS, "protocolo": "Protocolo", "criado_em": "Enviada em", "ano_letivo": "Ano letivo"}
+            + ["registrado", "reg_termo", "reg_livro", "reg_folhas", "registrado_pai", "matricula_data", "matricula_por", "obs_secretaria",
+               "turma_definida", "turno_definido", "numero_matricula", "canal"])
+    rot = {**PM_ROTULOS, "protocolo": "Protocolo", "criado_em": "Enviada em", "ano_letivo": "Ano letivo", "canal": "Como chegou"}
     cab = [rot.get(c, c) for c in cols] + ["Idade em 31/03"]
     ws.append([])
     ws.append(cab)
@@ -36247,7 +36536,7 @@ def gestao_pre_matricula_exportar(request: Request):
     conv = {"origem_escola": PM_ORIGENS, "transporte": PM_TRANSPORTES, "turno_pref": PM_TURNOS, "status": PM_STATUS,
             "sexo": {"M": "Masculino", "F": "Feminino"}, "deficiencia": {"sim": "Sim", "nao": "Não"}, "programa_governo": {"sim": "Sim", "nao": "Não"},
             "horario_especifico": {"sim": "Sim", "nao": "Não"}, "registrado": {"sim": "Sim", "nao": "Não"}, "registrado_pai": {"sim": "Sim", "nao": "Não"},
-            "sem_cpf": {"1": "Sim"}}
+            "sem_cpf": {"1": "Sim"}, "turno_definido": PM_TURNOS, "canal": {"balcao": "Secretaria (nova matrícula)", "": "Online"}}
     for r in itens:
         linha = []
         for c in cols:
@@ -36289,7 +36578,148 @@ def gestao_pre_matricula_fichas(request: Request):
     fichas = "".join(_pm_ficha_html(rows[i["id"]], cfg, anexo) for i in sorted(itens, key=lambda x: _nome_comparavel(x["aluno_nome"])))
     if not fichas:
         fichas = '<p style="text-align:center; margin:40px;">Nenhuma pré-matrícula com esses filtros.</p>'
-    return _pm_pagina_fichas(fichas, f"Fichas de matrícula ({len(itens)})")
+    aviso = ('<div class="fm-assin ok" style="font-size:13px;">✍️ Na impressão em lote, cada ficha e seus 3 termos saem com o responsável '
+             '<strong>já escolhido</strong> em cada matrícula (ou, se ninguém foi escolhido, com o <strong>responsável pela matrícula</strong>). '
+             'Para trocar quem assina (mãe, pai ou outro por decisão judicial), abra a ficha individual do estudante.</div>')
+    return _pm_pagina_fichas(fichas, f"Fichas de matrícula ({len(itens)})", seletor=aviso)
+
+
+@app.get("/gestao-pre-matricula/nova", response_class=HTMLResponse)
+def gestao_pre_matricula_nova(request: Request):
+    """Nova matrícula: a equipe digita os dados do responsável que veio pessoalmente (11/12/2026)."""
+    prof = get_current_professor(request)
+    if not _pode_prematricula(prof):
+        return RedirectResponse("/", status_code=303)
+    d = {"status": "recebida", "matricula_data": date.today().isoformat(), "matricula_por": _pm_titulo(prof.get("nome") or ""),
+         "municipio": "Volta Redonda", "uf": "RJ"}
+    return _pm_tela_nova(d, {})
+
+
+@app.post("/gestao-pre-matricula/nova", response_class=HTMLResponse)
+async def gestao_pre_matricula_nova_salvar(request: Request):
+    prof = get_current_professor(request)
+    if not _pode_prematricula(prof):
+        return RedirectResponse("/", status_code=303)
+    form = await request.form()
+    d = _pm_ler_form(form, staff=True)
+    erros = {}
+    if len((d.get("aluno_nome") or "").split()) < 2:
+        erros["aluno_nome"] = "Escreva o nome completo do estudante (nome e sobrenome)."
+    if not d.get("data_nascimento"):
+        erros["data_nascimento"] = "Informe a data de nascimento do estudante."
+    if not (d.get("resp1_nome") or d.get("respleg_nome")):
+        erros["resp1_nome"] = "Informe pelo menos o nome de um responsável."
+    if d.get("cpf") and not _pm_cpf_valido(d["cpf"]):
+        erros["cpf"] = "CPF inválido — confira os números (ou deixe em branco)."
+    if not d.get("respleg_nome") and d.get("resp1_nome"):
+        d["respleg_nome"] = d["resp1_nome"]
+    conn = get_db()
+    cfg = _pm_config(conn)
+    ano_letivo = int(cfg["ano_letivo"]) if str(cfg.get("ano_letivo")).isdigit() else date.today().year + 1
+    if erros:
+        conn.close()
+        return _pm_tela_nova(d, erros)
+    # mesma criança já cadastrada (pré-matrícula online ou outro balcão)?
+    if not form.get("confirmar_duplicada"):
+        chave = _nome_comparavel(d["aluno_nome"])
+        dig = _pm_digitos(d.get("cpf") or "")
+        dups = [x for x in conn.execute("SELECT id, protocolo, aluno_nome, data_nascimento, cpf, status FROM prematriculas WHERE ano_letivo = ?",
+                                        (ano_letivo,)).fetchall()
+                if (dig and _pm_digitos(x["cpf"] or "") == dig) or (_nome_comparavel(x["aluno_nome"] or "") == chave and (x["data_nascimento"] or "") == d["data_nascimento"])]
+        if dups:
+            conn.close()
+            lista = "".join(f'<li><a href="/gestao-pre-matricula/{x["id"]}" target="_blank">{html.escape(x["protocolo"] or "")} — {html.escape(x["aluno_nome"] or "")}</a> '
+                            f'({PM_STATUS.get(x["status"], x["status"])})</li>' for x in dups)
+            aviso = ('<div style="background:#fff7ed; color:#9a3412; border:1px solid #fdba74; padding:10px 14px; border-radius:6px; margin-bottom:12px; font-size:13px;">'
+                     '⚠️ <strong>Este estudante parece já estar cadastrado</strong> (mesmo CPF, ou mesmo nome e data de nascimento):'
+                     f'<ul style="margin:4px 0 6px 18px;">{lista}</ul>'
+                     'Se o responsável já fez a pré-matrícula online, <strong>abra a existente</strong> e complete por lá. '
+                     'Se for outro estudante, marque a caixa no final do formulário e salve de novo.</div>')
+            return _pm_tela_nova(d, {}, aviso, pedir_confirmacao=True)
+    token = secrets.token_urlsafe(18)
+    cols = PM_CAMPOS_FORM + PM_CAMPOS_SECRETARIA
+    cur = conn.execute(f"""INSERT INTO prematriculas (token, ano_letivo, {", ".join(cols)}, consentimento, canal, ip, atualizado_em, atualizado_por)
+                           VALUES (?, ?, {", ".join("?" * len(cols))}, 0, 'balcao', 'secretaria', CURRENT_TIMESTAMP, ?)""",
+                       [token, ano_letivo] + [d.get(c) or None for c in cols] + [prof["id"]])
+    pid = cur.lastrowid
+    if not d.get("status"):
+        conn.execute("UPDATE prematriculas SET status = 'recebida' WHERE id = ?", (pid,))
+    protocolo = f"PM{str(ano_letivo)[-2:]}-{pid:04d}"
+    conn.execute("UPDATE prematriculas SET protocolo = ? WHERE id = ?", (protocolo, pid))
+    conn.execute("INSERT INTO prematricula_historico (prematricula_id, acao, detalhe, professor_id) VALUES (?, 'nova matrícula', ?, ?)",
+                 (pid, f"matrícula registrada na secretaria por {prof.get('nome') or ''}", prof["id"]))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(f"/gestao-pre-matricula/{pid}?novo=1", status_code=303)
+
+
+def _pm_tela_nova(d: dict, erros: dict, aviso: str = "", pedir_confirmacao: bool = False) -> HTMLResponse:
+    secoes = _pm_secoes_html(d, erros, staff=True)
+    erro_html = ""
+    if erros:
+        erro_html = ('<div style="background:#fef2f2; color:#991b1b; border:1px solid #fca5a5; padding:10px 14px; border-radius:6px; margin-bottom:12px; font-size:13px;">'
+                     '❌ Para salvar, corrija:<ul style="margin:4px 0 0 18px;">' + "".join(f"<li>{html.escape(m)}</li>" for m in erros.values()) + "</ul></div>")
+    confirmar = ('<label style="display:block; background:#fff7ed; border:1px solid #fdba74; padding:8px 12px; border-radius:6px; margin-bottom:8px; font-size:13px;">'
+                 '<input type="checkbox" name="confirmar_duplicada" value="1"> Conferi: é <strong>outro estudante</strong> — registrar mesmo assim.</label>') if pedir_confirmacao else ""
+    content = f"""
+        {_PM_CSS}
+        <div class="page-header"><h1>📝 Nova matrícula</h1>
+            <p class="subtitle">Para o responsável que veio pessoalmente à secretaria: a equipe digita os dados aqui, no lugar do formulário online.
+            <a href="/gestao-pre-matricula">← voltar à lista</a></p></div>
+        <div class="card" style="padding:10px 14px; margin-bottom:12px; font-size:13px; max-width:900px; background:#f0f9ff; border-color:#7dd3fc;">
+            ℹ️ Para salvar basta: <strong>nome completo e data de nascimento do estudante</strong> e <strong>o nome de um responsável</strong>.
+            O que faltar aparece como pendência e dá para completar depois. Ao salvar, a matrícula entra na lista (com o selo 📝 secretaria)
+            e você já pode imprimir a <strong>ficha + os 3 termos de autorização</strong>, escolhendo quem assina.</div>
+        {aviso}{erro_html}
+        <form method="post" action="/gestao-pre-matricula/nova" class="pm" style="max-width:900px;" novalidate>
+            <section class="pm-sec">{secoes["aluno"]}</section>
+            <section class="pm-sec">{secoes["endereco"]}</section>
+            <section class="pm-sec">{secoes["saude"]}</section>
+            <section class="pm-sec">{secoes["responsaveis"]}</section>
+            <section class="pm-sec">{secoes["matricula"]}</section>
+            <section class="pm-sec">{secoes["pesquisa"]}</section>
+            <section class="pm-sec" style="border-color:#f59e0b;">{secoes["secretaria"]}</section>
+            <div style="position:sticky; bottom:0; background:var(--bg); padding:10px 0; border-top:1px solid var(--border);">
+                {confirmar}
+                <button type="submit" class="btn btn-primary">💾 Salvar matrícula</button> <a href="/gestao-pre-matricula" class="btn">Cancelar</a></div>
+        </form>
+        {_PM_JS_CAMPOS}"""
+    return HTMLResponse(render_page("Nova matrícula", content, active="pre-matricula-balcao"))
+
+
+@app.post("/gestao-pre-matricula/{pid}/assinante")
+async def gestao_pre_matricula_assinante(request: Request, pid: int):
+    """Salva quem assina a ficha e os 3 termos (mãe, pai, responsável ou outro por decisão judicial) e volta para imprimir."""
+    prof = get_current_professor(request)
+    if not _pode_prematricula(prof):
+        return RedirectResponse("/", status_code=303)
+    form = await request.form()
+    tipo = str(form.get("assina") or "")
+    conn = get_db()
+    r = conn.execute("SELECT * FROM prematriculas WHERE id = ?", (pid,)).fetchone()
+    if not r:
+        conn.close()
+        return RedirectResponse("/gestao-pre-matricula", status_code=303)
+    validos = {o[0] for o in _pm_assinantes(r)} | {"outro"}
+    anexo = "&anexo=0" if str(form.get("anexo") or "") == "0" else ""
+    if tipo not in validos:
+        conn.close()
+        return RedirectResponse(f"/gestao-pre-matricula/{pid}/ficha?erro=1{anexo}", status_code=303)
+    nome = _pm_titulo(" ".join(str(form.get("outro_nome") or "").split())[:120]) if tipo == "outro" else (r["assinante_nome"] or "")
+    if tipo == "outro" and not nome:
+        conn.close()
+        return RedirectResponse(f"/gestao-pre-matricula/{pid}/ficha?erro=2{anexo}", status_code=303)
+    qualif = " ".join(str(form.get("outro_qualif") or "").split())[:120] if tipo == "outro" else (r["assinante_qualif"] or "")
+    doc = " ".join(str(form.get("outro_doc") or "").split()).upper()[:40] if tipo == "outro" else (r["assinante_doc"] or "")
+    conn.execute("UPDATE prematriculas SET assinante_tipo = ?, assinante_nome = ?, assinante_qualif = ?, assinante_doc = ?, "
+                 "atualizado_em = CURRENT_TIMESTAMP, atualizado_por = ? WHERE id = ?", (tipo, nome or None, qualif or None, doc or None, prof["id"], pid))
+    r2 = conn.execute("SELECT * FROM prematriculas WHERE id = ?", (pid,)).fetchone()
+    a = _pm_assinante(r2)
+    conn.execute("INSERT INTO prematricula_historico (prematricula_id, acao, detalhe, professor_id) VALUES (?, 'assinante', ?, ?)",
+                 (pid, f'quem assina a ficha e os termos: {a["nome"]}' + (f' ({a["qualif"]})' if a["qualif"] else ""), prof["id"]))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(f"/gestao-pre-matricula/{pid}/ficha?imprimir=1{anexo}", status_code=303)
 
 
 @app.get("/gestao-pre-matricula/{pid}/ficha", response_class=HTMLResponse)
@@ -36304,7 +36734,17 @@ def gestao_pre_matricula_ficha(request: Request, pid: int):
     if not r:
         return RedirectResponse("/gestao-pre-matricula", status_code=303)
     anexo = request.query_params.get("anexo", "1") != "0"
-    return _pm_pagina_fichas(_pm_ficha_html(r, cfg, anexo), f"Ficha de matrícula — {r['aluno_nome']}")
+    imprimir = request.query_params.get("imprimir") == "1"
+    acao = f"/gestao-pre-matricula/{pid}/assinante"
+    seletor = _pm_seletor_assinante_html(r, acao, imprimiu=imprimir)
+    if not anexo:
+        seletor = seletor.replace('<button type="submit">', '<input type="hidden" name="anexo" value="0"><button type="submit">')
+    erro = request.query_params.get("erro")
+    if erro:
+        msg = "Escolha uma das opções." if erro == "1" else "Para “Outro responsável”, escreva o nome completo de quem vai assinar."
+        seletor = f'<div class="fm-assin" style="border-color:#dc2626; background:#fef2f2; color:#991b1b;">⚠️ {msg}</div>' + seletor
+    # só abre a impressão sozinho depois de confirmar quem assina
+    return _pm_pagina_fichas(_pm_ficha_html(r, cfg, anexo), f"Ficha de matrícula — {r['aluno_nome']}", seletor=seletor, auto=imprimir)
 
 
 @app.get("/gestao-pre-matricula/{pid}", response_class=HTMLResponse)
@@ -36318,7 +36758,12 @@ def gestao_pre_matricula_abrir(request: Request, pid: int):
     if not r:
         return RedirectResponse("/gestao-pre-matricula", status_code=303)
     r = dict(r)
-    return _pm_tela_edicao(request, r, _pm_erros_dict(_pm_validar(r, staff=True)))
+    aviso = ""
+    if request.query_params.get("novo") == "1":
+        aviso = (f'<div style="background:#ecfdf5; color:#047857; border:1px solid #10b981; padding:10px 14px; border-radius:6px; margin-bottom:12px; font-size:14px;">'
+                 f'✅ Nova matrícula registrada — protocolo <strong>{html.escape(r.get("protocolo") or "")}</strong>. '
+                 f'Agora clique em <strong>🖨️ Imprimir ficha</strong>, escolha quem assina e imprima a ficha com os 3 termos.</div>')
+    return _pm_tela_edicao(request, r, _pm_erros_dict(_pm_validar(r, staff=True)), aviso)
 
 
 @app.post("/gestao-pre-matricula/{pid}", response_class=HTMLResponse)
