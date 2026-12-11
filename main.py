@@ -36207,7 +36207,7 @@ def _pode_prematricula(prof) -> bool:
 
 def _pm_filtros(params) -> dict:
     g = lambda k: (params.get(k) or "").strip()[:100]
-    return {k: g(k) for k in ("q", "ano", "origem", "turno", "transporte", "status", "deficiencia", "ano_letivo")}
+    return {k: g(k) for k in ("q", "ano", "origem", "turno", "transporte", "status", "deficiencia", "ano_letivo", "dup")}
 
 
 def _pm_buscar(conn, f: dict) -> list:
@@ -36236,12 +36236,49 @@ def _pm_buscar(conn, f: dict) -> list:
     saida = []
     for r in linhas:
         r["_dup"] = r["id"] in dup
+        if f.get("dup") == "1" and not r["_dup"]:
+            continue
         if busca:
             alvo = _nome_comparavel(" ".join(str(r.get(c) or "") for c in ("aluno_nome", "protocolo", "resp1_nome", "resp2_nome", "respleg_nome", "bairro", "origem_outra")))
             if busca not in alvo and not (len(busca_dig) >= 4 and busca_dig in _pm_digitos(r.get("cpf"))):
                 continue
         saida.append(r)
     return saida
+
+
+def _pm_duplicadas_de(conn, r) -> list:
+    """Outras matrículas do mesmo estudante (mesmo CPF, ou mesmo nome + data de nascimento)."""
+    dig = _pm_digitos(r["cpf"] or "")
+    chave = _nome_comparavel(r["aluno_nome"] or "") + "|" + (r["data_nascimento"] or "")
+    out = []
+    for x in conn.execute("SELECT id, protocolo, aluno_nome, data_nascimento, cpf, status, canal, criado_em FROM prematriculas WHERE id != ? AND status != 'cancelada' ORDER BY id",
+                          (r["id"],)).fetchall():
+        if (dig and _pm_digitos(x["cpf"] or "") == dig) or (_nome_comparavel(x["aluno_nome"] or "") + "|" + (x["data_nascimento"] or "")) == chave:
+            out.append(dict(x))
+    return out
+
+
+def _pm_efetivar(conn, pid: int, prof: dict, desfazer: bool = False) -> str:
+    """Marca a matrícula como efetivada (preenche data e 'realizada por' se estiverem vazios) ou desfaz (volta para Conferida)."""
+    r = conn.execute("SELECT status, matricula_data, matricula_por FROM prematriculas WHERE id = ?", (pid,)).fetchone()
+    if not r:
+        return ""
+    if desfazer:
+        if r["status"] != "efetivada":
+            return ""
+        conn.execute("UPDATE prematriculas SET status = 'conferida', atualizado_em = CURRENT_TIMESTAMP, atualizado_por = ? WHERE id = ?", (prof["id"], pid))
+        conn.execute("INSERT INTO prematricula_historico (prematricula_id, acao, detalhe, professor_id) VALUES (?, 'efetivação desfeita', 'Situação: Matrícula efetivada → Conferida', ?)",
+                     (pid, prof["id"]))
+        return "Efetivação desfeita — a matrícula voltou para Conferida."
+    if r["status"] == "efetivada":
+        return "Esta matrícula já estava efetivada."
+    data = r["matricula_data"] or date.today().isoformat()
+    por = r["matricula_por"] or _pm_titulo(prof.get("nome") or "")
+    conn.execute("UPDATE prematriculas SET status = 'efetivada', matricula_data = ?, matricula_por = ?, atualizado_em = CURRENT_TIMESTAMP, atualizado_por = ? WHERE id = ?",
+                 (data, por, prof["id"], pid))
+    conn.execute("INSERT INTO prematricula_historico (prematricula_id, acao, detalhe, professor_id) VALUES (?, 'efetivada', ?, ?)",
+                 (pid, f"Situação: {PM_STATUS.get(r['status'], r['status'])} → Matrícula efetivada (em {_fmt_data_br(data)})", prof["id"]))
+    return "✅ Matrícula efetivada."
 
 
 def _pm_cabecalho_equipe(aba: str, qs: str = "") -> str:
@@ -36423,14 +36460,31 @@ def gestao_pre_matricula(request: Request, aba: str = "lista", msg: str = ""):
             <td style="padding:6px 8px; font-size:12px;">{PM_TRANSPORTES.get(r["transporte"] or "", "—")}</td>
             <td style="padding:6px 8px;"><span style="background:{cor_st[0]}; color:{cor_st[1]}; font-size:11px; padding:1px 8px; border-radius:10px; white-space:nowrap;">{PM_STATUS.get(r["status"], r["status"])}</span></td>
             <td style="padding:6px 8px; white-space:nowrap;"><a href="/gestao-pre-matricula/{r["id"]}?{qs}" class="btn" style="padding:2px 8px; font-size:11px;">✏️ Abrir</a>
-                <a href="/gestao-pre-matricula/{r["id"]}/ficha" target="_blank" class="btn" style="padding:2px 8px; font-size:11px;">🖨️ Ficha</a></td>
+                <a href="/gestao-pre-matricula/{r["id"]}/ficha" target="_blank" class="btn" style="padding:2px 8px; font-size:11px;">🖨️ Ficha</a>
+                {f"""<form method="post" action="/gestao-pre-matricula/{r["id"]}/situacao" style="display:inline;"><input type="hidden" name="acao" value="efetivar"><input type="hidden" name="volta" value="{html.escape(qs, quote=True)}">
+                    <button type="submit" class="btn" style="padding:2px 8px; font-size:11px; color:#166534; border-color:#86efac;" title="Marcar como matrícula efetivada">✅ Efetivar</button></form>""" if r["status"] not in ("efetivada", "cancelada") else ""}
+                <form method="post" action="/gestao-pre-matricula/{r["id"]}/excluir" style="display:inline;" onsubmit="return confirm('Excluir a matrícula {html.escape(r["protocolo"] or "", quote=True)} — {html.escape((r["aluno_nome"] or "").replace("'", " "), quote=True)}?\\n\\nUse para DUPLICATAS ou lançamentos por engano. Não dá para desfazer.');">
+                    <input type="hidden" name="volta" value="{html.escape(qs, quote=True)}">
+                    <button type="submit" class="btn" style="padding:2px 8px; font-size:11px; color:var(--red);{" border-color:#f87171; background:#fef2f2;" if r["_dup"] else ""}" title="Excluir (duplicata)">🗑️</button></form></td>
         </tr>"""
     if not linhas:
         linhas = '<tr><td colspan="9" style="padding:18px; text-align:center; color:var(--text-muted);">Nenhuma pré-matrícula encontrada.</td></tr>'
     situacao_form = "🟢 aberto" if cfg["aberta"] == "1" else "🔴 fechado"
-    content = _pm_cabecalho_equipe("lista", qs) + msg_html + filtros + f"""
+    n_dup = sum(1 for r in itens if r["_dup"])
+    n_efet = sum(1 for r in itens if r["status"] == "efetivada")
+    if f.get("dup") == "1":
+        aviso_dup = ('<div style="background:#fff7ed; color:#9a3412; border:1px solid #fdba74; padding:8px 14px; border-radius:6px; margin-bottom:10px; font-size:13px;">'
+                     '⚠️ Mostrando só as <strong>possíveis duplicadas</strong> (mesmo CPF, ou mesmo nome e data de nascimento). Abra as duas, veja qual está mais completa '
+                     'e exclua a outra com o botão 🗑️. <a href="/gestao-pre-matricula?' + html.escape(urllib.parse.urlencode({k: v for k, v in f.items() if v and k != "dup"})) + '">Mostrar todas</a></div>')
+    elif n_dup:
+        aviso_dup = ('<div style="background:#fff7ed; color:#9a3412; border:1px solid #fdba74; padding:8px 14px; border-radius:6px; margin-bottom:10px; font-size:13px;">'
+                     f'⚠️ Há <strong>{n_dup}</strong> matrícula(s) marcadas como <strong>possível duplicada</strong>. '
+                     '<a href="/gestao-pre-matricula?' + html.escape(urllib.parse.urlencode({**{k: v for k, v in f.items() if v}, "dup": "1"})) + '"><strong>Ver só as duplicadas</strong></a></div>')
+    else:
+        aviso_dup = ""
+    content = _pm_cabecalho_equipe("lista", qs) + msg_html + filtros + aviso_dup + f"""
         <div style="display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; margin-bottom:10px;">
-            <div style="font-size:14px;"><strong>{len(itens)}</strong> pré-matrícula(s) · formulário {situacao_form}</div>
+            <div style="font-size:14px;"><strong>{len(itens)}</strong> pré-matrícula(s) · <span style="color:#166534;">✅ {n_efet} efetivada(s)</span> · formulário {situacao_form}</div>
             <div style="display:flex; gap:8px; flex-wrap:wrap;">
                 <a href="/gestao-pre-matricula/exportar?{qs}" class="btn">📥 Planilha Excel</a>
                 <a href="/gestao-pre-matricula/fichas?{qs}" target="_blank" class="btn">🖨️ Imprimir fichas (todas as filtradas)</a>
@@ -36469,10 +36523,36 @@ def _pm_tela_edicao(request, r: dict, erros: dict, aviso: str = "") -> HTMLRespo
     conn = get_db()
     hist = conn.execute("""SELECT h.*, p.nome AS quem FROM prematricula_historico h LEFT JOIN professores p ON p.id = h.professor_id
                            WHERE h.prematricula_id = ? ORDER BY h.id DESC""", (r["id"],)).fetchall()
+    dups = _pm_duplicadas_de(conn, r)
     conn.close()
     hist_html = "".join(f'<tr><td style="padding:4px 8px; white-space:nowrap;">{html.escape(str(h["em"])[:16])}</td><td style="padding:4px 8px;">{html.escape(h["acao"] or "")}</td>'
                         f'<td style="padding:4px 8px; font-size:12px;">{html.escape(h["detalhe"] or "")}</td><td style="padding:4px 8px;">{html.escape(h["quem"] or "responsável")}</td></tr>' for h in hist)
     voltar = "/gestao-pre-matricula?" + urllib.parse.urlencode({k: v for k, v in _pm_filtros(request.query_params).items() if v})
+    st = r.get("status") or "recebida"
+    if st == "efetivada":
+        quando = _fmt_data_br(r.get("matricula_data")) if r.get("matricula_data") else ""
+        barra_situacao = (f'<div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; background:#dcfce7; border:2px solid #22c55e; color:#166534; padding:10px 14px; border-radius:8px; margin-bottom:12px; max-width:900px;">'
+                          f'<div style="font-size:15px; flex:1 1 300px;">✅ <strong>Matrícula efetivada</strong>{(" em " + quando) if quando else ""}'
+                          f'{(" por " + html.escape(r.get("matricula_por") or "")) if r.get("matricula_por") else ""}</div>'
+                          f'<button type="submit" form="pm-form-edicao" name="efetivacao" value="desfazer" class="btn" style="font-size:12px;" '
+                          f'onclick="return confirm(\'Desfazer a efetivação? A matrícula volta para Conferida.\');">↩️ Desfazer efetivação</button></div>')
+    elif st == "cancelada":
+        barra_situacao = ('<div style="background:#f3f4f6; border:2px solid #9ca3af; color:#374151; padding:10px 14px; border-radius:8px; margin-bottom:12px; max-width:900px; font-size:15px;">'
+                          '⛔ <strong>Matrícula cancelada</strong> — para reativar, mude a Situação no quadro “Uso da secretaria” e salve.</div>')
+    else:
+        barra_situacao = (f'<div style="display:flex; flex-wrap:wrap; gap:10px; align-items:center; background:#f0fdf4; border:2px dashed #22c55e; padding:10px 14px; border-radius:8px; margin-bottom:12px; max-width:900px;">'
+                          f'<div style="font-size:14px; flex:1 1 300px;">Situação atual: <strong>{PM_STATUS.get(st, st)}</strong>. Depois de conferir os documentos e lançar no e-cidade, efetive a matrícula.</div>'
+                          f'<button type="submit" form="pm-form-edicao" name="efetivacao" value="efetivar" class="btn" '
+                          f'style="background:#16a34a; color:#fff; border-color:#16a34a; font-size:15px; padding:8px 18px;">✅ Efetivar matrícula</button></div>')
+    dup_html = ""
+    if dups:
+        itens_dup = "".join(
+            f'<li><a href="/gestao-pre-matricula/{x["id"]}" target="_blank"><strong>{html.escape(x["protocolo"] or "")}</strong> — {html.escape(x["aluno_nome"] or "")}</a> '
+            f'· {"📝 secretaria" if x.get("canal") == "balcao" else "online"} em {_pm_quando(x["criado_em"])[:10]} · {PM_STATUS.get(x["status"], x["status"])}</li>' for x in dups)
+        dup_html = ('<div style="background:#fff7ed; color:#9a3412; border:2px solid #fb923c; padding:10px 14px; border-radius:8px; margin-bottom:12px; font-size:13px; max-width:900px;">'
+                    '⚠️ <strong>Possível duplicata</strong> — o mesmo estudante (mesmo CPF, ou mesmo nome e data de nascimento) também está em:'
+                    f'<ul style="margin:4px 0 6px 18px;">{itens_dup}</ul>'
+                    'Fique com a que estiver mais completa e exclua a outra no botão <strong>🗑️ Excluir (duplicata / engano)</strong>.</div>')
     erro_html = ""
     if erros:
         erro_html = ('<div style="background:#fff7ed; color:#9a3412; border:1px solid #fdba74; padding:10px 14px; border-radius:6px; margin-bottom:12px; font-size:13px;">'
@@ -36483,13 +36563,14 @@ def _pm_tela_edicao(request, r: dict, erros: dict, aviso: str = "") -> HTMLRespo
         <div class="page-header"><h1>✏️ {html.escape(r.get("aluno_nome") or "Pré-matrícula")}</h1>
             <p class="subtitle">Protocolo <strong>{html.escape(r.get("protocolo") or "")}</strong> · {"📝 registrada na secretaria em" if r.get("canal") == "balcao" else "enviada em"} {_pm_quando(r.get("criado_em"))} ·
             <a href="{voltar}">← voltar à lista</a></p></div>
-        {aviso}{erro_html}
+        {aviso}{dup_html}{erro_html}
+        {barra_situacao}
         <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px;">
             <a href="/gestao-pre-matricula/{r["id"]}/ficha" target="_blank" class="btn btn-primary">🖨️ Imprimir ficha + 3 termos</a>
-            <form method="post" action="/gestao-pre-matricula/{r["id"]}/excluir" onsubmit="return confirm('Excluir esta pré-matrícula? Não dá para desfazer. (Para desistência, prefira mudar a Situação para Cancelada.)');" style="display:inline;">
-                <button type="submit" class="btn" style="color:var(--red);">🗑️ Excluir</button></form>
+            <form method="post" action="/gestao-pre-matricula/{r["id"]}/excluir" onsubmit="return confirm('Excluir esta matrícula ({html.escape(r.get("protocolo") or "", quote=True)})?\\n\\nUse para DUPLICATAS ou lançamentos por engano. Não dá para desfazer.\\n(Para desistência, prefira mudar a Situação para Cancelada.)');" style="display:inline;">
+                <button type="submit" class="btn" style="color:var(--red);">🗑️ Excluir (duplicata / engano)</button></form>
         </div>
-        <form method="post" action="/gestao-pre-matricula/{r["id"]}?{request.url.query}" class="pm" style="max-width:900px;" novalidate>
+        <form method="post" action="/gestao-pre-matricula/{r["id"]}?{request.url.query}" class="pm" style="max-width:900px;" novalidate id="pm-form-edicao">
             <section class="pm-sec" style="border-color:#f59e0b;">{secoes["secretaria"]}</section>
             <section class="pm-sec">{secoes["aluno"]}</section>
             <section class="pm-sec">{secoes["endereco"]}</section>
@@ -36778,6 +36859,13 @@ async def gestao_pre_matricula_salvar(request: Request, pid: int):
         conn.close()
         return RedirectResponse("/gestao-pre-matricula", status_code=303)
     novo = _pm_ler_form(form, staff=True)
+    efetivacao = str(form.get("efetivacao") or "")
+    if efetivacao == "efetivar":
+        novo["status"] = "efetivada"
+        novo["matricula_data"] = novo.get("matricula_data") or date.today().isoformat()
+        novo["matricula_por"] = novo.get("matricula_por") or _pm_titulo(prof.get("nome") or "")
+    elif efetivacao == "desfazer" and novo.get("status") == "efetivada":
+        novo["status"] = "conferida"
     mudancas = []
     for c in PM_CAMPOS_FORM + PM_CAMPOS_SECRETARIA:
         a, b = (atual[c] or ""), (novo.get(c) or "")
@@ -36792,16 +36880,37 @@ async def gestao_pre_matricula_salvar(request: Request, pid: int):
     conn.commit()
     r = dict(conn.execute("SELECT * FROM prematriculas WHERE id = ?", (pid,)).fetchone())
     conn.close()
+    titulo_aviso = {"efetivar": "✅ Matrícula efetivada", "desfazer": "↩️ Efetivação desfeita"}.get(efetivacao, "✅ Salvo")
     aviso = (f'<div style="background:#ecfdf5; color:#047857; border:1px solid #10b981; padding:10px 14px; border-radius:6px; margin-bottom:12px; font-size:13px;">'
-             f'✅ Salvo{f" — {len(mudancas)} alteração(ões)" if mudancas else " (nada mudou)"}.</div>')
+             f'{titulo_aviso}{f" — {len(mudancas)} alteração(ões)" if mudancas else " (nada mudou)"}.</div>')
     return _pm_tela_edicao(request, r, _pm_erros_dict(_pm_validar(r, staff=True)), aviso)
 
 
-@app.post("/gestao-pre-matricula/{pid}/excluir")
-def gestao_pre_matricula_excluir(request: Request, pid: int):
+@app.post("/gestao-pre-matricula/{pid}/situacao")
+async def gestao_pre_matricula_situacao(request: Request, pid: int):
+    """Botão ✅ Efetivar da lista (sem abrir a matrícula)."""
     prof = get_current_professor(request)
     if not _pode_prematricula(prof):
         return RedirectResponse("/", status_code=303)
+    form = await request.form()
+    conn = get_db()
+    msg = _pm_efetivar(conn, pid, prof, desfazer=str(form.get("acao") or "") == "desfazer")
+    r = conn.execute("SELECT protocolo, aluno_nome FROM prematriculas WHERE id = ?", (pid,)).fetchone()
+    conn.commit()
+    conn.close()
+    if r and msg:
+        msg = f'{msg} ({r["protocolo"]} — {r["aluno_nome"]})'
+    volta = str(form.get("volta") or "")
+    return RedirectResponse("/gestao-pre-matricula?" + (volta + "&" if volta else "") + "msg=" + urllib.parse.quote(msg), status_code=303)
+
+
+@app.post("/gestao-pre-matricula/{pid}/excluir")
+async def gestao_pre_matricula_excluir(request: Request, pid: int):
+    prof = get_current_professor(request)
+    if not _pode_prematricula(prof):
+        return RedirectResponse("/", status_code=303)
+    form = await request.form()
+    volta = str(form.get("volta") or "")
     conn = get_db()
     r = conn.execute("SELECT protocolo, aluno_nome FROM prematriculas WHERE id = ?", (pid,)).fetchone()
     if r:
@@ -36810,7 +36919,8 @@ def gestao_pre_matricula_excluir(request: Request, pid: int):
                      (pid, f'{r["protocolo"]} — {r["aluno_nome"]}', prof["id"]))
         conn.commit()
     conn.close()
-    return RedirectResponse("/gestao-pre-matricula?msg=" + urllib.parse.quote("Pré-matrícula excluída."), status_code=303)
+    texto = f'🗑️ Matrícula {r["protocolo"]} — {r["aluno_nome"]} excluída.' if r else "Matrícula não encontrada (já tinha sido excluída)."
+    return RedirectResponse("/gestao-pre-matricula?" + (volta + "&" if volta else "") + "msg=" + urllib.parse.quote(texto), status_code=303)
 
 
 # ==========================================
