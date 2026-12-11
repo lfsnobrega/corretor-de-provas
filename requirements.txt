@@ -9,3 +9,4 @@ numpy
 itsdangerous
 httpx
 pillow-heif
+pypdf

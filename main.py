@@ -27,6 +27,7 @@ import json
 import urllib.parse
 import unicodedata
 import horarios  # Módulo de Horários Escolares (arquivo separado, 01/11/2026)
+import prestacao_contas  # Módulo Prestação de Contas PDDE (arquivo separado, 11/12/2026)
 
 app = FastAPI()
 
@@ -9187,6 +9188,7 @@ def render_page(title: str, content: str, active: str = "", head_extra: str = ""
                 {('<div class="sidebar-section">Atestados de Alunos</div>' + nav_item("/administrativo/atestados-alunos/novo", "atestados-alunos-novo", "🩺", "Novo atestado") + nav_item("/administrativo/atestados-alunos", "atestados-alunos", "📋", "Atestados cadastrados")) if _pode_ver_atestados_alunos(professor) else ""}
                 {('<div class="sidebar-section">Ocorrências Disciplinares</div>' + nav_item("/orientacao/ocorrencias/novo", "ocorrencias-novo", "📋", "Nova ocorrência") + nav_item("/orientacao/ocorrencias", "ocorrencias", "📊", "Ocorrências registradas")) if _pode_ver_ocorrencias(professor) else ""}
                 {('<div class="sidebar-section">Matrícula</div>' + nav_item("/gestao-pre-matricula", "pre-matricula", "🎒", "Pré-matrícula") + nav_item("/gestao-pre-matricula/nova", "pre-matricula-balcao", "📝", "Nova matrícula")) if _pode_prematricula(professor) else ""}
+                {prestacao_contas.itens_menu(professor, nav_item)}
                 {('<div class="sidebar-section">Patrimônio</div>' + nav_item("/patrimonio", "patrimonio", "🏷️", "Patrimônio da escola")) if _pode_patrimonio(professor) else ""}
                 {nav_item("/admin/usuarios", "admin-usuarios", "👥", "Usuários") if (professor and professor.get("is_admin")) else ""}
         """
@@ -36930,3 +36932,10 @@ async def gestao_pre_matricula_excluir(request: Request, pid: int):
 # Esta linha cria as tabelas horario_* (se ainda não existirem) e liga as rotas
 # /horarios/... ao sistema, usando o mesmo banco, login e layout do main.py.
 horarios.registrar(app, get_db=get_db, render_page=render_page, get_current_professor=get_current_professor)
+
+# ==========================================
+#  MÓDULO PRESTAÇÃO DE CONTAS — PDDE (prestacao_contas.py) — 11/12/2026
+# ==========================================
+# O código do módulo fica no arquivo prestacao_contas.py (separado, a pedido de Felipe).
+# Esta linha liga as rotas /prestacao-contas/... ao sistema, usando o mesmo banco, login e layout.
+prestacao_contas.registrar(app, get_db=get_db, render_page=render_page, get_current_professor=get_current_professor)
