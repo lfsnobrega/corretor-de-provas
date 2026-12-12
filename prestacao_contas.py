@@ -176,6 +176,10 @@ def _pc_db():
             CREATE INDEX IF NOT EXISTS idx_pc_arq_desp ON pc_arquivo(despesa_id);
             CREATE INDEX IF NOT EXISTS idx_pc_cert_cnpj ON pc_certidao(cnpj);
         """)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(pc_despesa)")}
+        for c in ("just_motivo", "just_texto", "just_data"):  # justificativa de ausência de orçamentos (11/12/2026)
+            if c not in cols:
+                conn.execute(f"ALTER TABLE pc_despesa ADD COLUMN {c} TEXT")
         conn.commit()
         _PC_TABELAS_OK = True
     return conn
@@ -747,7 +751,10 @@ def _pc_pendencias_despesa(conn, d, arqs=None) -> list:
         p.append(("erro", f"Consolidação datada em {_pc_br(d['consol_data'])}, DEPOIS da nota ({_pc_br(d['doc_data'])}) — o manual (9.3) exige data anterior à compra."))
     n_orc = sum(1 for s in ("orc_a", "orc_b", "orc_c") if arqs.get(s))
     if n_orc < 3 and not arqs.get("justificativa"):
-        p.append(("erro", f"Só {n_orc} de 3 orçamentos — anexe os que faltam ou a justificativa formal."))
+        if (d.get("just_texto") or d.get("just_motivo")):
+            p.append(("erro", f"Só {n_orc} de 3 orçamentos: a justificativa já está escrita — clique em “🖨️ Justificativa”, imprima, assine e envie no lugar “Justificativa”."))
+        else:
+            p.append(("erro", f"Só {n_orc} de 3 orçamentos — anexe os que faltam ou escreva a justificativa (quadro “Não há 3 orçamentos?” na pesquisa de preço)."))
     vencedor = float(d.get("prop_a_valor") or d.get("valor_total") or 0)
     for letra in ("b", "c"):
         v = d.get(f"prop_{letra}_valor")
@@ -794,53 +801,97 @@ html[data-theme=dark] .pc-cert.ok, html[data-theme=dark] .pc-cert.ruim, html[dat
 </style>"""
 
 _PC_DOC_CSS = """<style>
-@page { size: A4; margin: 14mm 14mm 14mm 14mm; }
+@page { size: A4; margin: 14mm 16mm; }
 * { box-sizing: border-box; }
-body { font-family: Arial, Helvetica, sans-serif; color: #000; margin: 0; background: #eee; }
-.pg { width: 210mm; min-height: 297mm; padding: 14mm; margin: 8mm auto; background: #fff; page-break-after: always; position: relative; }
-.pg.paisagem { width: 297mm; min-height: 210mm; }
+body { font-family: Arial, Helvetica, sans-serif; color: #000; margin: 0; background: #e5e7eb; font-size: 11pt; }
+.pg { width: 210mm; min-height: 297mm; padding: 14mm 16mm; margin: 8mm auto; background: #fff; page-break-after: always; position: relative; box-shadow: 0 1px 6px rgba(0,0,0,.25); }
+.pg.paisagem { width: 297mm; min-height: 210mm; padding: 9mm 10mm; }
 .pg:last-child { page-break-after: auto; }
-.cab-cce { text-align: center; font-weight: 700; font-size: 13px; line-height: 1.5; border-bottom: 2px solid #000; padding-bottom: 6px; margin-bottom: 14mm; }
-.cab-fnde { display: flex; justify-content: space-between; align-items: flex-start; font-size: 11px; margin-bottom: 4mm; }
-.cab-fnde .d { text-align: right; font-weight: 700; }
-.bl { border: 1px solid #000; margin-bottom: 3mm; }
-.bl-t { background: #d9d9d9; font-weight: 700; font-size: 11px; padding: 2px 6px; border-bottom: 1px solid #000; }
-table.f { width: 100%; border-collapse: collapse; font-size: 10.5px; }
-table.f td, table.f th { border: 1px solid #000; padding: 2px 4px; vertical-align: top; }
-table.f th { background: #f0f0f0; font-weight: 700; font-size: 9.5px; text-align: center; }
-.lbl { font-size: 8.5px; color: #222; display: block; }
-.v { font-size: 11px; font-weight: 700; min-height: 13px; display: block; }
-.dir { text-align: right; } .cen { text-align: center; }
-.txt { font-size: 14px; line-height: 1.9; text-align: justify; }
-.ass { margin-top: 18mm; text-align: center; font-size: 12.5px; }
-.ass .l { border-top: 1px solid #000; width: 95mm; margin: 0 auto 2px; }
+b, strong { font-weight: 700; }
+/* cabeçalho do CCE (Carta, Parecer, Justificativa) — igual aos modelos .docx da escola */
+.cab-cce { font-weight: 700; font-size: 10.5pt; line-height: 1.35; text-align: left; margin-bottom: 16mm; }
+.txt { font-size: 11pt; line-height: 2.05; text-align: justify; }
+.centro { text-align: center; }
+.ass { text-align: center; font-size: 11pt; }
+.ass .linha { border-top: 1px solid #000; width: 92mm; margin: 0 auto 1mm; }
+/* tabela simples com bordas */
+table.t { width: 100%; border-collapse: collapse; }
+table.t td, table.t th { border: 1px solid #000; padding: 3px 5px; vertical-align: middle; }
+/* formulários FNDE (Demonstrativo, Relação de Bens): estilo das planilhas */
+.mec { display: flex; justify-content: space-between; align-items: flex-end; margin-bottom: 1.5mm; }
+.mec .esq { display: flex; align-items: center; gap: 6mm; }
+.mec .logo { font-family: Impact, 'Arial Black', Arial, sans-serif; font-weight: 900; font-size: 15pt; letter-spacing: -0.5px; white-space: nowrap; }
+.mec .org { font-size: 8.5pt; line-height: 1.25; }
+.mec .tit { text-align: right; font-weight: 700; font-size: 10pt; line-height: 1.3; }
+.mec .tit .g { font-size: 13pt; }
+.blk { font-weight: 700; font-size: 8pt; border-bottom: 1.5px solid #000; margin: 1.4mm 0 0; padding-bottom: 0.2mm; text-transform: uppercase; }
+table.fn { width: 100%; border-collapse: collapse; }
+table.fn td, table.fn th { border: 1px solid #000; padding: 0.5mm 1.2mm; vertical-align: top; font-size: 8pt; }
+table.fn th { font-weight: 400; font-size: 6.8pt; text-align: center; vertical-align: middle; }
+table.fn .l { display: block; font-size: 6.3pt; color: #111; }
+table.fn .v { display: block; font-size: 8.6pt; font-weight: 700; min-height: 3.2mm; }
+table.fn .n { text-align: right; font-weight: 700; font-size: 9pt; }
+table.fn .c { text-align: center; }
+table.fn tr.it td { font-size: 7.2pt; height: 4.1mm; line-height: 1.05; vertical-align: middle; padding-top: 0; padding-bottom: 0; }
+/* Consolidação de Pesquisas de Preços (modelo com faixas azuis) */
+.cons-cab { display: flex; justify-content: space-between; align-items: flex-end; margin-bottom: 3mm; }
+.cons-cab .org { font-size: 8.5pt; line-height: 1.3; }
+.cons-cab .tit { font-size: 15pt; white-space: nowrap; padding-left: 6mm; }
+table.az { width: 100%; border-collapse: collapse; margin-bottom: 7mm; }
+table.az td { border: 1px solid #000; padding: 0.8mm 2mm; font-size: 8.5pt; text-align: center; }
+table.az tr.faixa td { background: #6d9eeb; color: #fff; font-size: 8.5pt; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+table.az tr.rot td { font-size: 8pt; }
+table.az tr.val td { font-size: 9pt; font-weight: 400; height: 6mm; }
+/* Rol de Materiais (modelo FNDE com caixas cinza) */
+.rol-logo { width: 100%; display: block; margin-bottom: 4mm; }
+.rol-bt { font-weight: 700; font-size: 9.5pt; margin: 2.5mm 0 0.6mm; text-transform: uppercase; }
+.rol-cx { background: #e6e6e6; border: 1px solid #bbb; padding: 1.5mm; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+.rol-cx .l { font-size: 7pt; display: block; }
+.rol-cx .b { background: #fff; border: 1px solid #999; padding: 1mm 2mm; font-size: 9.5pt; min-height: 6mm; }
+table.rol { width: 100%; border-collapse: collapse; background: #fff; }
+table.rol td { border: 1px solid #999; padding: 0.9mm 2mm; font-size: 8.5pt; }
+table.rol td.c { text-align: center; width: 21mm; }
+.chk { display: inline-block; width: 4.2mm; height: 4.2mm; border: 1px solid #777; background: #fff; vertical-align: middle; text-align: center; font-size: 9pt; line-height: 4mm; margin: 0 1mm; }
+/* Ata (modelo em Times) */
+.ata { font-family: 'Times New Roman', Times, serif; font-size: 12pt; line-height: 1.5; text-align: justify; }
+.ata-ass { font-family: 'Times New Roman', Times, serif; margin-top: 10mm; display: grid; grid-template-columns: 1fr 1fr; gap: 11mm 14mm; }
+.ata-ass div { border-top: 1px solid #000; text-align: center; font-size: 10pt; padding-top: 1mm; }
 .no-print { position: sticky; top: 0; z-index: 9; background: #1f2937; color: #fff; padding: 8px 14px; font-family: Arial; font-size: 13px; }
 .no-print button { font-size: 14px; padding: 6px 14px; cursor: pointer; }
 .no-print a { color: #93c5fd; }
-@media print { body { background: #fff; } .pg, .pg.paisagem { margin: 0; padding: 0; width: auto; min-height: 0; } .no-print { display: none !important; } }
+@media print { body { background: #fff; } .pg, .pg.paisagem { margin: 0; padding: 0; width: auto; min-height: 0; box-shadow: none; } .no-print { display: none !important; } }
 </style>"""
+
+# Cabeçalho oficial do Rol de Materiais (imagem do modelo FNDE enviado pela escola)
+PC_LOGO_ROL = "data:image/png;base64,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"
 
 
 def _pc_pagina_doc(titulo: str, corpo: str, paisagem: bool = False, extra_css: str = "") -> HTMLResponse:
-    css = _PC_DOC_CSS + ("<style>@page { size: A4 landscape; margin: 7mm 9mm; } table.f td, table.f th { padding: 1px 3px; font-size: 9px; line-height: 1.15; } "
-                         ".v { font-size: 9.5px; min-height: 11px; } .lbl { font-size: 7.5px; } .cab-fnde { margin-bottom: 2mm; font-size: 9.5px; } .bl { margin-bottom: 1.6mm; } "
-                         ".bl-t { font-size: 9.5px; padding: 1px 5px; }</style>" if paisagem else "") + extra_css
+    css = _PC_DOC_CSS + ("<style>@page { size: A4 landscape; margin: 8mm 9mm; }</style>" if paisagem else "") + extra_css
     return HTMLResponse(f"""<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><title>{html.escape(titulo)}</title>{css}</head><body>
     <div class="no-print"><button onclick="window.print()">🖨️ Imprimir / Salvar PDF</button> &nbsp; <a href="javascript:window.close()">Fechar</a>
-    &nbsp;·&nbsp; Imprima, <strong>assine à caneta</strong> (manual SME, item 10), digitalize e envie no lugar deste documento.</div>
+    &nbsp;·&nbsp; Imprima (ou salve em PDF), <strong>assine à caneta</strong> (manual SME, item 10), digitalize e envie no lugar deste documento.</div>
     {corpo}</body></html>""")
 
 
 def _pc_cab_cce(cfg) -> str:
     e = html.escape
-    return (f'<div class="cab-cce">{e(cfg["uex_nome"])}<br>{e(cfg["endereco"])}, {e(cfg["municipio"].upper())}/{e(cfg["uf"])}.<br>'
+    return (f'<div class="cab-cce">{e(cfg["uex_nome"].upper())}<br>{e(cfg["endereco"].upper())}, {e(cfg["municipio"].upper())}/{e(cfg["uf"].upper())}.<br>'
             f'CNPJ Nº: {e(cfg["uex_cnpj"])}</div>')
 
 
 def _pc_cab_fnde(titulo) -> str:
-    return (f'<div class="cab-fnde"><div><strong>Fundo Nacional de Desenvolvimento da Educação</strong><br>Diretoria Financeira<br>'
-            f'COORDENAÇÃO-GERAL DE CONTABILIDADE E ACOMPANHAMENTO DE PRESTAÇÃO DE CONTAS</div>'
-            f'<div class="d">PRESTAÇÃO DE CONTAS<br>{html.escape(titulo)}</div></div>')
+    """Cabeçalho 'MEC / FNDE' das planilhas do FNDE (Demonstrativo e Relação de Bens)."""
+    return (f'<div class="mec"><div class="esq"><div class="logo">MEC / FNDE</div><div class="org">Fundo Nacional de Desenvolvimento da Educação<br>Diretoria Financeira<br>'
+            f'COORDENAÇÃO-GERAL DE CONTABILIDADE E ACOMPANHAMENTO DE PRESTAÇÃO DE CONTAS</div></div>'
+            f'<div class="tit"><span class="g">PRESTAÇÃO DE CONTAS</span><br>{html.escape(titulo)}</div></div>')
+
+
+def _pc_ass_presidente(cfg, rotulo="Presidente do CCE/APP") -> str:
+    e = html.escape
+    cpf = f'<br><strong>CPF: {e(cfg["presidente_cpf"])}</strong>' if cfg["presidente_cpf"] else ""
+    return (f'<div class="ass">{e(rotulo)}<div style="height:18mm;"></div><div class="linha"></div>'
+            f'<strong>{e(_pc_titulo(cfg["presidente_nome"]))}</strong>{cpf}</div>')
 
 
 def _pc_nav(ano: int, ativo: str = "") -> str:
@@ -1379,6 +1430,7 @@ def pc_despesa_tela(request: Request, did: int):
     pend = _pc_pendencias_despesa(conn, d, arqs)
     rot_num = _pc_rotulo_numero(_pc_numeros(conn, ano).get(did, {}))
     cert_html = _pc_bloco_certidoes(conn, d, ano)
+    cfg_d = _pc_config(conn)
     conn.close()
     e = lambda v: html.escape(str(v if v is not None else ""), quote=True)
     try:
@@ -1429,6 +1481,7 @@ def pc_despesa_tela(request: Request, did: int):
         <strong style="font-size:17px;">{rot_num} — {html.escape(d['fornecedor_nome'] or 'Nova despesa')}</strong>
         <a class="btn pc-mini" target="_blank" href="/prestacao-contas/despesas/{did}/carimbo">🖨️ Identificação + atesto (verso da NF)</a>
         <a class="btn pc-mini" target="_blank" href="/prestacao-contas/despesas/{did}/consolidacao">🖨️ Consolidação de Pesquisa de Preço</a>
+        <a class="btn pc-mini" target="_blank" href="/prestacao-contas/despesas/{did}/justificativa">🖨️ Justificativa (menos de 3 orçamentos)</a>
         <a class="btn pc-mini" target="_blank" href="/prestacao-contas/despesas/{did}/pdf">📄 Ver PDF final desta despesa</a></div>
       <div class="pc-card" style="border-color:{'#fca5a5' if nerros else '#86efac'};"><h3>{'⚠️ Pendências' if pend else '✅ Conferência'}</h3><ul class="pc-pend">{pend_html}</ul>
         {f'<div style="font-size:12px; color:var(--text-muted); margin-top:6px;">Leitura automática do PDF:<ul class="pc-pend">{leitura}</ul></div>' if leitura else ''}</div>
@@ -1470,7 +1523,25 @@ def pc_despesa_tela(request: Request, did: int):
         <label>Proponente C — razão social<input name="prop_c_nome" value="{e(d['prop_c_nome'])}"></label>
         <label>Proponente C — CNPJ<input name="prop_c_cnpj" value="{e(_pc_fmt_cnpj(d['prop_c_cnpj']))}"></label>
         <label>Proponente C — valor (R$)<input name="prop_c_valor" value="{_pc_moeda(d['prop_c_valor'], '')}" inputmode="decimal"></label>
-        <label style="grid-column:1/-1;">Observações<textarea name="obs" rows="2">{html.escape(d['obs'] or '')}</textarea></label></div></div>
+        <label style="grid-column:1/-1;">Observações<textarea name="obs" rows="2">{html.escape(d['obs'] or '')}</textarea></label></div>
+        <details style="margin-top:12px; border:1px dashed #f59e0b; border-radius:8px; padding:8px 12px;" {"open" if (d.get('just_texto') or d.get('just_motivo') or _pc_n_orcamentos(d) < 3) else ""}>
+          <summary style="cursor:pointer; font-weight:700; font-size:13.5px;">📝 Não há 3 orçamentos? Justificativa formal (manual item 4)</summary>
+          <p style="font-size:12.5px; margin:6px 0;">Escolha o motivo — o texto vem pronto com os dados da nota (dá para editar). Salve, clique em
+          <strong>🖨️ Justificativa</strong>, imprima, assine, digitalize e envie no lugar “Justificativa” lá embaixo. Ela entra no PDF da despesa logo depois dos orçamentos.</p>
+          <div class="pc-grid"><label>Motivo<select name="just_motivo" id="pc-just-motivo" onchange="pcJustSugerir(true)"><option value="">— escolher —</option>
+            {"".join(f'<option value="{k}"{" selected" if d.get("just_motivo") == k else ""}>{html.escape(v[0])}</option>' for k, v in PC_JUST_MOTIVOS.items())}</select></label>
+            <label>Data da justificativa<input type="date" name="just_data" value="{e(d.get('just_data') or d.get('consol_data') or '')}"></label>
+            <label style="grid-column:1/-1;">Texto da justificativa<textarea name="just_texto" id="pc-just-texto" rows="7">{html.escape(d.get('just_texto') or '')}</textarea></label></div>
+          <div style="margin-top:6px; display:flex; gap:8px; flex-wrap:wrap;"><button type="button" class="btn pc-mini" onclick="pcJustSugerir(false)">✍️ Usar o texto sugerido</button>
+            <a class="btn pc-mini" target="_blank" href="/prestacao-contas/despesas/{did}/justificativa">🖨️ Justificativa (salve antes)</a></div>
+          <script>var PC_JUST = {json.dumps({k: _pc_just_sugerida(d, _pc_nome_conta(next((c for c in contas if c["id"] == d["conta_id"]), None)) if d["conta_id"] else "PDDE", cfg_d, k) for k in PC_JUST_MOTIVOS}, ensure_ascii=False)};
+          var pcJustUltimo = '';
+          function pcJustSugerir(soSeVazio) {{
+            var m = document.getElementById('pc-just-motivo').value || 'outro', t = document.getElementById('pc-just-texto');
+            if (soSeVazio && t.value.trim() && t.value !== pcJustUltimo) return;
+            t.value = PC_JUST[m]; pcJustUltimo = t.value;
+          }}</script>
+        </details></div>
       <div style="position:sticky; bottom:0; background:var(--bg); padding:10px 0; border-top:1px solid var(--border); z-index:5;">
         <button class="btn btn-primary">💾 Salvar despesa</button>
         <button class="btn" style="color:var(--red); float:right;" formaction="/prestacao-contas/despesas/{did}/excluir" onclick="return confirm('Excluir esta despesa e todos os arquivos dela?');">🗑️ Excluir despesa</button></div>
@@ -1502,14 +1573,15 @@ async def pc_despesa_salvar(request: Request, did: int):
     pa = g("prop_a_valor")
     conn.execute("""UPDATE pc_despesa SET conta_id = ?, doc_tipo = ?, doc_numero = ?, doc_data = ?, fornecedor_nome = ?, fornecedor_cnpj = ?, chave = ?,
                     especificacao = ?, ordem = ?, valor_total = ?, desconto = ?, pag_tipo = ?, pag_numero = ?, pag_data = ?, consol_data = ?,
-                    prop_a_valor = ?, prop_b_nome = ?, prop_b_cnpj = ?, prop_b_valor = ?, prop_c_nome = ?, prop_c_cnpj = ?, prop_c_valor = ?, obs = ?,
+                    prop_a_valor = ?, prop_b_nome = ?, prop_b_cnpj = ?, prop_b_valor = ?, prop_c_nome = ?, prop_c_cnpj = ?, prop_c_valor = ?, obs = ?, just_motivo = ?, just_texto = ?, just_data = ?,
                     atualizado_em = CURRENT_TIMESTAMP WHERE id = ?""",
                  (int(conta) if conta.isdigit() else None, g("doc_tipo")[:20] or "NF", g("doc_numero")[:30], _pc_data_iso(g("doc_data")),
                   g("fornecedor_nome")[:150].upper(), _pc_fmt_cnpj(g("fornecedor_cnpj")), _pc_dig(g("chave"))[:44] or None, g("especificacao")[:200],
                   int(ordem) if ordem.isdigit() else None, _pc_num(g("valor_total")), _pc_num(g("desconto")), g("pag_tipo")[:20], g("pag_numero")[:40],
                   _pc_data_iso(g("pag_data")), _pc_data_iso(g("consol_data")), _pc_num(pa) if pa else None, g("prop_b_nome")[:150].upper(),
                   _pc_fmt_cnpj(g("prop_b_cnpj")), _pc_num(g("prop_b_valor")) if g("prop_b_valor") else None, g("prop_c_nome")[:150].upper(),
-                  _pc_fmt_cnpj(g("prop_c_cnpj")), _pc_num(g("prop_c_valor")) if g("prop_c_valor") else None, str(form.get("obs") or "")[:2000], did))
+                  _pc_fmt_cnpj(g("prop_c_cnpj")), _pc_num(g("prop_c_valor")) if g("prop_c_valor") else None, str(form.get("obs") or "")[:2000],
+                  g("just_motivo")[:30] or None, str(form.get("just_texto") or "").strip()[:5000] or None, _pc_data_iso(g("just_data")) or None, did))
     # itens
     ids, descs, qtds = form.getlist("item_id"), form.getlist("item_descricao"), form.getlist("item_qtd")
     vus, vts, nats = form.getlist("item_vunit"), form.getlist("item_vtotal"), form.getlist("item_natureza")
@@ -1746,23 +1818,354 @@ def pc_doc_consolidacao(request: Request, did: int):
     e = html.escape
     va = d["prop_a_valor"] if d["prop_a_valor"] is not None else d["valor_total"]
     desc = d["especificacao"] or "; ".join(i["descricao"] or "" for i in d["itens"][:6])
-    data = _pc_extenso(d["consol_data"], True) if d["consol_data"] else "_____ DE ______________ DE ______"
-    corpo = f"""<div class="pg"><div style="text-align:center; font-weight:700; font-size:15px; margin-bottom:6mm;">CONSOLIDAÇÃO DE PESQUISAS DE PREÇOS</div>
-      <div class="bl"><div class="bl-t">BLOCO I - IDENTIFICAÇÃO DA UNIDADE EXECUTORA PRÓPRIA (UEx)</div>
-        <table class="f"><tr><td style="width:70%;"><span class="lbl">01 - Razão Social</span><span class="v">{e(cfg['uex_nome'])}</span></td>
-        <td><span class="lbl">02 - CNPJ</span><span class="v">{e(cfg['uex_cnpj'])}</span></td></tr></table></div>
-      <div class="bl"><div class="bl-t">BLOCO II - IDENTIFICAÇÃO DOS PROPONENTES (Fornecedores de produtos ou prestadores de serviços)</div>
-        <table class="f"><tr>{"".join(f'<td style="width:33.3%;"><span class="lbl">03 - Razão Social do Proponente ({l})</span><span class="v">{e(n or "")}</span></td>' for l, n in (("A", d["fornecedor_nome"]), ("B", d["prop_b_nome"]), ("C", d["prop_c_nome"])))}</tr>
-        <tr>{"".join(f'<td><span class="lbl">04 - CNPJ do Proponente ({l})</span><span class="v">{e(_pc_fmt_cnpj(c) or "")}</span></td>' for l, c in (("A", d["fornecedor_cnpj"]), ("B", d["prop_b_cnpj"]), ("C", d["prop_c_cnpj"])))}</tr></table></div>
-      <div class="bl"><div class="bl-t">BLOCO III - PROPOSTAS (R$ 1,00)</div>
-        <table class="f"><tr><th style="width:14%;">05 - Comprovante</th><th>06 - Descrição dos Produtos e Serviços</th><th style="width:13%;">07 - Valor Proponente (A)</th><th style="width:13%;">08 - Valor Proponente (B)</th><th style="width:13%;">09 - Valor Proponente (C)</th></tr>
-        <tr><td class="cen">{e(d['doc_tipo'] or 'NF')} {e(d['doc_numero'] or '')}</td><td>{e(desc)}</td><td class="dir">{_pc_moeda(va)}</td>
-        <td class="dir">{_pc_moeda(d['prop_b_valor'], '')}</td><td class="dir">{_pc_moeda(d['prop_c_valor'], '')}</td></tr></table></div>
-      <div class="bl"><div class="bl-t">BLOCO IV - AUTENTICAÇÃO</div>
-        <table class="f"><tr><td style="width:30%;"><span class="lbl">10 - Local e Data</span><span class="v">{e(cfg['municipio'].upper())}, {data}</span></td>
-        <td style="width:35%;"><span class="lbl">11 - Nome do Dirigente ou do Representante Legal da UEx</span><span class="v">{e((cfg['presidente_nome'] or '').upper())}</span></td>
-        <td><span class="lbl">12 - Assinatura do Dirigente ou do Representante Legal da UEx</span><span class="v" style="height:14mm;"></span></td></tr></table></div></div>"""
-    return _pc_pagina_doc("Consolidação de Pesquisa de Preço", corpo)
+    data = _pc_extenso(d["consol_data"], True) if d["consol_data"] else "____ DE ______________ DE ______"
+    prog = "PROGRAMA DINHEIRO DIRETO NA ESCOLA - PDDE"
+    c = d["contas"].get(d["conta_id"])
+    if c and (c["grupo"] != "basico" or c["programa"]):
+        prog = _pc_programa_titulo(c["grupo"], [c])
+    corpo = f"""<div class="pg paisagem">
+      <div class="cons-cab"><div class="org">FUNDO NACIONAL DE DESENVOLVIMENTO DA EDUCAÇÃO<br>DIRETORIA FINANCEIRA<br>
+        COORDENAÇÃO-GERAL DE CONTABILIDADE E ACOMPANHAMENTO DE PRESTAÇÃO DE CONTAS<br>{e(prog)}</div>
+        <div class="tit">CONSOLIDAÇÃO DE PESQUISAS DE PREÇOS</div></div>
+      <table class="az"><tr class="faixa"><td colspan="2">BLOCO I - IDENTIFICAÇÃO DA UNIDADE EXECUTORA PRÓPRIA (UEx)</td></tr>
+        <tr class="rot"><td style="width:60%;">01 - Razão Social</td><td>02 - CNPJ</td></tr>
+        <tr class="val"><td>{e(cfg['uex_nome'])}</td><td>{e(cfg['uex_cnpj'])}</td></tr></table>
+      <table class="az"><tr class="faixa"><td colspan="3">BLOCO II - IDENTIFICAÇÃO DOS PROPONENTES (Fornecedores de produtos ou prestadores de serviços)</td></tr>
+        <tr class="rot">{"".join(f'<td style="width:33.3%;">03 - Razão Social do Proponente ({l})</td>' for l in "ABC")}</tr>
+        <tr class="val">{"".join(f'<td>{e(n or "")}</td>' for n in (d["fornecedor_nome"], d["prop_b_nome"], d["prop_c_nome"]))}</tr>
+        <tr class="rot">{"".join(f'<td>04 - CNPJ do Proponente ({l})</td>' for l in "ABC")}</tr>
+        <tr class="val">{"".join(f'<td>{e(_pc_fmt_cnpj(x) or "")}</td>' for x in (d["fornecedor_cnpj"], d["prop_b_cnpj"], d["prop_c_cnpj"]))}</tr></table>
+      <table class="az"><tr class="faixa"><td colspan="5">BLOCO III - PROPOSTAS (R$ 1,00)</td></tr>
+        <tr class="rot"><td style="width:13%;">05 - Comprovante</td><td>06 - Descrição dos Produtos e Serviços</td><td style="width:14%;">07 - Valor Proponente (A)</td>
+          <td style="width:14%;">08 - Valor Proponente (B)</td><td style="width:14%;">09 - Valor Proponente (C)</td></tr>
+        <tr class="val" style="height:16mm;"><td>{e(d['doc_tipo'] or 'NF')} {e(d['doc_numero'] or '')}</td><td style="text-align:left; font-weight:400;">{e(desc)}</td>
+          <td>{_pc_moeda(va)}</td><td>{_pc_moeda(d['prop_b_valor'], '')}</td><td>{_pc_moeda(d['prop_c_valor'], '')}</td></tr></table>
+      <table class="az"><tr class="faixa"><td colspan="3">BLOCO IV - AUTENTICAÇÃO</td></tr>
+        <tr class="rot"><td style="width:25%;">10 - Local e Data</td><td style="width:33%;">11 - Nome do Dirigente ou do Representante Legal da UEx</td>
+          <td>12 - Assinatura do Dirigente ou do Representante Legal da UEx</td></tr>
+        <tr class="val" style="height:14mm;"><td>{e(cfg['municipio'].upper())}, {data}</td><td>{e((cfg['presidente_nome'] or '').upper())}</td><td></td></tr></table></div>"""
+    return _pc_pagina_doc("Consolidação de Pesquisa de Preço", corpo, paisagem=True)
+
+
+# ---------- justificativa de ausência de orçamentos ----------
+PC_JUST_MOTIVOS = {
+    "fornecedor_unico": ("Fornecedor exclusivo / único no mercado",
+                         "o produto/serviço adquirido é fornecido com exclusividade pela empresa {forn}, não existindo outros fornecedores aptos a apresentar proposta para o mesmo objeto"),
+    "sem_fornecedores": ("Não há outros fornecedores na região",
+                         "após consulta ao comércio de {municipio} e região, não foram localizados outros fornecedores do produto/serviço com as especificações necessárias à unidade escolar"),
+    "sem_resposta": ("Os fornecedores consultados não enviaram orçamento",
+                     "foram solicitados orçamentos a outros fornecedores, que não apresentaram proposta formal dentro do prazo necessário à aquisição"),
+    "online": ("Compra em loja virtual (preço de vitrine)",
+               "a aquisição foi realizada em loja virtual, com preço público de vitrine, tendo sido comparados, no momento da compra, os preços praticados em outros sítios eletrônicos para o mesmo produto"),
+    "tarifa": ("Serviço com preço público ou tabelado",
+               "trata-se de serviço com preço público/tabelado (concessionária, taxa ou tarifa), não havendo possibilidade de competição entre fornecedores"),
+    "urgencia": ("Situação de urgência",
+                 "a aquisição foi necessária em caráter de urgência, para não comprometer o funcionamento da unidade escolar e a segurança dos estudantes e servidores, não havendo tempo hábil para a obtenção de três orçamentos"),
+    "outro": ("Outro motivo (escrever)", "________________________________________________"),
+}
+_PC_NUM_EXT = {1: "um", 2: "dois"}
+
+
+def _pc_n_orcamentos(d) -> int:
+    return 1 + (1 if (d.get("prop_b_nome") or "").strip() else 0) + (1 if (d.get("prop_c_nome") or "").strip() else 0)
+
+
+def _pc_just_sugerida(d, conta_nome: str, cfg: dict, motivo: str) -> str:
+    n = _pc_n_orcamentos(d)
+    tmpl = PC_JUST_MOTIVOS.get(motivo, PC_JUST_MOTIVOS["outro"])[1]
+    mot = tmpl.format(forn=d.get("fornecedor_nome") or "____", municipio=cfg.get("municipio") or "")
+    objeto = (d.get("especificacao") or "").split("|")[-1].strip() or "materiais/serviços"
+    return (f"Justificamos que, para a aquisição de {objeto.lower()}, documentada pela {d.get('doc_tipo') or 'NF'} nº {d.get('doc_numero') or '____'}"
+            f", de {_pc_br(d.get('doc_data')) or '__/__/____'}, emitida por {d.get('fornecedor_nome') or '____'} (CNPJ {_pc_fmt_cnpj(d.get('fornecedor_cnpj'))}), "
+            f"no valor de R$ {_pc_moeda(d.get('valor_total'))}, paga com recursos do {conta_nome}, "
+            f"{'foi obtido apenas um orçamento' if n <= 1 else ('foram obtidos apenas dois orçamentos' if n == 2 else f'foram obtidos {n} orçamentos')}"
+            f", pelo seguinte motivo: {mot}.\n\n"
+            "Ressaltamos que o preço contratado é compatível com o praticado no mercado, atendendo ao princípio da economicidade, "
+            "e que a escolha do fornecedor foi aprovada pelo Conselho Comunitário Escolar.")
+
+
+@router.get("/prestacao-contas/despesas/{did}/justificativa", response_class=HTMLResponse)
+def pc_doc_justificativa(request: Request, did: int):
+    prof = _ctx["get_prof"](request)
+    if not _pode_prestacao(prof):
+        return RedirectResponse("/", status_code=303)
+    conn = _pc_db()
+    d = _pc_despesa_ctx(conn, did)
+    cfg = _pc_config(conn)
+    conn.close()
+    if not d:
+        return HTMLResponse("Despesa não encontrada.", status_code=404)
+    e = html.escape
+    c = d["contas"].get(d["conta_id"])
+    conta_nome = _pc_nome_conta(c) if c else "PDDE"
+    texto = (d.get("just_texto") or "").strip() or _pc_just_sugerida(d, conta_nome, cfg, d.get("just_motivo") or "outro")
+    paragrafos = "".join(f'<p style="text-indent:15mm; margin:0 0 4mm;">{e(p.strip())}</p>' for p in texto.split("\n") if p.strip())
+    data = _pc_extenso(d.get("just_data") or d.get("consol_data") or "") or "____ de ______________ de ______"
+    tes = cfg.get("cce_tesoureiro") or ""
+    ass2 = (f'<div class="ass">Tesoureiro(a) do CCE<div style="height:18mm;"></div><div class="linha"></div><strong>{e(_pc_titulo(tes))}</strong></div>' if tes else "")
+    corpo = f"""<div class="pg">{_pc_cab_cce(cfg)}
+      <div class="centro" style="font-weight:700; font-size:14pt; margin-bottom:2mm;">JUSTIFICATIVA</div>
+      <div class="centro" style="font-weight:700; font-size:10.5pt; margin-bottom:8mm;">Apresentação de menos de três orçamentos — {e(conta_nome)} / {d['exercicio']}</div>
+      <table class="t" style="font-size:9.5pt; margin-bottom:8mm;">
+        <tr><td style="width:24%;"><b>Documento</b></td><td>{e(d['doc_tipo'] or 'NF')} nº {e(d['doc_numero'] or '')} — emissão {_pc_br(d['doc_data'])}</td></tr>
+        <tr><td><b>Fornecedor</b></td><td>{e(d['fornecedor_nome'] or '')} — CNPJ {e(_pc_fmt_cnpj(d['fornecedor_cnpj']))}</td></tr>
+        <tr><td><b>Objeto</b></td><td>{e(d['especificacao'] or '')}</td></tr>
+        <tr><td><b>Valor</b></td><td>R$ {_pc_moeda(d['valor_total'])}</td></tr>
+        <tr><td><b>Orçamentos obtidos</b></td><td>{_pc_n_orcamentos(d)}</td></tr></table>
+      <div class="txt" style="line-height:1.9;">{paragrafos}</div>
+      <div class="centro" style="margin:12mm 0 4mm;">{e(cfg['municipio'])}, {data}.</div>
+      <div style="display:flex; justify-content:space-around; gap:10mm; margin-top:8mm;">{_pc_ass_presidente(cfg)}{ass2}</div></div>"""
+    return _pc_pagina_doc("Justificativa de orçamentos", corpo)
+
+
+def _pc_doc_de(conn, ano, contas_sel, cfg, titulo_prog) -> str:
+    """Demonstrativo da Execução da Receita e da Despesa — no desenho da planilha do FNDE (15 itens por página)."""
+    e = html.escape
+    t = _pc_totais_conta(conn, ano, contas_sel)
+    linhas = t["linhas"]
+    paginas = [linhas[i:i + 15] for i in range(0, len(linhas), 15)] or [[]]
+    v = lambda k: _pc_moeda(t[k])
+    out = ""
+    n = 0
+    for pag in paginas:
+        itens = ""
+        for l in pag:
+            n += 1
+            d = l["despesa"]
+            itens += (f'<tr class="it"><td class="c">{n}</td><td>{e(d["fornecedor_nome"] or "")}</td><td class="c">{e(_pc_fmt_cnpj(d["fornecedor_cnpj"]))}</td>'
+                      f'<td>{e(d["especificacao"] or "")}</td><td class="c">FNDE</td><td class="c">{l["natureza"]}</td><td class="c">{e(d["doc_tipo"] or "NF")}</td>'
+                      f'<td class="c">{e(d["doc_numero"] or "")}</td><td class="c">{_pc_br(d["doc_data"])}</td><td class="c">{e(d["pag_numero"] or "-")}</td>'
+                      f'<td class="c">{_pc_br(d["pag_data"])}</td><td style="text-align:right;">{_pc_moeda(l["valor"])}</td></tr>')
+        itens += "".join('<tr class="it">' + "<td>&nbsp;</td>" * 12 + "</tr>" for _ in range(15 - len(pag)))
+        out += f"""<div class="pg paisagem">{_pc_cab_fnde("DEMONSTRATIVO DA EXECUÇÃO DA RECEITA E DA DESPESA E DE PAGAMENTOS EFETUADOS")}
+          <div class="blk">Bloco 1 - Identificação</div>
+          <table class="fn"><tr><td colspan="3"><span class="l">01 - Programa / Ação</span><span class="v">{e(titulo_prog)}</span></td><td style="width:16%;"><span class="l">02 - Exercício</span><span class="v">{ano}</span></td></tr>
+            <tr><td colspan="3"><span class="l">03 - Nome</span><span class="v">{e(cfg['uex_nome'])}</span></td><td><span class="l">04 - Número do CNPJ</span><span class="v">{e(cfg['uex_cnpj'])}</span></td></tr>
+            <tr><td colspan="2"><span class="l">05 - Endereço</span><span class="v">{e(cfg['endereco'])}</span></td><td style="width:18%;"><span class="l">06 - Município</span><span class="v">{e(cfg['municipio'])}</span></td><td><span class="l">07 - UF</span><span class="v">{e(cfg['uf_extenso'])}</span></td></tr></table>
+          <div class="blk">Bloco 2 - Síntese da Execução da Receita e da Despesa</div>
+          <table class="fn"><tr><th colspan="2">08 - Saldo Reprogramado do Exercício Anterior</th><th colspan="2">09 - Valor Creditado pelo FNDE no Exercício</th><th colspan="2">10 - Recursos Próprios</th><th colspan="2">11 - Rendimento da Aplicação Financeira</th><th colspan="2">12 - Devolução de Recursos ao FNDE</th></tr>
+            <tr>{"<th>Custeio</th><th>Capital</th>" * 5}</tr>
+            <tr><td class="n">{v('saldo_ant_c')}</td><td class="n">{v('saldo_ant_k')}</td><td class="n">{v('credito_c')}</td><td class="n">{v('credito_k')}</td><td class="n">{v('proprios_c')}</td><td class="n">{v('proprios_k')}</td><td class="n">{v('rend_c')}</td><td class="n">{v('rend_k')}</td><td class="n">{v('devol_c')}</td><td class="n">{v('devol_k')}</td></tr>
+            <tr><th colspan="2">13 - Valor Total da Receita</th><th colspan="2">14 - Valor da Despesa</th><th colspan="2">15 - Saldo a Reprogramar</th><th colspan="2">16 - Saldo Devolvido</th><th>17 - Período de Execução</th><th>18 - Nº de Escolas Atendidas</th></tr>
+            <tr>{"<th>Custeio</th><th>Capital</th>" * 4}<th></th><th></th></tr>
+            <tr><td class="n">{v('receita_c')}</td><td class="n">{v('receita_k')}</td><td class="n">{v('desp_c')}</td><td class="n">{v('desp_k')}</td><td class="n">{v('reprog_c')}</td><td class="n">{v('reprog_k')}</td><td class="n">{v('saldo_devolvido_c')}</td><td class="n">{v('saldo_devolvido_k')}</td>
+              <td class="c" style="font-weight:700;">01/01/{ano} a 31/12/{ano}</td><td class="c" style="font-weight:700;">1</td></tr>
+            <tr><td colspan="2" class="n" style="text-align:center;">{_pc_moeda(t['receita_c'] + t['receita_k'])}</td><td colspan="2" class="n" style="text-align:center;">{_pc_moeda(t['desp_c'] + t['desp_k'])}</td>
+              <td colspan="2" class="c" style="font-size:7pt;">Saldo em 31/12/{ano}: <b>{_pc_moeda(t['saldo_extrato']) if t['saldo_extrato'] is not None else '—'}</b></td><td colspan="4"></td></tr></table>
+          <div class="blk">Bloco 3 - Identificação</div>
+          <table class="fn"><tr><th rowspan="2" style="width:3.5%;">19 - Item</th><th rowspan="2" style="width:19%;">20 - Nome do Favorecido</th><th rowspan="2" style="width:11%;">21 - CNPJ ou CPF</th><th rowspan="2">22 - Especificações dos Bens / Serviços</th>
+              <th rowspan="2" style="width:5%;">23 - Origem</th><th rowspan="2" style="width:5.5%;">24 - Natureza da Despesa</th><th colspan="3">25 - Documento</th><th colspan="2">26 - Pagamento</th><th rowspan="2" style="width:8%;">27 - Valor da Despesa</th></tr>
+            <tr><th style="width:3.5%;">Tipo</th><th style="width:6%;">Nº</th><th style="width:6.5%;">Data</th><th style="width:6.5%;">Nº Ch/OP</th><th style="width:6.5%;">Data</th></tr>
+            {itens}
+            <tr><td></td><td><b>TOTAL</b></td><td colspan="9"></td><td class="n">{_pc_moeda(sum(l['valor'] for l in pag))}</td></tr></table>
+          <div class="blk">Bloco 4 - Identificação</div>
+          <table class="fn"><tr><td style="width:34%; height:11mm; vertical-align:bottom; font-size:9pt;">{e(cfg['municipio'])}, 31 de dezembro de {ano}.</td>
+            <td style="vertical-align:bottom; text-align:center;"><b style="font-size:9pt;">{e((cfg['presidente_nome'] or '').upper())}</b><span class="l">Presidente do CCE</span></td>
+            <td style="width:30%; vertical-align:bottom; text-align:center;"><span class="l">Assinatura</span></td></tr></table></div>"""
+    return out
+
+
+def _pc_rol_linhas(texto: str) -> list:
+    """Cada linha do Rol: 'Descrição ; Unidade ; Quantidade' (unidade e quantidade opcionais → '-')."""
+    out = []
+    for l in (texto or "").splitlines():
+        if not l.strip():
+            continue
+        p = [x.strip() for x in l.split(";")]
+        out.append((p[0], (p[1] if len(p) > 1 and p[1] else "-"), (p[2] if len(p) > 2 and p[2] else "-")))
+    return out
+
+
+@router.get("/prestacao-contas/doc/{tipo}", response_class=HTMLResponse)
+def pc_doc(request: Request, tipo: str):
+    prof = _ctx["get_prof"](request)
+    if not _pode_prestacao(prof):
+        return RedirectResponse("/", status_code=303)
+    if tipo == "ata":
+        return pc_doc_ata(request)
+    ano = _pc_ano(request)
+    grupo = request.query_params.get("grupo") or "basico"
+    if grupo not in PC_GRUPOS:
+        grupo = "basico"
+    conn = _pc_db()
+    cfg = _pc_config(conn)
+    contas = _pc_contas(conn, ano, grupo)
+    e = html.escape
+    data31 = f"{cfg['municipio']}, 31 de dezembro de {ano}"
+    prog_txt = {"basico": f"PDDE/{ano}", "qualidade": f"PDDE QUALIDADE/{ano}", "equidade": f"PDDE EQUIDADE/{ano}"}[grupo]
+    progs = ", ".join(c["programa"] for c in contas if c["programa"])
+    paisagem = False
+    if tipo == "ca":
+        corpo = f"""<div class="pg">{_pc_cab_cce(cfg)}
+          <p style="margin:0 0 16mm;">Ao Exmo Sr. Prefeito Municipal</p>
+          <p class="txt" style="margin:0;">Cumpre-nos apresentar a V.Exa. a necessária prestação de contas relativa aos recursos financeiros repassados pelo FUNDO NACIONAL DE
+          DESENVOLVIMENTO DA EDUCAÇÃO/FNDE, através do Programa <b>DINHEIRO DIRETO NA ESCOLA – {e(prog_txt)}</b>{f" ({e(progs)})" if progs else ""} anexando para tanto, todos os comprovantes
+          das receitas e despesas, neste período.</p>
+          <p class="centro" style="margin:22mm 0 26mm;">{e(data31)}</p>
+          {_pc_ass_presidente(cfg)}</div>"""
+        titulo = "Carta de Apresentação"
+    elif tipo == "pa":
+        membros = [l.split(";") for l in (cfg["conselho_fiscal"] or "").splitlines() if l.strip()]
+        linhas = "".join(f'<tr><td class="centro" style="border:none; border-right:1px solid #000; border-bottom:1px solid #000; width:7%; vertical-align:bottom;"><b>{n:02d}</b></td>'
+                         f'<td class="centro" style="height:10mm;">{e(m[0].strip())}</td><td class="centro">{e(m[1].strip() if len(m) > 1 else "")}</td><td></td></tr>'
+                         for n, m in enumerate(membros, 1)) or '<tr><td style="border:none;"></td><td colspan="3" class="centro" style="height:10mm;">(cadastre o Conselho Fiscal em Dados da UEx)</td></tr>'
+        corpo = f"""<div class="pg">{_pc_cab_cce(cfg)}
+          <div class="centro" style="font-weight:700; font-size:15pt; margin:-4mm 0 8mm;">PARECER</div>
+          <p class="txt" style="text-indent:16mm; margin:0;">O <b>Conselho Comunitário Escolar da {e(_pc_titulo(cfg['escola_nome']))}</b> em reunião realizada na respectiva Unidade Educacional analisou toda a
+          documentação relativa aos recursos financeiros repassados pelo Fundo Nacional de Desenvolvimento da Educação, através do <b>Programa Dinheiro Direto na Escola/{e(prog_txt)}</b>{f" ({e(progs)})" if progs else ""},
+          e como não encontrou nenhuma irregularidade decidiu pela aprovação da presente prestação de contas.</p>
+          <p class="centro" style="margin:6mm 0 22mm;">{e(data31)}</p>
+          <div class="centro" style="font-weight:700; font-size:10pt; margin-bottom:5mm;">Conselho Fiscal Membros Efetivos</div>
+          <table class="t" style="font-size:9.5pt;"><tr><td style="border:none; border-right:1px solid #000;"></td><th>NOME COMPLETO</th><th style="width:22%;">CPF</th><th style="width:27%;">ASSINATURA</th></tr>{linhas}</table></div>"""
+        titulo = "Parecer do Conselho Fiscal"
+    elif tipo == "rol":
+        r = conn.execute("SELECT * FROM pc_rol WHERE exercicio = ? AND grupo = ?", (ano, grupo)).fetchone()
+        itens = _pc_rol_linhas(r["especificacao"] if r else "")
+        raz = (r["razoes"] if r else "") or ""
+        ld = (r["local_data"] if r else "") or f"{cfg['municipio']}, ____ de ______________ de {ano}"
+        linhas = "".join(f'<tr><td>{e(a)}</td><td class="c">{e(b)}</td><td class="c">{e(c)}</td></tr>' for a, b, c in itens)
+        linhas += "".join('<tr><td>&nbsp;</td><td class="c"></td><td class="c"></td></tr>' for _ in range(max(0, 12 - len(itens))))
+        esf = (cfg.get("esfera") or "").lower()
+        marca = lambda k: f'<span class="chk">{"X" if esf.startswith(k) else ""}</span>'
+        corpo = f"""<div class="pg"><img class="rol-logo" src="{PC_LOGO_ROL}" alt="FNDE — Programa Dinheiro Direto na Escola (PDDE) — Rol de Materiais, Bens e/ou Serviços Prioritários">
+          <div class="rol-bt">Bloco 1 - Identificação da Escola</div>
+          <div class="rol-cx"><div style="display:flex; gap:2mm;"><div style="width:28mm;"><span class="l">01 - Código Censo</span><div class="b">{e(cfg['codigo_censo'])}</div></div>
+              <div style="flex:1;"><span class="l">02 - Nome</span><div class="b">{e(cfg['escola_nome'])}</div></div></div>
+            <div style="display:flex; gap:2mm; margin-top:1.5mm;"><div style="width:12mm;"><span class="l">03 - UF</span><div class="b">{e(cfg['uf'])}</div></div>
+              <div style="flex:1;"><span class="l">04 - Município</span><div class="b">{e(cfg['municipio'].upper())}</div></div>
+              <div style="width:62mm;"><span class="l">05 - Esfera Administrativa</span><div style="font-size:8pt; padding-top:1mm;">{marca("munic")}Municipal {marca("estad")}Estadual {marca("distr")}Distrital</div></div></div></div>
+          <div class="rol-bt">Bloco 2 - Especificação dos Materiais, Bens e/ou Serviços Prioritários</div>
+          <div class="rol-cx"><table class="rol"><tr><td>06 - Descrição</td><td class="c">07 - Unidade</td><td class="c">08 - Quantidade</td></tr>{linhas}</table></div>
+          <div class="rol-bt">Bloco 3 - Razões que Determinaram as Prioridades</div>
+          <div class="rol-cx"><div class="b" style="min-height:42mm; font-size:9pt; white-space:pre-wrap; line-height:1.45; padding:3mm;">{e(raz)}</div></div>
+          <div class="rol-bt">Bloco 4 - Responsabilização</div>
+          <div class="rol-cx" style="display:flex; gap:2mm;"><div style="flex:1;"><span class="l">09 - Local e Data</span><div class="b" style="min-height:14mm; padding-top:4mm;">{e(ld)}</div></div>
+            <div style="flex:1;"><span class="l">10 - Nome e Assinatura do(a) Diretor(a) da Escola</span><div class="b" style="min-height:14mm; font-size:8pt;">Nome: {e((cfg['diretor_nome'] or cfg['presidente_nome'] or '').upper())}<br><br>Assinatura: ______________________________________</div></div></div>
+          <div style="font-family:'Times New Roman', Times, serif; font-weight:700; font-size:9pt; margin-top:3mm; line-height:1.4;">Este formulário deve ser preenchido em 2 (duas) vias, com a seguinte destinação:<br>
+            1ª via – para arquivo na Prefeitura Municipal (PM), Secretaria Estadual ou Distrital de Educação (SEDUC) ou Unidade Executora Própria (UEx)<br>2ª via – para arquivo na escola beneficiada</div></div>"""
+        titulo = "Rol de Materiais"
+    elif tipo in ("rb", "td"):
+        bens = _pc_bens(conn, ano, grupo)
+        desc_bens = _pc_desconto_bens(conn, ano, grupo, bens)
+        total = sum(b["item"]["vtotal"] or 0 for b in bens) - desc_bens
+        pres = e((cfg['presidente_nome'] or '').upper()) + (f" - CPF: {e(cfg['presidente_cpf'])}" if cfg['presidente_cpf'] else "")
+        if tipo == "rb":
+            paisagem = True
+            linhas = "".join(f'<tr class="it"><td class="c">{e(b["despesa"]["doc_tipo"] or "NF")}</td><td class="c">{e(b["despesa"]["doc_numero"] or "")}</td><td class="c">{_pc_br(b["despesa"]["doc_data"])}</td>'
+                             f'<td>{e(b["item"]["descricao"] or "")}</td><td class="c">{_pc_qtd(b["item"]["qtd"])}</td><td style="text-align:right;">{_pc_moeda(b["item"]["vunit"])}</td><td style="text-align:right;">{_pc_moeda(b["item"]["vtotal"])}</td></tr>' for b in bens)
+            linhas += "".join('<tr class="it">' + "<td>&nbsp;</td>" * 7 + "</tr>" for _ in range(max(0, 11 - len(bens))))
+            corpo = f"""<div class="pg paisagem">{_pc_cab_fnde("RELAÇÃO DE BENS ADQUIRIDOS OU PRODUZIDOS")}
+              <div class="blk">Bloco 1 - Identificação</div>
+              <table class="fn"><tr><td colspan="2"><span class="l">01 - Programa - Ação</span><span class="v">{e(_pc_programa_titulo(grupo, contas).replace(" - PDDE", " / PDDE"))}</span></td><td style="width:22%;"><span class="l">02 - Exercício</span><span class="v">{ano}</span></td></tr>
+                <tr><td colspan="2"><span class="l">03 - Nome</span><span class="v">{e(cfg['uex_nome'])}</span></td><td><span class="l">04 - Número do CNPJ</span><span class="v">{e(cfg['uex_cnpj'])}</span></td></tr>
+                <tr><td><span class="l">05 - Endereço</span><span class="v">{e(cfg['endereco'])}</span></td><td style="width:22%;"><span class="l">06 - Município</span><span class="v">{e(cfg['municipio'])}</span></td><td><span class="l">07 - UF</span><span class="v">{e(cfg['uf'])}</span></td></tr></table>
+              <div class="blk">Bloco 2 - Identificação dos Bens Adquiridos ou Produzidos</div>
+              <table class="fn"><tr><th colspan="3">08 - DOCUMENTO</th><th rowspan="2">09 - ESPECIFICAÇÃO DOS BENS</th><th rowspan="2" style="width:9%;">10 - QUANTIDADE</th><th colspan="2">11 - VALOR ( R$ 1,00 )</th></tr>
+                <tr><th style="width:5%;">TIPO</th><th style="width:8%;">NÚMERO</th><th style="width:8%;">DATA</th><th style="width:10%;">UNITÁRIO</th><th style="width:10%;">TOTAL</th></tr>
+                {linhas}<tr><td colspan="6" style="text-align:right; font-weight:700;">DESCONTO</td><td class="n">{_pc_moeda(desc_bens) if desc_bens else ""}</td></tr>
+                <tr><td colspan="6" style="font-weight:700;">12 - TOTAL</td><td class="n">{_pc_moeda(total)}</td></tr></table>
+              <div class="blk">Bloco 3 - Autenticação</div>
+              <table class="fn"><tr><td style="width:34%; height:12mm; vertical-align:bottom; font-size:9pt;">{e(cfg['municipio'])}, 31 de dezembro de {ano}.</td>
+                <td style="vertical-align:bottom; text-align:center;"><b style="font-size:7.5pt;">{pres}</b><span class="l" style="font-size:8pt;">Presidente do CCE / APP</span></td>
+                <td style="width:30%; vertical-align:bottom; text-align:center;"><div style="border-top:1px solid #000; margin:0 6mm;"></div><span class="l" style="font-size:8pt;">Assinatura</span></td></tr></table></div>"""
+            titulo = "Relação de Bens"
+        else:
+            linhas = "".join(f'<tr class="it"><td class="c">{n}</td><td>{e(b["item"]["descricao"] or "")}</td><td class="c">{_pc_qtd(b["item"]["qtd"])}</td><td class="c">{e(b["despesa"]["doc_numero"] or "")}</td>'
+                             f'<td class="c">{_pc_br(b["despesa"]["doc_data"])}</td><td style="text-align:right;">{_pc_moeda(b["item"]["vunit"])}</td><td style="text-align:right;">{_pc_moeda(b["item"]["vtotal"])}</td></tr>' for n, b in enumerate(bens, 1))
+            linhas += "".join('<tr class="it">' + "<td>&nbsp;</td>" * 7 + "</tr>" for _ in range(max(0, 17 - len(bens))))
+            data_td = request.query_params.get("data") or ""
+            data_txt = (f"{cfg['municipio']}, {_pc_extenso(_pc_data_iso(data_td))}." if _pc_data_iso(data_td) else f"{cfg['municipio']}, ____ de ______________ de {ano}.")
+            corpo = f"""<div class="pg"><div class="centro" style="font-size:8.5pt; margin-bottom:12mm;">TERMO DE DOAÇÃO</div>
+              <p class="centro" style="font-size:9.5pt; line-height:1.4; margin:0 0 6mm;">Pelo presente intrumento o <b>Conselho Comunitário Escolar da {e(_pc_titulo(cfg['escola_nome']))}</b> faz, em conformidade com a legislação aplicável ao
+              <b>Programa Dinheiro Direto na Escola - PDDE</b> e demais normas pertinentes à matéria, a doação do(s) bem(ns), conforme discriminado(s) abaixo, adquirido(s) ou produzido(s)
+              com recursos do referido Programa, ao(à) SME/PMVR para que seja(m) tombado(s) e incorporado(s) ao seu patrimônio e destinado(s) à escola acima identificada, à qual cabe a
+              responsabilidade pela guarda e conservação do(s) mesmo(s).</p>
+              <table class="fn"><tr><th rowspan="2" style="width:6%; font-weight:700;">Nº. ORD</th><th rowspan="2" style="font-weight:700;">DESCRIÇÃO DO BEM</th><th rowspan="2" style="width:7%; font-weight:700;">QTDE.</th>
+                  <th colspan="2" style="font-weight:700;">NOTA FISCAL</th><th colspan="2" style="font-weight:700;">VALOR</th></tr>
+                <tr><th style="width:10%; font-weight:700;">Nº</th><th style="width:11%; font-weight:700;">DATA</th><th style="width:11%; font-weight:700;">UNITÁRIO</th><th style="width:11%; font-weight:700;">TOTAL</th></tr>
+                {linhas}<tr><td colspan="6" style="text-align:right; font-weight:700;">DESCONTO</td><td class="n">{_pc_moeda(desc_bens) if desc_bens else ""}</td></tr>
+                <tr><td colspan="6" style="font-weight:700;">12 - TOTAL</td><td class="n">{_pc_moeda(total)}</td></tr></table>
+              <div class="blk" style="margin-top:3mm;">Bloco 4 - Identificação</div>
+              <table class="fn"><tr><td style="width:36%; height:13mm; vertical-align:bottom; font-size:9pt;">{e(data_txt)}</td>
+                <td style="vertical-align:bottom; text-align:center;"><b style="font-size:7pt;">{pres}</b><span class="l" style="font-size:8pt;">Presidente do CCE / APP</span></td>
+                <td style="width:28%; vertical-align:bottom; text-align:center;"><div style="border-top:1px solid #000; margin:0 4mm;"></div><span class="l" style="font-size:8pt;">Assinatura</span></td></tr></table>
+              <div class="no-print" style="position:static; background:none; color:#555; font-size:10px; padding:2mm 0;">A data do termo deve coincidir com a data de envio ao Patrimônio, dentro do ano de execução (manual 13.1).
+                Para colocar a data: acrescente <code>&amp;data=dd/mm/aaaa</code> no endereço desta página.</div></div>"""
+            titulo = "Termo de Doação"
+    elif tipo == "de":
+        conta = request.query_params.get("conta") or ""
+        sel = [c for c in contas if str(c["id"]) == conta] if conta.isdigit() else contas
+        if not sel:
+            conn.close()
+            return HTMLResponse("<p style='font-family:Arial; padding:20px;'>Cadastre as contas deste grupo primeiro.</p>")
+        corpo = _pc_doc_de(conn, ano, sel, cfg, _pc_programa_titulo(grupo, sel))
+        titulo, paisagem = "Demonstrativo de Execução", True
+    else:
+        conn.close()
+        return HTMLResponse("Documento desconhecido.", status_code=404)
+    conn.close()
+    return _pc_pagina_doc(titulo, corpo, paisagem=paisagem)
+
+
+def pc_doc_ata(request: Request):
+    ano = _pc_ano(request)
+    conn = _pc_db()
+    cfg = _pc_config(conn)
+    ata = conn.execute("SELECT * FROM pc_ata WHERE exercicio = ?", (ano,)).fetchone()
+    vals = _pc_ata_valores(conn, ano)
+    conn.close()
+    e = html.escape
+    m = lambda v: f"R$ {_pc_moeda(v)}"
+    b = lambda s: f"{e(_pc_titulo(s))}" if s else "________________________"
+    dt = ata["data"] if ata and ata["data"] else ""
+    try:
+        dd = date.fromisoformat(dt)
+        dia, mes, an = str(dd.day), PC_MESES[dd.month - 1], str(dd.year)
+    except (TypeError, ValueError):
+        dia, mes, an = "____", "__________", "______"
+    membros = [x.strip() for x in (cfg["cce_membros"] or "").splitlines() if x.strip()]
+    pessoas = (f"{b(cfg['presidente_nome'])} (Presidente), {b(cfg['cce_vice'])} (Vice-presidente), {b(cfg['cce_tesoureiro'])} (Tesoureiro), "
+               f"{b(cfg['cce_secretario'])} (Secretário)" + "".join(f", {b(x)} (Membro)" for x in membros))
+    partes = []
+    if "basico" in vals:
+        v = vals["basico"]
+        aq = (ata["aquis_basico"] if ata and ata["aquis_basico"] else v["aquis_padrao"])
+        partes.append(f"No <b>PDDE Básico</b> iniciamos o ano com saldo de {m(v['saldo_ant_c'])} de custeio e {m(v['saldo_ant_k'])} de capital. Foram creditados nesta conta o valor de "
+                      f"{m(v['credito_c'])} de custeio e {m(v['credito_k'])} de capital. Ao longo do exercício, foram debitados desta conta os valores de {m(v['desp_c'])} de custeio e "
+                      f"{m(v['desp_k'])} de capital, destinados à aquisição de: {e(aq or '________________')}. Ficando reprogramado para o próximo ano o valor de {m(v['reprog_c'])} de custeio "
+                      f"e {m(v['reprog_k'])} de capital, além dos rendimentos que serão inseridos após o fechamento do extrato do fundo de investimento do mês de dezembro.")
+    if "qualidade" in vals:
+        v = vals["qualidade"]
+        aq = (ata["aquis_qualidade"] if ata and ata["aquis_qualidade"] else v["aquis_padrao"])
+        progs = (ata["programas_qualidade"] if ata and ata["programas_qualidade"] else v["programas"])
+        partes.append(f"No <b>PDDE Qualidade</b> o saldo inicial foi de {m(v['saldo_ant_c'])} de custeio e {m(v['saldo_ant_k'])} de capital. Foram creditados nesta conta o valor de "
+                      f"{m(v['credito_c'])} de custeio e {m(v['credito_k'])} de capital referente ao programa {e(progs or '________________')}, até o presente momento. Ao longo do exercício, "
+                      f"foram debitados desta conta os valores de {m(v['desp_c'])} de custeio e {m(v['desp_k'])} de capital para aquisição de: {e(aq or '________________')}. Ficando reprogramado "
+                      f"para o próximo ano o valor de {m(v['reprog_c'])} de custeio e {m(v['reprog_k'])} de capital, além dos rendimentos que serão inseridos após o fechamento do extrato do "
+                      f"fundo de investimento do mês de dezembro.")
+    if "equidade" in vals:
+        v = vals["equidade"]
+        aq = (ata["aquis_equidade"] if ata and ata["aquis_equidade"] else v["aquis_padrao"])
+        partes.append(f"No <b>PDDE Equidade</b> o saldo inicial foi de {m(v['saldo_ant_c'])} de custeio e {m(v['saldo_ant_k'])} de capital. Ao longo do exercício, foram debitados desta conta os "
+                      f"valores de {m(v['desp_c'])} de custeio e {m(v['desp_k'])} de capital para aquisição de: {e(aq or '________________')}. Ficando reprogramado para o próximo ano o valor de "
+                      f"{m(v['reprog_c'])} de custeio e {m(v['reprog_k'])} de capital, além dos rendimentos que serão inseridos após o fechamento do extrato do fundo de investimento do mês de dezembro.")
+    nomes_prog = {"basico": "Programa Dinheiro Direto na Escola (PDDE)", "qualidade": "PDDE QUALIDADE", "equidade": "PDDE EQUIDADE"}
+    progs_txt = ", ".join(nomes_prog[g] for g in vals) or "Programa Dinheiro Direto na Escola (PDDE)"
+    if len(vals) > 1:
+        progs_txt = ", ".join(nomes_prog[g] for g in list(vals)[:-1]) + " e " + nomes_prog[list(vals)[-1]]
+    assinaturas = [(cfg['presidente_nome'], 'Presidente'), (cfg['cce_vice'], 'Vice-presidente'), (cfg['cce_tesoureiro'], 'Tesoureiro(a)'),
+                   (cfg['cce_secretario'], 'Secretário(a)')] + [(x, 'Membro') for x in membros]
+    corpo = f"""<div class="pg"><div class="ata centro" style="font-weight:700; font-size:12pt; text-align:center; margin:4mm 0 5mm;">ATA DE FECHAMENTO ANUAL – EXERCÍCIO DE {ano}</div>
+      <div class="ata centro" style="font-weight:700; font-size:10pt; text-align:center; margin-bottom:5mm;">Programa Dinheiro Direto na Escola - PDDE e Ações Integradas</div>
+      <div class="ata">Aos {dia} dias do mês de {mes} do ano de {an}, às {e(ata['hora']) if ata and ata['hora'] else '_____'} horas, reuniram-se nas dependências da
+      {e(_pc_titulo(cfg['escola_nome']))}, situada à {e(_pc_titulo(cfg['endereco']))}, {e(cfg['municipio'])}/{e(cfg['uf'])}, os membros do Conselho Comunitário Escolar, a saber: {pessoas},
+      para apresentação da prestação de contas dos recursos do {e(progs_txt)}, referentes ao exercício de {ano}. {" ".join(partes)}
+      Após análise dos documentos apresentados – incluindo demonstrativos financeiros, notas fiscais, orçamentos, consolidação da pesquisa de preços, relação de bens, termos de doação,
+      comprovantes de pagamento, extratos bancários, ata do Conselho Comunitário Escolar (que aprovou as aquisições e o plano de aplicação dos recursos) e relatório fotográfico, quando aplicável –
+      o Conselho Comunitário Escolar manifestou concordância com as informações e aprovou o fechamento anual da prestação de contas dos recursos do PDDE e Ações Integradas, referentes ao
+      exercício de {ano}. Nada mais havendo a tratar, a presente ata foi lavrada, lida e aprovada pelos membros presentes, sendo assinada por todos para que produza os efeitos legais.</div>
+      <div class="ata-ass">{"".join(f'<div>{e(_pc_titulo(n)) if n else "&nbsp;"}<br><span style="font-size:9pt;">{f}</span></div>' for n, f in assinaturas)}</div></div>"""
+    return _pc_pagina_doc("Ata de Fechamento Anual", corpo)
 
 
 def _pc_juntar_pdf(caminhos: list):
@@ -1818,50 +2221,6 @@ def pc_despesa_pdf(request: Request, did: int):
 
 
 # ---------- documentos da conta ----------
-def _pc_doc_de(conn, ano, contas_sel, cfg, titulo_prog) -> str:
-    e = html.escape
-    t = _pc_totais_conta(conn, ano, contas_sel)
-    linhas = t["linhas"]
-    paginas = [linhas[i:i + 15] for i in range(0, len(linhas), 15)] or [[]]
-    out = ""
-    n = 0
-    for pag in paginas:
-        corpo_itens = ""
-        for l in pag:
-            n += 1
-            d = l["despesa"]
-            corpo_itens += (f'<tr><td class="cen">{n}</td><td>{e(d["fornecedor_nome"] or "")}</td><td class="cen">{e(_pc_fmt_cnpj(d["fornecedor_cnpj"]))}</td>'
-                            f'<td>{e(d["especificacao"] or "")}</td><td class="cen">FNDE</td><td class="cen">{l["natureza"]}</td><td class="cen">{e(d["doc_tipo"] or "NF")}</td>'
-                            f'<td class="cen">{e(d["doc_numero"] or "")}</td><td class="cen">{_pc_br(d["doc_data"])}</td><td class="cen">{e(d["pag_numero"] or "-")}</td>'
-                            f'<td class="cen">{_pc_br(d["pag_data"])}</td><td class="dir">{_pc_moeda(l["valor"])}</td></tr>')
-        for _ in range(15 - len(pag)):
-            corpo_itens += "<tr>" + "<td>&nbsp;</td>" * 12 + "</tr>"
-        v = lambda k: _pc_moeda(t[k])
-        out += f"""<div class="pg paisagem">{_pc_cab_fnde("DEMONSTRATIVO DA EXECUÇÃO DA RECEITA E DA DESPESA E DE PAGAMENTOS EFETUADOS")}
-          <div class="bl"><div class="bl-t">BLOCO 1 - IDENTIFICAÇÃO</div><table class="f">
-            <tr><td colspan="3"><span class="lbl">01 - Programa / Ação</span><span class="v">{e(titulo_prog)}</span></td><td><span class="lbl">02 - Exercício</span><span class="v">{ano}</span></td></tr>
-            <tr><td colspan="3"><span class="lbl">03 - Nome</span><span class="v">{e(cfg['uex_nome'])}</span></td><td><span class="lbl">04 - Número do CNPJ</span><span class="v">{e(cfg['uex_cnpj'])}</span></td></tr>
-            <tr><td colspan="2"><span class="lbl">05 - Endereço</span><span class="v">{e(cfg['endereco'])}</span></td><td><span class="lbl">06 - Município</span><span class="v">{e(cfg['municipio'])}</span></td><td><span class="lbl">07 - UF</span><span class="v">{e(cfg['uf_extenso'])}</span></td></tr></table></div>
-          <div class="bl"><div class="bl-t">BLOCO 2 - SÍNTESE DA EXECUÇÃO DA RECEITA E DA DESPESA</div><table class="f">
-            <tr><th colspan="2">08 - Saldo Reprogramado do Exercício Anterior</th><th colspan="2">09 - Valor Creditado pelo FNDE no Exercício</th><th colspan="2">10 - Recursos Próprios</th><th colspan="2">11 - Rendimento da Aplicação Financeira</th><th colspan="2">12 - Devolução de Recursos ao FNDE</th></tr>
-            <tr>{"<th>Custeio</th><th>Capital</th>" * 5}</tr>
-            <tr class="dir"><td>{v('saldo_ant_c')}</td><td>{v('saldo_ant_k')}</td><td>{v('credito_c')}</td><td>{v('credito_k')}</td><td>{v('proprios_c')}</td><td>{v('proprios_k')}</td><td>{v('rend_c')}</td><td>{v('rend_k')}</td><td>{v('devol_c')}</td><td>{v('devol_k')}</td></tr>
-            <tr><th colspan="2">13 - Valor Total da Receita</th><th colspan="2">14 - Valor da Despesa</th><th colspan="2">15 - Saldo a Reprogramar</th><th colspan="2">16 - Saldo Devolvido</th><th>17 - Período de Execução</th><th>18 - Nº de Escolas Atendidas</th></tr>
-            <tr>{"<th>Custeio</th><th>Capital</th>" * 4}<th></th><th></th></tr>
-            <tr class="dir"><td>{v('receita_c')}</td><td>{v('receita_k')}</td><td>{v('desp_c')}</td><td>{v('desp_k')}</td><td>{v('reprog_c')}</td><td>{v('reprog_k')}</td><td>{v('saldo_devolvido_c')}</td><td>{v('saldo_devolvido_k')}</td>
-            <td class="cen">01/01/{ano} a 31/12/{ano}</td><td class="cen">1</td></tr>
-            <tr><td colspan="2" class="cen">{_pc_moeda(t['receita_c'] + t['receita_k'])}</td><td colspan="2" class="cen">{_pc_moeda(t['desp_c'] + t['desp_k'])}</td><td colspan="6"></td></tr></table></div>
-          <div class="bl"><div class="bl-t">BLOCO 3 - IDENTIFICAÇÃO</div><table class="f">
-            <tr><th rowspan="2" style="width:4%;">19 - Item</th><th rowspan="2" style="width:19%;">20 - Nome do Favorecido</th><th rowspan="2" style="width:11%;">21 - CNPJ ou CPF</th><th rowspan="2">22 - Especificações dos Bens / Serviços</th>
-              <th rowspan="2" style="width:5%;">23 - Origem</th><th rowspan="2" style="width:6%;">24 - Natureza da Despesa</th><th colspan="3">25 - Documento</th><th colspan="2">26 - Pagamento</th><th rowspan="2" style="width:8%;">27 - Valor da Despesa</th></tr>
-            <tr><th style="width:4%;">Tipo</th><th style="width:6%;">Nº</th><th style="width:7%;">Data</th><th style="width:7%;">Nº Ch/OP</th><th style="width:7%;">Data</th></tr>
-            {corpo_itens}
-            <tr><td></td><td><strong>TOTAL</strong></td><td colspan="9"></td><td class="dir"><strong>{_pc_moeda(sum(l['valor'] for l in pag))}</strong></td></tr></table></div>
-          <div class="bl"><div class="bl-t">BLOCO 4 - IDENTIFICAÇÃO</div><table class="f"><tr>
-            <td style="width:35%; height:11mm; vertical-align:bottom;">{e(cfg['municipio'])}, 31 de dezembro de {ano}.</td>
-            <td style="vertical-align:bottom;" class="cen"><strong>{e((cfg['presidente_nome'] or '').upper())}</strong><br><span class="lbl">Presidente do CCE</span></td>
-            <td style="width:30%; vertical-align:bottom;" class="cen"><span class="lbl">Assinatura</span></td></tr></table></div></div>"""
-    return out
 
 
 def _pc_bens(conn, ano, grupo) -> list:
@@ -1902,111 +2261,6 @@ def _pc_programa_titulo(grupo, contas_sel) -> str:
     return f"{base} - {progs.upper()}" if progs else f"PROGRAMA DINHEIRO DIRETO NA ESCOLA - {base}"
 
 
-@router.get("/prestacao-contas/doc/{tipo}", response_class=HTMLResponse)
-def pc_doc(request: Request, tipo: str):
-    prof = _ctx["get_prof"](request)
-    if not _pode_prestacao(prof):
-        return RedirectResponse("/", status_code=303)
-    ano = _pc_ano(request)
-    grupo = request.query_params.get("grupo") or "basico"
-    if grupo not in PC_GRUPOS:
-        grupo = "basico"
-    conn = _pc_db()
-    cfg = _pc_config(conn)
-    contas = _pc_contas(conn, ano, grupo)
-    e = html.escape
-    data31 = f"{cfg['municipio']}, 31 de dezembro de {ano}."
-    if tipo == "ca":
-        corpo = f"""<div class="pg">{_pc_cab_cce(cfg)}<div class="txt" style="margin-top:10mm;"><p>Ao Exmo Sr. Prefeito Municipal</p>
-          <p style="text-indent:15mm;">Cumpre-nos apresentar a V.Exa. a necessária prestação de contas relativa aos recursos financeiros repassados pelo FUNDO NACIONAL DE DESENVOLVIMENTO DA EDUCAÇÃO/FNDE,
-          através do Programa DINHEIRO DIRETO NA ESCOLA – PDDE/{e(PC_GRUPOS[grupo].replace("PDDE ", "").upper()) if grupo != "basico" else ""} anexando para tanto, todos os comprovantes das receitas e despesas, neste período.</p>
-          <p style="margin-top:14mm;">{e(data31)}</p></div>
-          <div class="ass" style="margin-top:22mm;">Presidente do CCE/APP<br><br><br><div class="l"></div><strong>{e(cfg['presidente_nome'])}</strong><br>CPF: {e(cfg['presidente_cpf'])}</div></div>"""
-        titulo = "Carta de Apresentação"
-    elif tipo == "pa":
-        membros = [l.split(";") for l in (cfg["conselho_fiscal"] or "").splitlines() if l.strip()]
-        linhas = "".join(f'<tr><td class="cen">{n:02d}</td><td style="height:11mm;">{e(m[0].strip())}</td><td class="cen">{e(m[1].strip() if len(m) > 1 else "")}</td><td></td></tr>'
-                         for n, m in enumerate(membros, 1)) or '<tr><td colspan="4" class="cen" style="height:11mm;">(cadastre o Conselho Fiscal em Dados da UEx)</td></tr>'
-        corpo = f"""<div class="pg">{_pc_cab_cce(cfg)}<div style="text-align:center; font-weight:700; font-size:18px; margin:6mm 0 8mm;">PARECER</div>
-          <div class="txt"><p style="text-indent:15mm;">O Conselho Comunitário Escolar da {e(_pc_titulo(cfg['escola_nome']))} em reunião realizada na respectiva Unidade Educacional analisou toda a documentação relativa aos recursos financeiros repassados pelo Fundo Nacional de Desenvolvimento da Educação, através do Programa Dinheiro Direto na Escola/PDDE/{e(PC_GRUPOS[grupo].replace("PDDE ", "")) if grupo != "basico" else ""}, e como não encontrou nenhuma irregularidade decidiu pela aprovação da presente prestação de contas.</p>
-          <p style="margin-top:10mm;">{e(data31)}</p></div>
-          <div style="font-weight:700; margin:10mm 0 3mm;">Conselho Fiscal Membros Efetivos</div>
-          <table class="f" style="font-size:12px;"><tr><th style="width:8%;"></th><th>NOME COMPLETO</th><th style="width:22%;">CPF</th><th style="width:30%;">ASSINATURA</th></tr>{linhas}</table></div>"""
-        titulo = "Parecer do Conselho Fiscal"
-    elif tipo == "rol":
-        r = conn.execute("SELECT * FROM pc_rol WHERE exercicio = ? AND grupo = ?", (ano, grupo)).fetchone()
-        esp = (r["especificacao"] if r else "") or ""
-        raz = (r["razoes"] if r else "") or ""
-        ld = (r["local_data"] if r else "") or f"{cfg['municipio']}, ____/____/{ano}"
-        corpo = f"""<div class="pg">{_pc_cab_fnde("ROL DE MATERIAIS, BENS E/OU SERVIÇOS PRIORITÁRIOS")}
-          <div class="bl"><div class="bl-t">BLOCO 1 - IDENTIFICAÇÃO DA ESCOLA</div><table class="f">
-            <tr><td style="width:22%;"><span class="lbl">01 - Código Censo</span><span class="v">{e(cfg['codigo_censo'])}</span></td><td colspan="2"><span class="lbl">02 - Nome</span><span class="v">{e(cfg['escola_nome'])}</span></td></tr>
-            <tr><td><span class="lbl">03 - UF</span><span class="v">{e(cfg['uf'])}</span></td><td><span class="lbl">04 - Município</span><span class="v">{e(cfg['municipio'])}</span></td><td><span class="lbl">05 - Esfera Administrativa</span><span class="v">{e(cfg['esfera'])}</span></td></tr></table></div>
-          <div class="bl"><div class="bl-t">BLOCO 2 - ESPECIFICAÇÃO DOS MATERIAIS, BENS E/OU SERVIÇOS PRIORITÁRIOS ({e(PC_GRUPOS[grupo])})</div>
-            <div style="min-height:85mm; padding:4mm; font-size:12px; white-space:pre-wrap; line-height:1.6;">{e(esp)}</div></div>
-          <div class="bl"><div class="bl-t">BLOCO 3 - RAZÕES QUE DETERMINARAM AS PRIORIDADES</div>
-            <div style="min-height:50mm; padding:4mm; font-size:12px; white-space:pre-wrap; line-height:1.6;">{e(raz)}</div></div>
-          <div class="bl"><div class="bl-t">BLOCO 4 - RESPONSABILIZAÇÃO</div><table class="f"><tr>
-            <td style="width:40%; height:16mm;"><span class="lbl">09 - Local e Data</span><span class="v">{e(ld)}</span></td>
-            <td><span class="lbl">10 - Nome e Assinatura do(a) Diretor(a) da Escola</span><span class="v">{e(cfg['diretor_nome'] or cfg['presidente_nome'])}</span></td></tr></table></div>
-          <div style="font-size:10px;">Este formulário deve ser preenchido em 2 (duas) vias: 1ª via – arquivo na Prefeitura Municipal (PM), SEDUC ou UEx; 2ª via – arquivo na escola beneficiada.</div></div>"""
-        titulo = "Rol de Materiais"
-    elif tipo in ("rb", "td"):
-        bens = _pc_bens(conn, ano, grupo)
-        desc_bens = _pc_desconto_bens(conn, ano, grupo, bens)
-        if tipo == "rb":
-            linhas = "".join(f'<tr><td class="cen">{e(b["despesa"]["doc_tipo"] or "NF")}</td><td class="cen">{e(b["despesa"]["doc_numero"] or "")}</td><td class="cen">{_pc_br(b["despesa"]["doc_data"])}</td>'
-                             f'<td>{e(b["item"]["descricao"] or "")}</td><td class="cen">{_pc_qtd(b["item"]["qtd"])}</td><td class="dir">{_pc_moeda(b["item"]["vunit"])}</td><td class="dir">{_pc_moeda(b["item"]["vtotal"])}</td></tr>' for b in bens)
-            linhas += "<tr>" + "<td>&nbsp;</td>" * 7 + "</tr>" * max(0, 11 - len(bens))
-            corpo = f"""<div class="pg">{_pc_cab_fnde("RELAÇÃO DE BENS ADQUIRIDOS OU PRODUZIDOS")}
-              <div class="bl"><div class="bl-t">BLOCO 1 - IDENTIFICAÇÃO</div><table class="f">
-                <tr><td colspan="2"><span class="lbl">01 - Programa - Ação</span><span class="v">{e(_pc_programa_titulo(grupo, contas))}</span></td><td><span class="lbl">02 - Exercício</span><span class="v">{ano}</span></td></tr>
-                <tr><td colspan="2"><span class="lbl">03 - Nome</span><span class="v">{e(cfg['uex_nome'])}</span></td><td><span class="lbl">04 - Número do CNPJ</span><span class="v">{e(cfg['uex_cnpj'])}</span></td></tr>
-                <tr><td><span class="lbl">05 - Endereço</span><span class="v">{e(cfg['endereco'])}</span></td><td><span class="lbl">06 - Município</span><span class="v">{e(cfg['municipio'])}</span></td><td><span class="lbl">07 - UF</span><span class="v">{e(cfg['uf'])}</span></td></tr></table></div>
-              <div class="bl"><div class="bl-t">BLOCO 2 - IDENTIFICAÇÃO DOS BENS ADQUIRIDOS OU PRODUZIDOS</div><table class="f">
-                <tr><th colspan="3">08 - DOCUMENTO</th><th rowspan="2">09 - ESPECIFICAÇÃO DOS BENS</th><th rowspan="2" style="width:9%;">10 - QUANTIDADE</th><th colspan="2">11 - VALOR (R$ 1,00)</th></tr>
-                <tr><th style="width:6%;">TIPO</th><th style="width:9%;">NÚMERO</th><th style="width:10%;">DATA</th><th style="width:11%;">UNITÁRIO</th><th style="width:11%;">TOTAL</th></tr>
-                {linhas}<tr><td colspan="6">DESCONTO</td><td class="dir">{_pc_moeda(desc_bens) if desc_bens else ""}</td></tr>
-                <tr><td colspan="6"><strong>12 - TOTAL</strong></td><td class="dir"><strong>{_pc_moeda(sum(b['item']['vtotal'] or 0 for b in bens) - desc_bens)}</strong></td></tr></table></div>
-              <div class="bl"><div class="bl-t">BLOCO 3 - AUTENTICAÇÃO</div><table class="f"><tr><td style="width:35%; height:14mm; vertical-align:bottom;">{e(cfg['municipio'])}, 31 de dezembro de {ano}.</td>
-                <td class="cen" style="vertical-align:bottom;"><strong>{e((cfg['presidente_nome'] or '').upper())}</strong><br><span class="lbl">Presidente do CCE / APP</span></td><td style="width:30%; vertical-align:bottom;" class="cen"><span class="lbl">Assinatura</span></td></tr></table></div></div>"""
-            titulo = "Relação de Bens"
-        else:
-            linhas = "".join(f'<tr><td class="cen">{n}</td><td>{e(b["item"]["descricao"] or "")}</td><td class="cen">{_pc_qtd(b["item"]["qtd"])}</td><td class="cen">{e(b["despesa"]["doc_numero"] or "")}</td>'
-                             f'<td class="cen">{_pc_br(b["despesa"]["doc_data"])}</td><td class="dir">{_pc_moeda(b["item"]["vunit"])}</td><td class="dir">{_pc_moeda(b["item"]["vtotal"])}</td></tr>' for n, b in enumerate(bens, 1))
-            linhas += "<tr>" + "<td>&nbsp;</td>" * 7 + "</tr>" * max(0, 12 - len(bens))
-            data_td = request.query_params.get("data") or ""
-            data_txt = (f"{cfg['municipio']}, {_pc_extenso(_pc_data_iso(data_td))}." if _pc_data_iso(data_td) else f"{cfg['municipio']}, ____ de ______________ de {ano}.")
-            corpo = f"""<div class="pg"><div style="text-align:center; font-weight:700; font-size:15px; margin-bottom:5mm;">TERMO DE DOAÇÃO</div>
-              <div class="txt" style="font-size:12.5px; line-height:1.7; border:1px solid #000; padding:4mm;">Pelo presente instrumento o Conselho Comunitário Escolar da {e(_pc_titulo(cfg['escola_nome']))} faz, em conformidade com a legislação aplicável ao Programa Dinheiro Direto na Escola - PDDE e demais normas pertinentes à matéria, a doação do(s) bem(ns), conforme discriminado(s) abaixo, adquirido(s) ou produzido(s) com recursos do referido Programa, ao(à) SME/PMVR para que seja(m) tombado(s) e incorporado(s) ao seu patrimônio e destinado(s) à escola acima identificada, à qual cabe a responsabilidade pela guarda e conservação do(s) mesmo(s).</div>
-              <table class="f" style="margin-top:4mm;"><tr><th rowspan="2" style="width:7%;">Nº ORD</th><th rowspan="2">DESCRIÇÃO DO BEM</th><th rowspan="2" style="width:7%;">QTDE.</th><th colspan="2">NOTA FISCAL</th><th colspan="2">VALOR</th></tr>
-                <tr><th style="width:10%;">Nº</th><th style="width:11%;">DATA</th><th style="width:11%;">UNITÁRIO</th><th style="width:11%;">TOTAL</th></tr>
-                {linhas}<tr><td colspan="6">DESCONTO</td><td class="dir">{_pc_moeda(desc_bens) if desc_bens else ""}</td></tr>
-                <tr><td colspan="6"><strong>12 - TOTAL</strong></td><td class="dir"><strong>{_pc_moeda(sum(b['item']['vtotal'] or 0 for b in bens) - desc_bens)}</strong></td></tr></table>
-              <div class="bl" style="margin-top:5mm;"><div class="bl-t">BLOCO 4 - IDENTIFICAÇÃO</div><table class="f"><tr><td style="width:35%; height:14mm; vertical-align:bottom;">{e(data_txt)}</td>
-                <td class="cen" style="vertical-align:bottom;"><strong>{e((cfg['presidente_nome'] or '').upper())}{(" - CPF: " + e(cfg['presidente_cpf'])) if cfg['presidente_cpf'] else ""}</strong><br><span class="lbl">Presidente do CCE / APP</span></td>
-                <td style="width:30%; vertical-align:bottom;" class="cen"><span class="lbl">Assinatura</span></td></tr></table></div>
-              <div style="font-size:10px; margin-top:3mm;">A data do termo deve coincidir com a data de envio ao Patrimônio, dentro do ano de execução (manual 13.1). Para escolher a data: acrescente <code>&amp;data=dd/mm/aaaa</code> no endereço.</div></div>"""
-            titulo = "Termo de Doação"
-    elif tipo == "de":
-        conta = request.query_params.get("conta") or ""
-        sel = [c for c in contas if str(c["id"]) == conta] if conta.isdigit() else contas
-        if not sel:
-            conn.close()
-            return HTMLResponse("<p style='font-family:Arial; padding:20px;'>Cadastre as contas deste grupo primeiro.</p>")
-        corpo = _pc_doc_de(conn, ano, sel, cfg, _pc_programa_titulo(grupo, sel))
-        conn.close()
-        return _pc_pagina_doc("Demonstrativo de Execução", corpo, paisagem=True)
-    elif tipo == "ata":
-        conn.close()
-        return pc_doc_ata(request)
-    else:
-        conn.close()
-        return HTMLResponse("Documento desconhecido.", status_code=404)
-    conn.close()
-    return _pc_pagina_doc(titulo, corpo)
-
-
 def _pc_ata_valores(conn, ano) -> dict:
     out = {}
     for g in PC_GRUPOS:
@@ -2023,63 +2277,6 @@ def _pc_ata_valores(conn, ano) -> dict:
         t["programas"] = ", ".join(c["programa"] for c in cs if c["programa"])
         out[g] = t
     return out
-
-
-def pc_doc_ata(request: Request):
-    ano = _pc_ano(request)
-    conn = _pc_db()
-    cfg = _pc_config(conn)
-    ata = conn.execute("SELECT * FROM pc_ata WHERE exercicio = ?", (ano,)).fetchone()
-    vals = _pc_ata_valores(conn, ano)
-    conn.close()
-    e = html.escape
-    m = lambda v: f"R$ {_pc_moeda(v)}"
-    b = lambda s: f"<strong>{e(s)}</strong>" if s else "________________"
-    dt = ata["data"] if ata and ata["data"] else ""
-    try:
-        dd = date.fromisoformat(dt)
-        dia, mes, an = str(dd.day), PC_MESES[dd.month - 1], str(dd.year)
-    except (TypeError, ValueError):
-        dia, mes, an = "____", "__________", "______"
-    membros = [x.strip() for x in (cfg["cce_membros"] or "").splitlines() if x.strip()]
-    pessoas = (f"{b(cfg['presidente_nome'])} (Presidente), {b(cfg['cce_vice'])} (Vice-presidente), {b(cfg['cce_tesoureiro'])} (Tesoureiro), "
-               f"{b(cfg['cce_secretario'])} (Secretário)" + "".join(f", {b(x)} (Membro)" for x in membros))
-    partes = []
-    if "basico" in vals:
-        v = vals["basico"]
-        aq = (ata["aquis_basico"] if ata and ata["aquis_basico"] else v["aquis_padrao"])
-        partes.append(f"No PDDE Básico iniciamos o ano com saldo de {m(v['saldo_ant_c'])} de custeio e {m(v['saldo_ant_k'])} de capital. Foram creditados nesta conta o valor de "
-                      f"{m(v['credito_c'])} de custeio e {m(v['credito_k'])} de capital. Ao longo do exercício, foram debitados desta conta os valores de {m(v['desp_c'])} de custeio e "
-                      f"{m(v['desp_k'])} de capital, destinados à aquisição de: {e(aq or '________________')}. Ficando reprogramado para o próximo ano o valor de {m(v['reprog_c'])} de custeio "
-                      f"e {m(v['reprog_k'])} de capital, além dos rendimentos que serão inseridos após o fechamento do extrato do fundo de investimento do mês de dezembro.")
-    if "qualidade" in vals:
-        v = vals["qualidade"]
-        aq = (ata["aquis_qualidade"] if ata and ata["aquis_qualidade"] else v["aquis_padrao"])
-        progs = (ata["programas_qualidade"] if ata and ata["programas_qualidade"] else v["programas"])
-        partes.append(f"No PDDE Qualidade o saldo inicial foi de {m(v['saldo_ant_c'])} de custeio e {m(v['saldo_ant_k'])} de capital. Foram creditados nesta conta o valor de "
-                      f"{m(v['credito_c'])} de custeio e {m(v['credito_k'])} de capital referente ao programa {e(progs or '________________')}, até o presente momento. Ao longo do exercício, "
-                      f"foram debitados desta conta os valores de {m(v['desp_c'])} de custeio e {m(v['desp_k'])} de capital para aquisição de: {e(aq or '________________')}. Ficando reprogramado "
-                      f"para o próximo ano o valor de {m(v['reprog_c'])} de custeio e {m(v['reprog_k'])} de capital, além dos rendimentos que serão inseridos após o fechamento do extrato do "
-                      f"fundo de investimento do mês de dezembro.")
-    if "equidade" in vals:
-        v = vals["equidade"]
-        aq = (ata["aquis_equidade"] if ata and ata["aquis_equidade"] else v["aquis_padrao"])
-        partes.append(f"No PDDE Equidade o saldo inicial foi de {m(v['saldo_ant_c'])} de custeio e {m(v['saldo_ant_k'])} de capital. Ao longo do exercício, foram debitados desta conta os "
-                      f"valores de {m(v['desp_c'])} de custeio e {m(v['desp_k'])} de capital para aquisição de: {e(aq or '________________')}. Ficando reprogramado para o próximo ano o valor de "
-                      f"{m(v['reprog_c'])} de custeio e {m(v['reprog_k'])} de capital, além dos rendimentos que serão inseridos após o fechamento do extrato do fundo de investimento do mês de dezembro.")
-    progs_txt = ", ".join(PC_GRUPOS[g].replace("PDDE ", "PDDE ").upper() if g != "basico" else "Programa Dinheiro Direto na Escola (PDDE)" for g in vals) or "PDDE"
-    corpo = f"""<div class="pg"><div style="text-align:center; font-weight:700; font-size:15px;">ATA DE FECHAMENTO ANUAL – EXERCÍCIO DE {ano}</div>
-      <div style="text-align:center; font-size:13px; margin-bottom:8mm;">Programa Dinheiro Direto na Escola - PDDE e Ações Integradas</div>
-      <div class="txt" style="font-size:13px; line-height:1.85;">Aos {dia} dias do mês de {mes} do ano de {an}, às {e(ata['hora']) if ata and ata['hora'] else '_____'} horas, reuniram-se nas dependências da
-      {e(_pc_titulo(cfg['escola_nome']))}, situada à {e(_pc_titulo(cfg['endereco']))}, {e(cfg['municipio'])}/{e(cfg['uf'])}, os membros do Conselho Comunitário Escolar, a saber: {pessoas},
-      para apresentação da prestação de contas dos recursos do {e(progs_txt)}, referentes ao exercício de {ano}. {" ".join(partes)}
-      Após análise dos documentos apresentados – incluindo demonstrativos financeiros, notas fiscais, orçamentos, consolidação da pesquisa de preços, relação de bens, termos de doação,
-      comprovantes de pagamento, extratos bancários, ata do Conselho Comunitário Escolar (que aprovou as aquisições e o plano de aplicação dos recursos) e relatório fotográfico, quando aplicável –
-      o Conselho Comunitário Escolar manifestou concordância com as informações e aprovou o fechamento anual da prestação de contas dos recursos do PDDE e Ações Integradas, referentes ao
-      exercício de {ano}. Nada mais havendo a tratar, a presente ata foi lavrada, lida e aprovada pelos membros presentes, sendo assinada por todos para que produza os efeitos legais.</div>
-      <table class="f" style="margin-top:8mm; font-size:12px;">{"".join(f'<tr><td style="width:50%; height:11mm;">{e(n)}<br><span class="lbl">{f}</span></td><td></td></tr>' for n, f in
-        [(cfg['presidente_nome'], 'Presidente'), (cfg['cce_vice'], 'Vice-presidente'), (cfg['cce_tesoureiro'], 'Tesoureiro'), (cfg['cce_secretario'], 'Secretário')] + [(x, 'Membro') for x in membros])}</table></div>"""
-    return _pc_pagina_doc("Ata de Fechamento Anual", corpo)
 
 
 @router.post("/prestacao-contas/rol")
@@ -2173,7 +2370,12 @@ def pc_documentos(request: Request):
     abas = "".join(f'<a href="?ano={ano}&grupo={g}" class="btn{" btn-primary" if g == grupo else ""}">{n}</a>' for g, n in PC_GRUPOS.items())
     e = lambda v: html.escape(str(v or ""), quote=True)
     aq_pad = vals.get(grupo, {}).get("aquis_padrao", "")
-    itens_rol = "\n".join(sorted({(b['item']['descricao'] or '') for b in bens} | {(l['despesa']['especificacao'] or '') for l in (vals.get(grupo, {}).get('linhas') or [])}))
+    _vistos = []
+    for l in (vals.get(grupo, {}).get('linhas') or []):
+        x = (l['despesa']['especificacao'] or '').strip()
+        if x and x not in _vistos:
+            _vistos.append(x)
+    itens_rol = "\n".join(f"{x} ; - ; -" for x in _vistos)
     content = _pc_nav(ano, "docs") + _pc_msg(request) + (_PC_SEM_PYPDF if not _pc_pypdf() else "") + f"""
       <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px;">{abas}</div>
       <div class="pc-card"><h3>📦 Pacote {html.escape(PC_GRUPOS[grupo])} {ano} — padrão do Anexo I</h3>
@@ -2187,7 +2389,8 @@ def pc_documentos(request: Request):
         <input type="hidden" name="grupo" value="{grupo}">
         <p style="font-size:12.5px; margin:0 0 6px; color:var(--text-muted);">É feito no início do ano (manual item 2). Itens do rol que não forem comprados devem ser justificados em ata.</p>
         <div class="pc-grid"><label style="grid-column:1/-1;">Bloco 2 — Especificação dos materiais, bens e/ou serviços prioritários
-          <textarea name="especificacao" rows="6" id="pc-rol-esp">{html.escape(rol['especificacao'] if rol else '')}</textarea></label>
+          <span style="font-weight:400; font-size:12px; color:var(--text-muted);">— um item por linha, no formato <code>Descrição ; Unidade ; Quantidade</code> (unidade e quantidade podem ficar em branco: sai “-”, como no modelo)</span>
+          <textarea name="especificacao" rows="8" id="pc-rol-esp" placeholder="Robótica | Item para acondicionamento de robôs ; - ; -">{html.escape(rol['especificacao'] if rol else '')}</textarea></label>
           <label style="grid-column:1/-1;">Bloco 3 — Razões que determinaram as prioridades<textarea name="razoes" rows="3">{html.escape(rol['razoes'] if rol else '')}</textarea></label>
           <label>Local e data<input name="local_data" value="{e(rol['local_data'] if rol else '')}" placeholder="Volta Redonda, 10/02/{ano}"></label></div>
         <div style="margin-top:8px; display:flex; gap:8px;"><button class="btn btn-primary pc-mini">💾 Salvar rol</button>
