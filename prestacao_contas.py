@@ -23,7 +23,7 @@ from datetime import date, datetime
 from io import BytesIO
 
 from fastapi import APIRouter, File, Form, Request, UploadFile
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from openpyxl import load_workbook
 
 router = APIRouter()
@@ -123,6 +123,7 @@ PC_CONFIG_PADRAO = {
     "atesto1_nome": "", "atesto1_funcao": "", "atesto1_matricula": "",
     "atesto2_nome": "", "atesto2_funcao": "", "atesto2_matricula": "",
 }
+PC_CERT_DIAS = 30  # certidão já guardada vale para notas com pagamento até 30 dias antes/depois da emissão (pedido da escola)
 PC_MESES = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"]
 _PC_TABELAS_OK = False
 
@@ -176,6 +177,15 @@ def _pc_db():
             CREATE INDEX IF NOT EXISTS idx_pc_arq_desp ON pc_arquivo(despesa_id);
             CREATE INDEX IF NOT EXISTS idx_pc_cert_cnpj ON pc_certidao(cnpj);
         """)
+        conn.execute("""CREATE TABLE IF NOT EXISTS pc_fornecedor (
+            cnpj TEXT PRIMARY KEY, razao_social TEXT, nome_fantasia TEXT, endereco TEXT, bairro TEXT, municipio TEXT, uf TEXT,
+            cep TEXT, telefone TEXT, email TEXT, situacao TEXT, obs TEXT, origem TEXT, atualizado_em TEXT DEFAULT CURRENT_TIMESTAMP)""")
+        # quem já está nas despesas (fornecedor e proponentes B/C) entra no cadastro
+        for cn, nome in conn.execute("""SELECT fornecedor_cnpj, fornecedor_nome FROM pc_despesa UNION ALL SELECT prop_b_cnpj, prop_b_nome FROM pc_despesa
+                                        UNION ALL SELECT prop_c_cnpj, prop_c_nome FROM pc_despesa""").fetchall():
+            dg = _pc_dig(cn)
+            if len(dg) in (11, 14) and (nome or "").strip():
+                conn.execute("INSERT OR IGNORE INTO pc_fornecedor (cnpj, razao_social, origem) VALUES (?, ?, 'nota')", (dg, nome.strip().upper()))
         cols = {r[1] for r in conn.execute("PRAGMA table_info(pc_despesa)")}
         for c in ("just_motivo", "just_texto", "just_data"):  # justificativa de ausência de orçamentos (11/12/2026)
             if c not in cols:
@@ -368,8 +378,9 @@ def _pc_parse_nf(t1: str, t2: str, cnpj_uex: str = "") -> dict:
             if re.search(r"CNPJ", _pc_sem_acento(l).upper()) and (not uex or uex not in _pc_dig(l)):
                 for j in range(i - 1, max(-1, i - 4), -1):
                     cand = linhas[j]
-                    if len(cand) > 4 and not re.search(r"DANFE|DOCUMENTO AUXILIAR|NOTA FISCAL|PRESTADOR|EMITENTE|\d{2}/\d{2}/\d{4}", _pc_sem_acento(cand).upper()):
+                    if len(cand) > 4 and not re.search(r"DANFE|DOCUMENTO AUXILIAR|NOTA FISCAL|PRESTADOR|EMITENTE|NATUREZA|OPERACAO|VENDA DE|INSCRICAO|DESTINATARIO|REMETENTE|PROTOCOLO|CHAVE|\d{2}/\d{2}/\d{4}", _pc_sem_acento(cand).upper()):
                         d["fornecedor_nome"] = cand[:120]
+                        d["nome_incerto"] = True
                         break
                 break
     if not d.get("doc_numero"):
@@ -704,16 +715,88 @@ def _pc_certidao_para(conn, cnpj: str, tipo: str, data_ref: str):
         rows = conn.execute("SELECT * FROM pc_certidao WHERE tipo = ? AND cnpj = ? ORDER BY emissao DESC, id DESC", (tipo, dig)).fetchall()
     if not rows:
         return None, "falta"
-    if tipo == "cnpj":
-        r = rows[0]
-        return r, ("ok" if r["resultado"] == "ok" else "irregular")
-    if data_ref:
+    res = lambda r: "ok" if r["resultado"] == "ok" else "irregular"
+    if not data_ref:
+        return rows[0], res(rows[0])
+    # 1) válida na data (validade oficial da certidão) — exceto o Cartão CNPJ, que não tem validade
+    if tipo != "cnpj":
         for r in rows:
             ini, fim = r["validade_ini"] or r["emissao"] or "", r["validade_fim"] or ""
             if (not ini or ini <= data_ref) and (not fim or data_ref <= fim):
-                return r, ("ok" if r["resultado"] == "ok" else "irregular")
-        return rows[0], "fora_validade"
-    return rows[0], ("ok" if rows[0]["resultado"] == "ok" else "irregular")
+                return r, res(r)
+    # 2) regra da escola: certidão já guardada, emitida até 30 dias antes ou depois da data → reaproveita (não sobe de novo)
+    perto = [(_pc_dias(r["emissao"] or r["validade_ini"], data_ref), r) for r in rows]
+    perto = sorted([x for x in perto if x[0] is not None and x[0] <= PC_CERT_DIAS], key=lambda x: x[0])
+    if perto:
+        return perto[0][1], res(perto[0][1])
+    return rows[0], "fora_validade"
+
+
+# ---------- cadastro de fornecedores (11/12/2026) ----------
+PC_FORN_CAMPOS = ["razao_social", "nome_fantasia", "endereco", "bairro", "municipio", "uf", "cep", "telefone", "email", "situacao", "obs"]
+
+
+def _pc_fornecedor(conn, cnpj):
+    dg = _pc_dig(cnpj)
+    if len(dg) not in (11, 14):
+        return None
+    r = conn.execute("SELECT * FROM pc_fornecedor WHERE cnpj = ?", (dg,)).fetchone()
+    if not r and len(dg) == 14:  # mesma empresa, outro estabelecimento (matriz/filial): aproveita o nome
+        r = conn.execute("SELECT * FROM pc_fornecedor WHERE substr(cnpj, 1, 8) = ? ORDER BY atualizado_em DESC LIMIT 1", (dg[:8],)).fetchone()
+    return r
+
+
+def _pc_fornecedor_salvar(conn, cnpj, origem="nota", sobrescrever=False, **campos):
+    """Grava/atualiza o fornecedor. Só preenche o que veio com valor; não apaga nada que já existia.
+    sobrescrever=True (Cartão CNPJ, que é a fonte oficial) troca os valores existentes."""
+    dg = _pc_dig(cnpj)
+    if len(dg) not in (11, 14):
+        return
+    vals = {k: " ".join(str(v).split())[:200] for k, v in campos.items() if k in PC_FORN_CAMPOS and v and str(v).strip()}
+    if "razao_social" in vals:
+        vals["razao_social"] = vals["razao_social"].upper()
+    conn.execute("INSERT OR IGNORE INTO pc_fornecedor (cnpj, origem) VALUES (?, ?)", (dg, origem))
+    if not vals:
+        return
+    if sobrescrever:
+        sets = ", ".join(f"{k} = ?" for k in vals)
+        conn.execute(f"UPDATE pc_fornecedor SET {sets}, origem = ?, atualizado_em = CURRENT_TIMESTAMP WHERE cnpj = ?", list(vals.values()) + [origem, dg])
+    else:
+        sets = ", ".join(f"{k} = COALESCE(NULLIF({k}, ''), ?)" for k in vals)
+        conn.execute(f"UPDATE pc_fornecedor SET {sets}, atualizado_em = CURRENT_TIMESTAMP WHERE cnpj = ?", list(vals.values()) + [dg])
+
+
+def _pc_parse_cartao_cnpj(texto: str) -> dict:
+    """Dados cadastrais do Comprovante de Inscrição (Cartão CNPJ): rótulo numa linha, valor na linha seguinte."""
+    linhas = [l.strip() for l in (texto or "").splitlines() if l.strip()]
+    norm = [re.sub(r"\s+", " ", _pc_sem_acento(l)).upper() for l in linhas]
+    rotulos = {"NOME EMPRESARIAL": "razao_social", "TITULO DO ESTABELECIMENTO (NOME DE FANTASIA)": "nome_fantasia", "LOGRADOURO": "logradouro",
+               "NUMERO": "numero", "COMPLEMENTO": "complemento", "CEP": "cep", "BAIRRO/DISTRITO": "bairro", "MUNICIPIO": "municipio", "UF": "uf",
+               "ENDERECO ELETRONICO": "email", "TELEFONE": "telefone"}
+    todos = set(rotulos) | {"NUMERO DE INSCRICAO", "DATA DE ABERTURA", "PORTE", "SITUACAO CADASTRAL", "DATA DA SITUACAO CADASTRAL", "ENTE FEDERATIVO RESPONSAVEL (EFR)",
+                            "CODIGO E DESCRICAO DA ATIVIDADE ECONOMICA PRINCIPAL", "CODIGO E DESCRICAO DA NATUREZA JURIDICA", "MOTIVO DE SITUACAO CADASTRAL"}
+    out = {}
+    for i, l in enumerate(norm):
+        k = rotulos.get(l)
+        if k and k not in out and i + 1 < len(linhas) and norm[i + 1] not in todos:
+            v = linhas[i + 1].strip()
+            if v and not re.fullmatch(r"\*+", v):
+                out[k] = v
+    end = " ".join(x for x in [out.get("logradouro"), out.get("numero"), out.get("complemento")] if x)
+    d = {k: out.get(k, "") for k in ("razao_social", "nome_fantasia", "bairro", "municipio", "uf", "cep", "email", "telefone")}
+    d["endereco"] = end
+    return d
+
+
+def _pc_tem_justificativa(d) -> bool:
+    return bool((d.get("just_texto") or "").strip() or (d.get("just_motivo") or "").strip())
+
+
+def _pc_dias(a: str, b: str):
+    try:
+        return abs((date.fromisoformat(a) - date.fromisoformat(b)).days)
+    except (TypeError, ValueError):
+        return None
 
 
 # ---------- pendências ----------
@@ -750,11 +833,12 @@ def _pc_pendencias_despesa(conn, d, arqs=None) -> list:
     elif d.get("doc_data") and d["consol_data"] > d["doc_data"]:
         p.append(("erro", f"Consolidação datada em {_pc_br(d['consol_data'])}, DEPOIS da nota ({_pc_br(d['doc_data'])}) — o manual (9.3) exige data anterior à compra."))
     n_orc = sum(1 for s in ("orc_a", "orc_b", "orc_c") if arqs.get(s))
-    if n_orc < 3 and not arqs.get("justificativa"):
-        if (d.get("just_texto") or d.get("just_motivo")):
-            p.append(("erro", f"Só {n_orc} de 3 orçamentos: a justificativa já está escrita — clique em “🖨️ Justificativa”, imprima, assine e envie no lugar “Justificativa”."))
-        else:
-            p.append(("erro", f"Só {n_orc} de 3 orçamentos — anexe os que faltam ou escreva a justificativa (quadro “Não há 3 orçamentos?” na pesquisa de preço)."))
+    if _pc_tem_justificativa(d):
+        # com justificativa escrita, os orçamentos deixam de ser cobrados: só falta enviar a justificativa assinada
+        if not arqs.get("justificativa"):
+            p.append(("erro", "Falta enviar a JUSTIFICATIVA assinada (clique em “🖨️ Justificativa”, imprima, assine, digitalize e envie no lugar “Justificativa”)."))
+    elif n_orc < 3 and not arqs.get("justificativa"):
+        p.append(("erro", f"Só {n_orc} de 3 orçamentos — anexe os que faltam ou escreva a justificativa (quadro “Não há 3 orçamentos?” na pesquisa de preço)."))
     vencedor = float(d.get("prop_a_valor") or d.get("valor_total") or 0)
     for letra in ("b", "c"):
         v = d.get(f"prop_{letra}_valor")
@@ -766,7 +850,7 @@ def _pc_pendencias_despesa(conn, d, arqs=None) -> list:
         if sit == "falta":
             p.append(("erro", f"Falta a certidão: {info['curto']}."))
         elif sit == "fora_validade":
-            p.append(("erro", f"{info['curto']}: nenhuma certidão válida em {_pc_br(data_ref)} (data do pagamento)."))
+            p.append(("erro", f"{info['curto']}: a certidão guardada não serve para {_pc_br(data_ref)} (fora da validade e emitida há mais de {PC_CERT_DIAS} dias) — baixe uma nova."))
         elif sit == "irregular":
             p.append(("erro", f"{info['curto']}: situação irregular ({cert['situacao'] or '?'})."))
     if any(i["natureza"] == "K" for i in itens):
@@ -897,7 +981,7 @@ def _pc_ass_presidente(cfg, rotulo="Presidente do CCE/APP") -> str:
 def _pc_nav(ano: int, ativo: str = "") -> str:
     abas = [("painel", f"/prestacao-contas?ano={ano}", "📊 Painel"), ("despesas", f"/prestacao-contas/despesas?ano={ano}", "🧾 Despesas"),
             ("contas", f"/prestacao-contas/contas?ano={ano}", "🏦 Contas e saldos"), ("docs", f"/prestacao-contas/documentos?ano={ano}", "📄 Documentos e ZIP"),
-            ("drive", f"/prestacao-contas/drive?ano={ano}", "📋 Copiar para o Drive"), ("config", f"/prestacao-contas/config?ano={ano}", "⚙️ Dados da UEx")]
+            ("drive", f"/prestacao-contas/drive?ano={ano}", "📋 Copiar para o Drive"), ("fornecedores", f"/prestacao-contas/fornecedores?ano={ano}", "🏪 Fornecedores"), ("config", f"/prestacao-contas/config?ano={ano}", "⚙️ Dados da UEx")]
     anos = "".join(f'<option value="{a}"{" selected" if a == ano else ""}>{a}</option>' for a in range(date.today().year - 2, date.today().year + 2))
     botoes = "".join(f'<a href="{u}" class="btn{" btn-primary" if k == ativo else ""}">{t}</a>' for k, u, t in abas)
     return f"""{_PC_CSS}<div class="page-header"><h1>💰 Prestação de Contas — PDDE</h1>
@@ -1308,6 +1392,18 @@ async def pc_despesa_nova(request: Request):
                 os.remove(caminho)
                 erros.append(f"{a.filename}: esta nota (chave {dados['chave'][:10]}…) já foi cadastrada.")
                 continue
+        f_cad = _pc_fornecedor(conn, dados.get("fornecedor_cnpj"))
+        if f_cad and f_cad["razao_social"] and (not dados.get("fornecedor_nome") or dados.get("nome_incerto")):
+            dados["fornecedor_nome"] = f_cad["razao_social"]
+            dados.setdefault("avisos", []).append("Nome do fornecedor preenchido pelo cadastro de fornecedores (o PDF não trazia).")
+        if dados.get("fornecedor_nome") and not dados.get("nome_incerto"):
+            _pc_fornecedor_salvar(conn, dados.get("fornecedor_cnpj"), razao_social=dados["fornecedor_nome"])
+        elif dados.get("nome_incerto") and not f_cad:
+            dados.setdefault("avisos", []).append("Confira o nome do fornecedor — o PDF não traz o nome num lugar padrão.")
+        ref = dados.get("doc_data") or ""
+        reaprov = [PC_CERTIDOES[t]["curto"] for t in PC_CERTIDOES if _pc_certidao_para(conn, dados.get("fornecedor_cnpj"), t, ref)[1] == "ok"]
+        if reaprov:
+            dados.setdefault("avisos", []).append(f"♻️ Certidões já guardadas deste fornecedor e reaproveitadas: {', '.join(reaprov)} — não precisa enviar de novo.")
         did = _pc_criar_despesa(conn, ano, int(conta) if conta.isdigit() else None, dados, prof["id"])
         conn.execute("INSERT INTO pc_arquivo (exercicio, despesa_id, slot, rotulo, nome_original, caminho, paginas, tamanho, enviado_por) VALUES (?, ?, 'nf', ?, ?, ?, ?, ?, ?)",
                      (ano, did, "DANFE (PDF original)", a.filename, caminho, pags, len(dados_b), prof["id"]))
@@ -1350,6 +1446,8 @@ def _pc_bloco_certidoes(conn, d, ano) -> str:
         else:
             cls, st = "ruim", "❌ irregular"
         det = ""
+        if cert and sit == "ok":
+            st += f' · ♻️ já está no sistema (enviada em {_pc_br(str(cert["enviado_em"] or "")[:10])}) — não precisa enviar de novo'
         if cert:
             val = (f"válida de {_pc_br(cert['validade_ini'])} a {_pc_br(cert['validade_fim'])}" if cert["validade_fim"] else
                    (f"emitida em {_pc_br(cert['emissao'])}" if cert["emissao"] else ""))
@@ -1359,6 +1457,10 @@ def _pc_bloco_certidoes(conn, d, ano) -> str:
           <div style="font-size:12.5px; margin:2px 0 4px;">{st}</div>{det}
           <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:6px;">
             <button type="button" class="btn pc-mini" onclick="pcAbrirSite('{info['url']}', '{cnpj}', this)">🌐 Abrir site (CNPJ copiado)</button></div></div>"""
+    tudo_ok = all(_pc_certidao_para(conn, cnpj, t, data_ref)[1] == "ok" for t in PC_CERTIDOES)
+    if tudo_ok:
+        cards = ('<div class="pc-ok" style="grid-column:1/-1; font-size:13.5px; font-weight:700;">♻️ As 4 certidões deste fornecedor já estão no sistema e valem para esta nota — '
+                 f'não é preciso subir de novo (regra: válidas na data ou emitidas até {PC_CERT_DIAS} dias da data do pagamento).</div>') + cards
     return f"""<div class="pc-grid" style="grid-template-columns:repeat(auto-fill,minmax(250px,1fr));">{cards}</div>
       <form method="post" action="/prestacao-contas/certidoes?ano={ano}&volta={d['id']}" enctype="multipart/form-data"
             style="margin-top:10px; border:2px dashed #93c5fd; border-radius:8px; padding:10px 12px; display:flex; flex-wrap:wrap; gap:8px; align-items:center;">
@@ -1408,6 +1510,16 @@ document.addEventListener('input', function(ev) {
 });
 document.addEventListener('change', function(ev) { if (ev.target.closest && ev.target.closest('#pc-itens')) pcRecalc(); });
 window.addEventListener('load', pcRecalc);
+/* ao digitar/colar um CNPJ, busca o nome no cadastro de fornecedores da escola (se o campo do nome estiver vazio) */
+var PC_PARES = {fornecedor_cnpj: 'fornecedor_nome', prop_b_cnpj: 'prop_b_nome', prop_c_cnpj: 'prop_c_nome'};
+document.addEventListener('change', function(ev) {
+  var alvo = PC_PARES[ev.target.name]; if (!alvo) return;
+  var dig = ev.target.value.replace(/\\D/g, ''); if (dig.length !== 14 && dig.length !== 11) return;
+  fetch('/prestacao-contas/fornecedor/' + dig).then(function(r) { return r.ok ? r.json() : null; }).then(function(f) {
+    var campo = document.querySelector('[name=' + alvo + ']'); if (!f || !f.razao_social || !campo) return;
+    if (!campo.value.trim()) { campo.value = f.razao_social; campo.style.background = '#ecfdf5'; campo.title = 'Preenchido pelo cadastro de fornecedores'; }
+  });
+});
 </script>"""
 
 
@@ -1467,6 +1579,11 @@ def pc_despesa_tela(request: Request, did: int):
         ok = "✅" if lst else ("➖" if slot in ("justificativa", "tombamento", "outro") else "⏳")
         if slot == "nf" and not any((a["rotulo"] or "").startswith("Nota fiscal assinada") for a in lst):
             ok = "⏳"
+        if _pc_tem_justificativa(d):
+            if slot in ("orc_a", "orc_b", "orc_c") and not lst:
+                ok, rotulo = "➖", rotulo + " — dispensado (há justificativa)"
+            if slot == "justificativa" and not lst:
+                ok = "⏳"
         return (f'<div class="pc-slot"><div class="rot">{ok} {html.escape(rotulo)}{itens_a}</div>'
                 f'<form method="post" action="/prestacao-contas/despesas/{did}/arquivo" enctype="multipart/form-data"><input type="hidden" name="slot" value="{slot}">'
                 f'<input type="file" name="arquivo" accept=".pdf,.jpg,.jpeg,.png" required><button class="btn pc-mini">Enviar</button></form>{forms_del}</div>')
@@ -1582,6 +1699,16 @@ async def pc_despesa_salvar(request: Request, did: int):
                   _pc_fmt_cnpj(g("prop_b_cnpj")), _pc_num(g("prop_b_valor")) if g("prop_b_valor") else None, g("prop_c_nome")[:150].upper(),
                   _pc_fmt_cnpj(g("prop_c_cnpj")), _pc_num(g("prop_c_valor")) if g("prop_c_valor") else None, str(form.get("obs") or "")[:2000],
                   g("just_motivo")[:30] or None, str(form.get("just_texto") or "").strip()[:5000] or None, _pc_data_iso(g("just_data")) or None, did))
+    nome_f = g("fornecedor_nome")
+    if not nome_f:  # nome em branco: busca no cadastro pelo CNPJ
+        f_cad = _pc_fornecedor(conn, g("fornecedor_cnpj"))
+        if f_cad and f_cad["razao_social"]:
+            conn.execute("UPDATE pc_despesa SET fornecedor_nome = ? WHERE id = ?", (f_cad["razao_social"], did))
+    for cnpj_k, nome_k in (("fornecedor_cnpj", "fornecedor_nome"), ("prop_b_cnpj", "prop_b_nome"), ("prop_c_cnpj", "prop_c_nome")):
+        if g(nome_k):
+            _pc_fornecedor_salvar(conn, g(cnpj_k), razao_social=g(nome_k))
+        elif _pc_fornecedor(conn, g(cnpj_k)) and nome_k != "fornecedor_nome":
+            conn.execute(f"UPDATE pc_despesa SET {nome_k} = ? WHERE id = ?", (_pc_fornecedor(conn, g(cnpj_k))["razao_social"], did))
     # itens
     ids, descs, qtds = form.getlist("item_id"), form.getlist("item_descricao"), form.getlist("item_qtd")
     vus, vts, nats = form.getlist("item_vunit"), form.getlist("item_vtotal"), form.getlist("item_natureza")
@@ -1732,6 +1859,12 @@ async def pc_certidoes_enviar(request: Request):
                 os.remove(caminho)
                 problemas.append(f"{a.filename}: é do CNPJ {_pc_fmt_cnpj(cn)}, não do fornecedor {_pc_fmt_cnpj(cnpj_esp)}.")
                 continue
+        if info["tipo"] == "cnpj":
+            _pc_fornecedor_salvar(conn, cn, origem="cartao_cnpj", sobrescrever=True, situacao=info["situacao"], **_pc_parse_cartao_cnpj(t1 or t2))
+        else:
+            mn = re.search(r"(?:Nome|Razão Social|Razao Social)\s*:\s*(.+)", t1 or t2 or "")
+            if mn:
+                _pc_fornecedor_salvar(conn, cn, origem="certidao", razao_social=re.sub(r"\(MATRIZ E FILIAIS\)", "", mn.group(1)).strip())
         conn.execute("""INSERT INTO pc_certidao (cnpj, tipo, numero, emissao, validade_ini, validade_fim, situacao, resultado, nome_original, caminho, paginas, texto, enviado_por)
                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                      (cn, info["tipo"], info["numero"], info["emissao"] or None, info["validade_ini"] or None, info["validade_fim"] or None,
@@ -1740,6 +1873,64 @@ async def pc_certidoes_enviar(request: Request):
     conn.commit()
     conn.close()
     return _pc_redir(url, ("Certidões recebidas: " + "; ".join(ok)) if ok else "", " · ".join(problemas))
+
+
+@router.get("/prestacao-contas/fornecedor/{cnpj}")
+def pc_fornecedor_json(request: Request, cnpj: str):
+    prof = _ctx["get_prof"](request)
+    if not _pode_prestacao(prof):
+        return JSONResponse({}, status_code=403)
+    conn = _pc_db()
+    f = _pc_fornecedor(conn, cnpj)
+    conn.close()
+    if not f:
+        return JSONResponse({}, status_code=404)
+    return JSONResponse({k: f[k] for k in ["cnpj"] + PC_FORN_CAMPOS})
+
+
+@router.get("/prestacao-contas/fornecedores", response_class=HTMLResponse)
+def pc_fornecedores(request: Request):
+    """Banco de fornecedores da escola (montado sozinho a partir das notas, orçamentos e certidões)."""
+    prof = _ctx["get_prof"](request)
+    if not _pode_prestacao(prof):
+        return RedirectResponse("/", status_code=303)
+    ano = _pc_ano(request)
+    q = _pc_sem_acento(request.query_params.get("q") or "").lower().strip()
+    conn = _pc_db()
+    fornecedores = conn.execute("SELECT * FROM pc_fornecedor ORDER BY razao_social").fetchall()
+    compras = {}
+    for r in conn.execute("SELECT fornecedor_cnpj, COUNT(*) n, SUM(valor_total) t, MAX(doc_data) u FROM pc_despesa GROUP BY fornecedor_cnpj"):
+        compras[_pc_dig(r["fornecedor_cnpj"])] = r
+    hoje = date.today().isoformat()
+    linhas = ""
+    total = 0
+    for f in fornecedores:
+        alvo = _pc_sem_acento(" ".join(str(f[k] or "") for k in ("cnpj", "razao_social", "nome_fantasia", "municipio"))).lower()
+        if q and q not in alvo and q not in _pc_dig(alvo):
+            continue
+        total += 1
+        c = compras.get(f["cnpj"])
+        certs = ""
+        for t, info in PC_CERTIDOES.items():
+            _, sit = _pc_certidao_para(conn, f["cnpj"], t, hoje)
+            certs += f'<span title="{info["curto"]}" style="margin-right:3px;">{"✅" if sit == "ok" else ("⏳" if sit == "falta" else "⚠️")}</span>'
+        linhas += f"""<tr><td style="white-space:nowrap;">{_pc_fmt_cnpj(f['cnpj'])}</td>
+          <td><strong>{html.escape(f['razao_social'] or '—')}</strong>{f"<div style='font-size:11.5px; color:var(--text-muted);'>{html.escape(f['nome_fantasia'])}</div>" if f['nome_fantasia'] else ""}</td>
+          <td style="font-size:12px;">{html.escape(" · ".join(x for x in [f['endereco'], f['bairro'], (f['municipio'] or '') + ("/" + f['uf'] if f['uf'] else "")] if x and x.strip("/")))}</td>
+          <td style="font-size:12px;">{html.escape(" · ".join(x for x in [f['telefone'], f['email']] if x))}</td>
+          <td style="text-align:center;">{c['n'] if c else 0}</td><td style="text-align:right; white-space:nowrap;">{("R$ " + _pc_moeda(c['t'])) if c else "—"}</td>
+          <td style="white-space:nowrap;">{_pc_br(c['u']) if c else "—"}</td><td style="white-space:nowrap;">{certs}</td></tr>"""
+    conn.close()
+    content = _pc_nav(ano, "fornecedores") + f"""
+      <form class="pc-card" style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;"><input type="hidden" name="ano" value="{ano}">
+        <input name="q" value="{html.escape(request.query_params.get('q') or '', quote=True)}" placeholder="Buscar por nome, CNPJ ou cidade" class="pc-in" style="max-width:360px; margin:0;">
+        <button class="btn pc-mini">🔎 Buscar</button>
+        <span style="font-size:12.5px; color:var(--text-muted);">{total} fornecedor(es). O cadastro se monta sozinho com as notas, os orçamentos (proponentes B e C) e as certidões —
+        o Cartão CNPJ traz endereço, telefone e e-mail. Certidões de hoje: ✅ válida · ⚠️ vencida · ⏳ nunca enviada.</span></form>
+      <div class="pc-card" style="padding:0; overflow-x:auto;"><table class="pc-tab"><thead><tr><th>CNPJ</th><th>Razão social</th><th>Endereço</th><th>Contato</th>
+        <th>Notas</th><th style="text-align:right;">Total comprado</th><th>Última compra</th><th>Certidões</th></tr></thead>
+        <tbody>{linhas or '<tr><td colspan="8" style="padding:18px; text-align:center; color:var(--text-muted);">Nenhum fornecedor ainda.</td></tr>'}</tbody></table></div>"""
+    return HTMLResponse(_ctx["render_page"]("Prestação de Contas", content, active="prestacao-contas"))
 
 
 @router.get("/prestacao-contas/certidao/{cid}/ver")
