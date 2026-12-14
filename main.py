@@ -16596,6 +16596,83 @@ def _boletim_abono_html(ab, faltas_total):
             f'{por_tri}</div>')
 
 
+BOLETIM_FINAL_APROVADO = ("aprovado", "aprovado_rf", "aprovado_conselho", "aprovado_dep")
+
+
+def _boletim_final_html(rfa, nome, ano):
+    """Peças do boletim de Resultado Final (3º trimestre — 14/12/2026): selo do resultado, quadro da recuperação,
+    cartão no lugar do estado emocional e a mensagem para o(a) estudante e a família, conforme a proficiência do ano.
+    Proficiência: nível SAEB (N1–N4) da média anual de cada disciplina numérica.
+      • maioria (mais da metade) em Adequado + Avançado → parabéns, entre os melhores da escola, parabéns à família;
+      • ao menos 1/4 das disciplinas em Adequado/Avançado (mistura Básico + Adequado) → elogio, “tem tudo para brilhar” com mais apoio da família;
+      • o resto (predominância do Básico) → apesar da aprovação, mais dedicação e maior apoio familiar."""
+    if not rfa:
+        return None
+    res = rfa["resultado"]
+    primeiro = html.escape((nome or "").split()[0].title() if nome else "Estudante")
+    prox = ano + 1
+    if res in BOLETIM_FINAL_APROVADO:
+        rot, cor, fundo = ("✅ APROVADO(A)" + (" COM DEPENDÊNCIA" if res == "aprovado_dep" else ""), "#15803d", "#dcfce7")
+    elif res == "recuperacao":
+        rot, cor, fundo = ("📝 EM RECUPERAÇÃO FINAL", "#b45309", "#fef3c7")
+    elif res == "conselho":
+        rot, cor, fundo = ("⚖️ AGUARDANDO O CONSELHO DE CLASSE", "#7c3aed", "#ede9fe")
+    elif res == "retido":
+        rot, cor, fundo = ("❌ RETIDO(A)", "#b91c1c", "#fee2e2")
+    elif res == "incompleto":
+        rot, cor, fundo = ("⏳ RESULTADO EM APURAÇÃO", "#475569", "#f1f5f9")
+    else:
+        rot, cor, fundo = (RF_RESULTADOS.get(res, (res, "#475569", "#f1f5f9"))[0].upper(), "#475569", "#f1f5f9")
+    selo = f'<span style="display:inline-block; background:{fundo}; color:{cor}; border:1px solid {cor}; border-radius:5px; padding:2px 10px; font-weight:800; font-size:13px;">{rot}</span>'
+    card = f"""<div style="flex:1; text-align:center; padding:8px; background:{fundo}; border:1px solid {cor}; border-radius:6px;">
+                    <div style="font-size:14px; font-weight:800; color:{cor}; line-height:1.25;">{rot}</div>
+                    <div style="font-size:10px; color:#555; margin-top:2px;">Resultado final {ano}</div>
+                </div>"""
+    recuperacao = ""
+    mensagem = ""
+    if res == "recuperacao":
+        pend = [d for d in rfa["discs"] if d["sit"] == "rf_pendente"]
+        linhas = "".join(f'<tr><td style="padding:3px 8px;">{COC_NOME_COMPLETO.get(d["disc"], d["disc"])}</td>'
+                         f'<td style="padding:3px 8px; text-align:center;">{_rf_fmt(d["ma_original"])}</td>'
+                         f'<td style="padding:3px 8px; text-align:center; font-weight:800;">{_rf_fmt(d["precisa"])}</td></tr>' for d in pend)
+        recuperacao = f"""
+            <div style="background:#fef3c7; border:1px solid #d97706; border-radius:6px; padding:6px 10px; margin-bottom:8px; font-size:11px;">
+                <strong style="color:#b45309;">📝 Recuperação Final</strong> — a Prova Final vale 10,0. Para chegar à média 5,0, {primeiro} precisa tirar na prova:
+                <table style="border-collapse:collapse; margin-top:4px; font-size:11px;"><thead><tr style="background:#fde68a;">
+                  <th style="padding:3px 8px; text-align:left;">Disciplina</th><th style="padding:3px 8px;">Média anual</th><th style="padding:3px 8px;">Nota necessária</th></tr></thead>
+                  <tbody>{linhas}</tbody></table>
+            </div>"""
+        mensagem = (f"{primeiro} está em <strong>Recuperação Final</strong> em {len(pend)} disciplina(s). Ainda dá tempo de garantir a aprovação: "
+                    f"contamos com a dedicação nos estudos destes dias e com o incentivo e acompanhamento da família.")
+        estilo = ("#fffbeb", "#d97706", "📚")
+    elif res in BOLETIM_FINAL_APROVADO:
+        niveis = [_boletim_saeb_nivel(d["ma_original"])["key"] for d in rfa["discs"] if d.get("ma_original") is not None]
+        n = len(niveis) or 1
+        altos = sum(1 for k in niveis if k in ("n3", "n4"))
+        if altos / n > 0.5:
+            mensagem = (f"<strong>Parabéns, {primeiro}!</strong> Seu desempenho em {ano} coloca você entre os <strong>melhores estudantes da "
+                        f"E.M. Walmir de Freitas Monteiro</strong>: a maioria das suas disciplinas ficou nos níveis <strong>Adequado e Avançado</strong>. "
+                        f"Parabenizamos também a sua <strong>família</strong> pelo trabalho e pelo acompanhamento ao longo de todo o ano letivo. "
+                        f"Continue assim em {prox}!")
+            estilo = ("#eef2ff", "#6366f1", "🏆")
+        elif altos / n >= 0.25:
+            mensagem = (f"<strong>Muito bem, {primeiro}!</strong> Você foi aprovado(a) com disciplinas nos níveis <strong>Básico e Adequado</strong> "
+                        f"e mostrou que pode ir longe. Você tem tudo para <strong>brilhar no ano letivo de {prox}</strong> — com um pouco mais de "
+                        f"apoio da família, o próximo ano pode ser ainda melhor!")
+            estilo = ("#f0fdf4", "#16a34a", "🌟")
+        else:
+            mensagem = (f"<strong>{primeiro}, você foi aprovado(a)!</strong> Apesar da aprovação, seu nível de proficiência no ano ficou "
+                        f"<strong>Básico</strong> na maioria das disciplinas. Esperamos que em {prox} você se dedique ainda mais, para um "
+                        f"<strong>melhor aproveitamento</strong>, e contamos com um <strong>maior apoio e acompanhamento da família</strong> nos estudos.")
+            estilo = ("#fff7ed", "#ea580c", "💪")
+    if mensagem:
+        mensagem = f"""
+            <div style="background:{estilo[0]}; border:1.5px solid {estilo[1]}; border-radius:8px; padding:9px 12px; margin-bottom:10px; font-size:12px; line-height:1.5; display:flex; gap:10px; align-items:flex-start;">
+                <div style="font-size:24px; line-height:1;">{estilo[2]}</div><div>{mensagem}</div>
+            </div>"""
+    return {"selo": selo, "card": card, "recuperacao": recuperacao, "mensagem": mensagem}
+
+
 @app.get("/boletim/boletim-individual/gerar", response_class=HTMLResponse)
 def gerar_boletim_individual(ano: int, turma_id: str, aluno_id: Optional[str] = None):
     # Liberado pra todos os docentes (antes só admin/gestão) — 25/08/2026
@@ -16632,6 +16709,9 @@ def gerar_boletim_individual(ano: int, turma_id: str, aluno_id: Optional[str] = 
         for r in faltas_disc_rows:
             _dn = _boletim_normalizar_disciplina(r["disc"])
             faltas_disc_por_aluno.setdefault(r["aluno_id"], {})[_dn] = faltas_disc_por_aluno.get(r["aluno_id"], {}).get(_dn, 0) + (r["total"] or 0)
+    # Boletim do 3º trimestre = boletim de RESULTADO FINAL (14/12/2026): aprovado / recuperação + mensagem pela proficiência do ano.
+    modo_final = any(3 in trims for e in dados_turma_completo for trims in e["notas"].values())
+    rf_bol = {a["id"]: a for a in _rf_calcular_turma(conn, ano, turma_id, incluir_saidas=True)["alunos"]} if modo_final else {}
     conn.close()
 
     # Médias da turma e ranking de faltas usam sempre a turma INTEIRA, mesmo que a página
@@ -16764,6 +16844,19 @@ def gerar_boletim_individual(ano: int, turma_id: str, aluno_id: Optional[str] = 
 
         media_geral_str = _rf_fmt(e["media_geral"]) if e["media_geral"] is not None else "—"
 
+        bloco_final = _boletim_final_html(rf_bol.get(e["id"]), e["nome"], ano) if modo_final else None
+        if bloco_final:
+            situacao_html = bloco_final["selo"]
+            alerta_repetente_html = bloco_final["recuperacao"]
+            card_terceiro = bloco_final["card"]
+            mensagem_final_html = bloco_final["mensagem"]
+        else:
+            card_terceiro = f"""<div style="flex:1; text-align:center; padding:8px; background:#f5f5f5; border-radius:6px;">
+                    <div style="font-size:18px;">{emoji}</div>
+                    <div style="font-size:10px; color:#555;">Estado emocional · {label_emo}</div>
+                </div>"""
+            mensagem_final_html = ""
+
         quebra = "page-break-after: always;" if i < len(dados_turma) - 1 else ""
         paginas_html += f"""
         <div style="{quebra} padding:14px 20px; font-family: Helvetica, Arial, sans-serif; max-width:760px; margin:0 auto; font-size:12px;">
@@ -16774,14 +16867,14 @@ def gerar_boletim_individual(ano: int, turma_id: str, aluno_id: Optional[str] = 
                     <div style="font-size:11px; color:#555;">Volta Redonda — RJ</div>
                 </div>
             </div>
-            <h2 style="text-align:center; margin:8px 0 2px 0; font-size:16px;">BOLETIM INDIVIDUAL</h2>
+            <h2 style="text-align:center; margin:8px 0 2px 0; font-size:16px;">BOLETIM INDIVIDUAL{" — RESULTADO FINAL" if modo_final else ""}</h2>
             <div style="text-align:center; font-size:12px; color:#555; margin-bottom:10px;">{periodo_label}</div>
 
             <table style="width:100%; margin-bottom:6px; font-size:12px;">
                 <tr><td style="width:80px; color:#555;">Nome</td><td style="font-weight:700;">{e["nome"]}</td></tr>
                 <tr><td style="color:#555;">Turma</td><td>{turma["nome"]}</td></tr>
             </table>
-            <div style="margin-bottom:10px; font-size:12px;"><strong>Situação Geral:</strong> {situacao_html}</div>
+            <div style="margin-bottom:10px; font-size:12px;"><strong>{"Resultado Final:" if modo_final else "Situação Geral:"}</strong> {situacao_html}</div>
 
             {alerta_repetente_html}
 
@@ -16810,11 +16903,9 @@ def gerar_boletim_individual(ano: int, turma_id: str, aluno_id: Optional[str] = 
                     <div style="font-size:10px; color:#555;">Total de faltas · {ranking_str}</div>
                     {_boletim_abono_html(abonos_bol.get(e["id"]), faltas_total)}
                 </div>
-                <div style="flex:1; text-align:center; padding:8px; background:#f5f5f5; border-radius:6px;">
-                    <div style="font-size:18px;">{emoji}</div>
-                    <div style="font-size:10px; color:#555;">Estado emocional · {label_emo}</div>
-                </div>
+                {card_terceiro}
             </div>
+            {mensagem_final_html}
 
             <h3 style="font-size:11px; text-transform:uppercase; letter-spacing:0.5px; color:#555; border-bottom:1px solid #ddd; padding-bottom:3px; margin:8px 0 4px 0;">📏 Escala SAEB</h3>
             <table style="width:100%; border-collapse:collapse; font-size:9px; margin-bottom:6px;">
