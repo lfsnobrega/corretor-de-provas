@@ -4239,4 +4239,15311 @@ MESES_NOMES_PT = ["", "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho"
 
 def _cont_form_html(conn, prof, r=None) -> str:
     gestao = _cont_gestao(prof)
-    opt = lambd
+    opt = lambda d, atual: "".join(f'<option value="{k}"{" selected" if k == atual else ""}>{html.escape(v)}</option>' for k, v in d.items())
+    v = lambda k: html.escape(str(r[k] or "")) if r else ""
+    bloco_srv = ""
+    if gestao:
+        profs = conn.execute("SELECT id, nome FROM professores ORDER BY nome").fetchall()
+        sel = r["professor_id"] if r else prof["id"]
+        bloco_srv = ('<label>Servidor<select name="professor_id" required>' + "".join(
+            f'<option value="{p["id"]}"{" selected" if p["id"] == sel else ""}>{html.escape(p["nome"])}</option>' for p in profs) + '</select></label>')
+    turnos = '<option value="">— não se aplica —</option>' + "".join(
+        f'<option value="{t}"{" selected" if r and r["turno"] == t else ""}>{t}</option>' for t in CONT_TURNOS)
+    bloco_gestao = ""
+    if gestao and r:
+        bloco_gestao = f"""
+        <fieldset style="margin-top:14px;"><legend>Parecer da gestão</legend>
+            <label>Situação<select name="status">{"".join(f'<option value="{k}"{" selected" if k == r["status"] else ""}>{html.escape(t[0])}</option>' for k, t in CONT_STATUS.items())}</select></label>
+            <label>Parecer / providência tomada<textarea name="parecer_gestao" rows="3" placeholder="Ex.: Corrigido no ponto em 05/11 pela Secretaria de Educação">{v("parecer_gestao")}</textarea></label>
+        </fieldset>"""
+    return f"""
+        {bloco_srv}
+        <div style="display:flex;flex-wrap:wrap;gap:14px;">
+            <label style="flex:1 1 180px;">Data da ocorrência (início)<input type="date" name="data_inicio" required value="{v("data_inicio")}"></label>
+            <label style="flex:1 1 180px;">Data final (se foram vários dias)<input type="date" name="data_fim" value="{v("data_fim") if r and r["data_fim"] != r["data_inicio"] else ""}"></label>
+            <label style="flex:1 1 180px;">Turno<select name="turno">{turnos}</select></label>
+        </div>
+        <label>O que ocorreu de indevido no ponto
+            <select name="problema" required>{opt(CONT_PROBLEMAS, r["problema"] if r else None)}</select></label>
+        <div style="display:flex;flex-wrap:wrap;gap:14px;">
+            <label style="flex:2 1 280px;">Tipo de desconto aplicado
+                <select name="desconto" required>{opt(CONT_DESCONTOS, r["desconto"] if r else None)}</select></label>
+            <label style="flex:1 1 180px;">Horas descontadas (se for o caso)
+                <input type="text" name="horas_desconto" value="{v("horas_desconto")}" placeholder="Ex.: 2h30"></label>
+        </div>
+        <label>Justificativa
+            <textarea name="justificativa" rows="5" required placeholder="Explique o que aconteceu: onde estava, quem pode confirmar, por que o registro do ponto está errado...">{v("justificativa")}</textarea></label>
+        <label>Documento de apoio (print do ponto, declaração, atestado etc.) — opcional
+            <input type="file" name="arquivo" accept=".pdf,.jpg,.jpeg,.png">
+            <small style="color:var(--text-muted);">📷 Imagens são reduzidas automaticamente para até 300 KB.{" Já existe documento; enviar outro substitui o link." if (r and r["arquivo_drive_link"]) else ""}</small></label>
+        {bloco_gestao}"""
+
+
+@app.get("/administrativo/contingencia", response_class=HTMLResponse)
+def cont_listar(request: Request, mes: Optional[str] = None, ano: Optional[str] = None, servidor: Optional[str] = None,
+                status: Optional[str] = None, problema: Optional[str] = None, desconto: Optional[str] = None):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    gestao = _cont_gestao(prof)
+    mes_i, ano_i = _cont_filtros_parse(mes, ano)
+    conn = get_db()
+    rows = _cont_consultar(conn, prof, mes_i or None, ano_i, servidor, status, problema, desconto)
+    conn.close()
+    cont = {k: 0 for k in CONT_STATUS}
+    linhas = ""
+    for r in rows:
+        cont[r["status"]] = cont.get(r["status"], 0) + 1
+        txt, cor = CONT_STATUS.get(r["status"], (r["status"], "#6b7280"))
+        pode = gestao or r["status"] == "pendente"
+        acoes = ""
+        if pode:
+            acoes = (f'<a href="/administrativo/contingencia/{r["id"]}/editar" class="btn" style="padding:3px 8px;font-size:11px;">✏️</a> '
+                     f'<form method="post" action="/administrativo/contingencia/{r["id"]}/excluir" style="display:inline;" onsubmit="return confirm(\'Excluir este registro? Não dá pra desfazer.\');">'
+                     '<button class="btn" style="padding:3px 8px;font-size:11px;color:var(--red);border-color:var(--red);">🗑️</button></form>')
+        doc = f'<a href="{html.escape(r["arquivo_drive_link"])}" target="_blank">📎 Ver</a>' if r["arquivo_drive_link"] else '<span style="color:var(--text-muted);">—</span>'
+        desc_txt = html.escape(CONT_DESCONTOS.get(r["desconto"], r["desconto"])) + (f'<br><small>{html.escape(r["horas_desconto"])}</small>' if r["horas_desconto"] else "")
+        parecer = f'<br><small style="color:var(--text-muted);">Gestão: {html.escape(r["parecer_gestao"])}</small>' if r["parecer_gestao"] else ""
+        col_srv = f'<td style="padding:8px;"><strong>{html.escape(r["prof_nome"])}</strong><br><small style="color:var(--text-muted);">Mat. {html.escape(str(r["prof_matricula"] or "—"))}</small></td>' if gestao else ""
+        linhas += f"""<tr>{col_srv}
+            <td style="padding:8px;white-space:nowrap;">{_cont_periodo(r)}<br><small style="color:var(--text-muted);">{_cont_dias(r)} dia(s){" · " + html.escape(r["turno"]) if r["turno"] else ""}</small></td>
+            <td style="padding:8px;">{html.escape(CONT_PROBLEMAS.get(r["problema"], r["problema"]))}</td>
+            <td style="padding:8px;">{desc_txt}</td>
+            <td style="padding:8px;max-width:340px;font-size:12px;">{html.escape(r["justificativa"])}{parecer}</td>
+            <td style="padding:8px;"><span style="color:{cor};font-weight:600;">{txt}</span></td>
+            <td style="padding:8px;">{doc}</td><td style="padding:8px;white-space:nowrap;">{acoes}</td></tr>"""
+    if not linhas:
+        linhas = f'<tr><td colspan="{8 if gestao else 7}" style="padding:16px;text-align:center;color:var(--text-muted);">Nenhum registro encontrado com esses filtros.</td></tr>'
+    opts_mes = '<option value="0">Ano todo</option>' + "".join(f'<option value="{i}"{" selected" if i == mes_i else ""}>{MESES_NOMES_PT[i]}</option>' for i in range(1, 13))
+    opts_st = '<option value="">Todas as situações</option>' + "".join(f'<option value="{k}"{" selected" if k == status else ""}>{html.escape(t[0])}</option>' for k, t in CONT_STATUS.items())
+    opts_pr = '<option value="">Todos os problemas</option>' + "".join(f'<option value="{k}"{" selected" if k == problema else ""}>{html.escape(v)}</option>' for k, v in CONT_PROBLEMAS.items())
+    opts_de = '<option value="">Todos os descontos</option>' + "".join(f'<option value="{k}"{" selected" if k == desconto else ""}>{html.escape(v)}</option>' for k, v in CONT_DESCONTOS.items())
+    qs = urllib.parse.urlencode({"mes": mes_i, "ano": ano_i, "servidor": servidor or "", "status": status or "", "problema": problema or "", "desconto": desconto or ""})
+    campo_srv = f'<label style="margin:0;flex:1 1 180px;">Servidor<input type="text" name="servidor" value="{html.escape(servidor or "")}" placeholder="parte do nome"></label>' if gestao else ""
+    th_srv = '<th style="padding:8px;text-align:left;">Servidor</th>' if gestao else ""
+    resumo = " · ".join(f'{CONT_STATUS[k][0]}: <strong>{v}</strong>' for k, v in cont.items() if v) or "sem registros"
+    content = f"""
+        <div class="page-header"><h1>🛟 Contingência do Ponto</h1>
+        <p class="subtitle">Registre aqui o que ocorreu de indevido no ponto eletrônico — a justificativa e o desconto sofrido. {"Você enxerga os registros de todos os servidores." if gestao else "Você vê apenas os seus registros."}</p></div>
+        <div class="page-actions" style="margin-bottom:12px;display:flex;gap:8px;flex-wrap:wrap;">
+            <a href="/administrativo/contingencia/novo" class="btn btn-primary">+ Novo registro</a>
+            <a href="/administrativo/contingencia/excel?{qs}" class="btn">📥 Baixar planilha (Excel)</a>
+            <a href="/administrativo/contingencia/relatorio?{qs}" class="btn" target="_blank">🖨️ Relatório para impressão</a></div>
+        <form method="get" style="display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;background:var(--bg-subtle);padding:10px 14px;border-radius:8px;margin-bottom:12px;">
+            <label style="margin:0;flex:1 1 130px;">Mês<select name="mes">{opts_mes}</select></label>
+            <label style="margin:0;flex:0 1 100px;">Ano<input type="number" name="ano" value="{ano_i}" min="2024" max="2035"></label>
+            {campo_srv}
+            <label style="margin:0;flex:1 1 170px;">Situação<select name="status">{opts_st}</select></label>
+            <label style="margin:0;flex:1 1 220px;">Problema<select name="problema">{opts_pr}</select></label>
+            <label style="margin:0;flex:1 1 220px;">Desconto<select name="desconto">{opts_de}</select></label>
+            <button class="btn">Filtrar</button></form>
+        <p style="font-size:13px;color:var(--text-muted);">{len(rows)} registro(s) · {resumo}</p>
+        <div style="overflow-x:auto;"><table style="width:100%;border-collapse:collapse;font-size:13px;">
+            <thead><tr style="background:var(--bg-subtle);">{th_srv}<th style="padding:8px;text-align:left;">Período</th><th style="padding:8px;text-align:left;">O que ocorreu</th>
+                <th style="padding:8px;text-align:left;">Desconto</th><th style="padding:8px;text-align:left;">Justificativa</th><th style="padding:8px;text-align:left;">Situação</th>
+                <th style="padding:8px;">Doc.</th><th style="padding:8px;"></th></tr></thead>
+            <tbody>{linhas}</tbody></table></div>"""
+    return HTMLResponse(render_page("Contingência do Ponto", content, active="administrativo-contingencia"))
+
+
+@app.get("/administrativo/contingencia/novo", response_class=HTMLResponse)
+def cont_form_novo(request: Request):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    conn = get_db()
+    corpo = _cont_form_html(conn, prof)
+    conn.close()
+    content = f"""
+        <div class="page-header"><h1>🛟 Novo registro — Contingência do Ponto</h1>
+        <p class="subtitle">Descreva a ocorrência indevida no ponto. A gestão vai analisar e dar o retorno aqui mesmo.</p></div>
+        <form action="/administrativo/contingencia/novo" method="post" enctype="multipart/form-data">
+            {corpo}
+            <div class="page-actions"><button type="submit" class="btn btn-primary">Enviar registro</button>
+            <a href="/administrativo/contingencia" class="btn">Cancelar</a></div></form>"""
+    return HTMLResponse(render_page("Novo registro de contingência", content, active="administrativo-contingencia"))
+
+
+def _cont_validar(data_inicio, data_fim, problema, desconto):
+    try:
+        di = date.fromisoformat(data_inicio)
+        df = date.fromisoformat(data_fim) if (data_fim or "").strip() else di
+    except ValueError:
+        return None, None, "Data inválida."
+    if df < di:
+        return None, None, "A data final não pode ser anterior à data inicial."
+    if problema not in CONT_PROBLEMAS or desconto not in CONT_DESCONTOS:
+        return None, None, "Escolha o problema e o tipo de desconto."
+    return di.isoformat(), df.isoformat(), ""
+
+
+def _cont_erro(msg, voltar):
+    return HTMLResponse(render_page("Erro", f'<div class="page-header"><h1>Não foi possível salvar</h1></div><p>{html.escape(msg)}</p><a href="{voltar}" class="btn">Voltar</a>', active="administrativo-contingencia"))
+
+
+@app.post("/administrativo/contingencia/novo", response_class=HTMLResponse)
+async def cont_criar(request: Request, data_inicio: str = Form(...), data_fim: str = Form(""), turno: str = Form(""),
+                     problema: str = Form(...), desconto: str = Form(...), horas_desconto: str = Form(""),
+                     justificativa: str = Form(...), professor_id: str = Form(""), arquivo: Optional[UploadFile] = File(None)):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    di, df, erro = _cont_validar(data_inicio, data_fim, problema, desconto)
+    if erro:
+        return _cont_erro(erro, "/administrativo/contingencia/novo")
+    alvo = int(professor_id) if (_cont_gestao(prof) and professor_id.strip().isdigit()) else prof["id"]
+    conn = get_db()
+    srv = conn.execute("SELECT nome FROM professores WHERE id=?", (alvo,)).fetchone()
+    if not srv:
+        conn.close()
+        return _cont_erro("Servidor não encontrado.", "/administrativo/contingencia/novo")
+    nome, did, link, st, aviso = await _tre_processar_arquivo(arquivo, f"{srv['nome']} - Contingência do ponto - {di}")
+    conn.execute("""INSERT INTO ponto_contingencia (professor_id, data_inicio, data_fim, turno, problema, desconto, horas_desconto,
+                    justificativa, arquivo_nome, arquivo_drive_id, arquivo_drive_link, status_upload, criado_por_professor_id)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 (alvo, di, df, turno.strip() or None, problema, desconto, horas_desconto.strip() or None,
+                  justificativa.strip(), nome, did, link, st or "sem_documento", prof["id"]))
+    conn.commit()
+    conn.close()
+    if aviso:
+        return HTMLResponse(render_page("Registro enviado", f'<div class="page-header"><h1>✅ Registro enviado</h1></div><div class="tip" style="border-color:var(--orange);">⚠️ {html.escape(aviso)}</div><div class="page-actions" style="margin-top:14px;"><a href="/administrativo/contingencia" class="btn btn-primary">Ver registros</a></div>', active="administrativo-contingencia"))
+    return RedirectResponse("/administrativo/contingencia", status_code=303)
+
+
+def _cont_pode_mexer(prof, r) -> bool:
+    return bool(r and (_cont_gestao(prof) or (r["professor_id"] == prof["id"] and r["status"] == "pendente")))
+
+
+@app.get("/administrativo/contingencia/{cid}/editar", response_class=HTMLResponse)
+def cont_form_editar(request: Request, cid: int):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    conn = get_db()
+    r = conn.execute("SELECT * FROM ponto_contingencia WHERE id=?", (cid,)).fetchone()
+    if not _cont_pode_mexer(prof, r):
+        conn.close()
+        return RedirectResponse("/administrativo/contingencia", status_code=303)
+    corpo = _cont_form_html(conn, prof, r)
+    conn.close()
+    content = f"""
+        <div class="page-header"><h1>✏️ Editar registro — Contingência do Ponto</h1></div>
+        <form action="/administrativo/contingencia/{cid}/editar" method="post" enctype="multipart/form-data">
+            {corpo}
+            <div class="page-actions"><button type="submit" class="btn btn-primary">Salvar alterações</button>
+            <a href="/administrativo/contingencia" class="btn">Cancelar</a></div></form>"""
+    return HTMLResponse(render_page("Editar contingência", content, active="administrativo-contingencia"))
+
+
+@app.post("/administrativo/contingencia/{cid}/editar", response_class=HTMLResponse)
+async def cont_salvar_edicao(request: Request, cid: int, data_inicio: str = Form(...), data_fim: str = Form(""),
+                             turno: str = Form(""), problema: str = Form(...), desconto: str = Form(...),
+                             horas_desconto: str = Form(""), justificativa: str = Form(...), professor_id: str = Form(""),
+                             status: str = Form(""), parecer_gestao: str = Form(""), arquivo: Optional[UploadFile] = File(None)):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    conn = get_db()
+    r = conn.execute("SELECT * FROM ponto_contingencia WHERE id=?", (cid,)).fetchone()
+    if not _cont_pode_mexer(prof, r):
+        conn.close()
+        return RedirectResponse("/administrativo/contingencia", status_code=303)
+    di, df, erro = _cont_validar(data_inicio, data_fim, problema, desconto)
+    if erro:
+        conn.close()
+        return _cont_erro(erro, f"/administrativo/contingencia/{cid}/editar")
+    alvo = int(professor_id) if (_cont_gestao(prof) and professor_id.strip().isdigit()) else r["professor_id"]
+    srv = conn.execute("SELECT nome FROM professores WHERE id=?", (alvo,)).fetchone()
+    nome, did, link, st, aviso = await _tre_processar_arquivo(arquivo, f"{srv['nome'] if srv else 'Servidor'} - Contingência do ponto - {di}")
+    conn.execute("""UPDATE ponto_contingencia SET professor_id=?, data_inicio=?, data_fim=?, turno=?, problema=?, desconto=?,
+                    horas_desconto=?, justificativa=?, atualizado_em=CURRENT_TIMESTAMP WHERE id=?""",
+                 (alvo, di, df, turno.strip() or None, problema, desconto, horas_desconto.strip() or None, justificativa.strip(), cid))
+    if _cont_gestao(prof):
+        conn.execute("UPDATE ponto_contingencia SET status=?, parecer_gestao=? WHERE id=?",
+                     (status if status in CONT_STATUS else r["status"], parecer_gestao.strip() or None, cid))
+    if st:
+        conn.execute("UPDATE ponto_contingencia SET arquivo_nome=?, arquivo_drive_id=?, arquivo_drive_link=?, status_upload=? WHERE id=?",
+                     (nome, did, link, st, cid))
+    conn.commit()
+    conn.close()
+    if aviso:
+        return HTMLResponse(render_page("Registro salvo", f'<div class="page-header"><h1>✅ Registro salvo</h1></div><div class="tip" style="border-color:var(--orange);">⚠️ {html.escape(aviso)}</div><div class="page-actions" style="margin-top:14px;"><a href="/administrativo/contingencia" class="btn btn-primary">Ver registros</a></div>', active="administrativo-contingencia"))
+    return RedirectResponse("/administrativo/contingencia", status_code=303)
+
+
+@app.post("/administrativo/contingencia/{cid}/excluir")
+def cont_excluir(request: Request, cid: int):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    conn = get_db()
+    r = conn.execute("SELECT * FROM ponto_contingencia WHERE id=?", (cid,)).fetchone()
+    if _cont_pode_mexer(prof, r):
+        conn.execute("DELETE FROM ponto_contingencia WHERE id=?", (cid,))
+        conn.commit()
+    conn.close()
+    return RedirectResponse("/administrativo/contingencia", status_code=303)
+
+
+@app.get("/administrativo/contingencia/excel")
+def cont_excel(request: Request, mes: Optional[str] = None, ano: Optional[str] = None, servidor: Optional[str] = None,
+               status: Optional[str] = None, problema: Optional[str] = None, desconto: Optional[str] = None):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    mes_i, ano_i = _cont_filtros_parse(mes, ano)
+    conn = get_db()
+    rows = _cont_consultar(conn, prof, mes_i or None, ano_i, servidor, status, problema, desconto)
+    conn.close()
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Contingência do ponto"
+    cab = ["Servidor", "Matrícula", "Cargo", "Data inicial", "Data final", "Dias", "Turno", "O que ocorreu", "Tipo de desconto",
+           "Horas descontadas", "Justificativa", "Situação", "Parecer da gestão", "Link do documento", "Registrado em"]
+    ws.append(cab)
+    fill = PatternFill(start_color="4B5563", end_color="4B5563", fill_type="solid")
+    for c in ws[1]:
+        c.font = Font(bold=True, color="FFFFFF"); c.fill = fill; c.alignment = Alignment(horizontal="center", wrap_text=True, vertical="center")
+    cores = {"pendente": "FEF9C3", "em_analise": "DBEAFE", "resolvido": "DCFCE7", "nao_procede": "E5E7EB"}
+    for r in rows:
+        ws.append([r["prof_nome"], r["prof_matricula"] or "", r["prof_cargo"] or "", _fmt_data_br(r["data_inicio"]), _fmt_data_br(r["data_fim"]),
+                   _cont_dias(r), r["turno"] or "", CONT_PROBLEMAS.get(r["problema"], r["problema"]),
+                   CONT_DESCONTOS.get(r["desconto"], r["desconto"]), r["horas_desconto"] or "", r["justificativa"],
+                   CONT_STATUS.get(r["status"], (r["status"],))[0], r["parecer_gestao"] or "", r["arquivo_drive_link"] or "",
+                   str(r["criado_em"] or "")[:16]])
+        ws.cell(ws.max_row, 12).fill = PatternFill(start_color=cores.get(r["status"], "FFFFFF"), end_color=cores.get(r["status"], "FFFFFF"), fill_type="solid")
+        if r["arquivo_drive_link"]:
+            c = ws.cell(ws.max_row, 14); c.hyperlink = r["arquivo_drive_link"]; c.font = Font(color="0563C1", underline="single")
+    for n, larg in enumerate([32, 11, 22, 12, 12, 6, 12, 36, 34, 12, 60, 16, 40, 40, 16], start=1):
+        ws.column_dimensions[get_column_letter(n)].width = larg
+    for row in ws.iter_rows(min_row=2):
+        for c in row:
+            c.alignment = Alignment(wrap_text=True, vertical="top")
+    ws.freeze_panes = "B2"
+    # aba de resumo
+    rs = wb.create_sheet("Resumo")
+    periodo = f"{MESES_NOMES_PT[mes_i]}/{ano_i}" if mes_i else str(ano_i)
+    rs.append([f"Contingência do ponto — {periodo}"]); rs["A1"].font = Font(bold=True, size=14)
+    rs.append([f"Total de registros: {len(rows)}"]); rs.append([])
+    for titulo, d, chave in (("Por situação", {k: v[0] for k, v in CONT_STATUS.items()}, "status"),
+                             ("Por tipo de desconto", CONT_DESCONTOS, "desconto"), ("Por problema", CONT_PROBLEMAS, "problema")):
+        rs.append([titulo]); rs.cell(rs.max_row, 1).font = Font(bold=True)
+        for k, nome in d.items():
+            n = sum(1 for r in rows if r[chave] == k)
+            if n:
+                rs.append([nome, n])
+        rs.append([])
+    rs.append(["Dias de desconto por tipo (soma dos dias dos registros)"]); rs.cell(rs.max_row, 1).font = Font(bold=True)
+    for k, nome in CONT_DESCONTOS.items():
+        n = sum(_cont_dias(r) for r in rows if r["desconto"] == k)
+        if n:
+            rs.append([nome, n])
+    rs.column_dimensions["A"].width = 60
+    buf = BytesIO(); wb.save(buf)
+    nome_arq = f"contingencia_ponto_{ano_i}{'_%02d' % mes_i if mes_i else ''}.xlsx"
+    return StreamingResponse(BytesIO(buf.getvalue()), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                             headers={"Content-Disposition": f"attachment; filename={nome_arq}"})
+
+
+@app.get("/administrativo/contingencia/relatorio", response_class=HTMLResponse)
+def cont_relatorio(request: Request, mes: Optional[str] = None, ano: Optional[str] = None, servidor: Optional[str] = None,
+                   status: Optional[str] = None, problema: Optional[str] = None, desconto: Optional[str] = None):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    mes_i, ano_i = _cont_filtros_parse(mes, ano)
+    conn = get_db()
+    rows = _cont_consultar(conn, prof, mes_i or None, ano_i, servidor, status, problema, desconto)
+    conn.close()
+    periodo = f"{MESES_NOMES_PT[mes_i]}/{ano_i}" if mes_i else str(ano_i)
+    esc = html.escape
+    por_desc = {}
+    for r in rows:
+        por_desc.setdefault(r["desconto"], [0, 0])
+        por_desc[r["desconto"]][0] += 1
+        por_desc[r["desconto"]][1] += _cont_dias(r)
+    resumo = "".join(f'<tr><td>{esc(CONT_DESCONTOS.get(k, k))}</td><td class="c">{v[0]}</td><td class="c">{v[1]}</td></tr>' for k, v in por_desc.items()) or '<tr><td colspan="3">—</td></tr>'
+    por_st = " · ".join(f'{esc(CONT_STATUS[k][0])}: <b>{sum(1 for r in rows if r["status"] == k)}</b>' for k in CONT_STATUS if any(r["status"] == k for r in rows)) or "—"
+    blocos = ""
+    for r in rows:
+        blocos += f"""<div class="reg">
+            <div class="reg-t"><b>{esc(r["prof_nome"])}</b> <span>Mat. {esc(str(r["prof_matricula"] or "—"))}{(" · " + esc(r["prof_cargo"])) if r["prof_cargo"] else ""}</span>
+              <span class="st">{esc(CONT_STATUS.get(r["status"], (r["status"],))[0])}</span></div>
+            <table class="kv">
+              <tr><td>Período</td><td>{_cont_periodo(r)} ({_cont_dias(r)} dia(s){(" · " + esc(r["turno"])) if r["turno"] else ""})</td></tr>
+              <tr><td>O que ocorreu</td><td>{esc(CONT_PROBLEMAS.get(r["problema"], r["problema"]))}</td></tr>
+              <tr><td>Desconto aplicado</td><td>{esc(CONT_DESCONTOS.get(r["desconto"], r["desconto"]))}{(" — " + esc(r["horas_desconto"])) if r["horas_desconto"] else ""}</td></tr>
+              <tr><td>Justificativa</td><td style="white-space:pre-wrap;">{esc(r["justificativa"])}</td></tr>
+              {('<tr><td>Parecer da gestão</td><td style="white-space:pre-wrap;">' + esc(r["parecer_gestao"]) + '</td></tr>') if r["parecer_gestao"] else ""}
+              {('<tr><td>Documento</td><td>' + esc(r["arquivo_drive_link"]) + '</td></tr>') if r["arquivo_drive_link"] else ""}
+            </table></div>"""
+    if not blocos:
+        blocos = "<p>Nenhum registro neste filtro.</p>"
+    return HTMLResponse(f"""<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><title>Contingência do ponto — {periodo}</title>
+<style>
+  @page {{ size: A4 portrait; margin: 14mm; }}
+  body {{ font-family: Arial, Helvetica, sans-serif; color:#000; font-size:11.5px; margin:0; }}
+  .cab {{ display:flex; align-items:center; gap:12px; border-bottom:2px solid #000; padding-bottom:6px; margin-bottom:10px; }}
+  .cab img {{ height:46px; }} .cab h1 {{ font-size:16px; margin:0; }}
+  table {{ border-collapse:collapse; }} .res {{ width:60%; margin:6px 0 14px 0; }} .res th, .res td {{ border:1px solid #888; padding:3px 7px; }} .res th {{ background:#eee; }}
+  .c {{ text-align:center; }}
+  .reg {{ border:1px solid #888; border-radius:3px; margin-bottom:9px; page-break-inside:avoid; }}
+  .reg-t {{ background:#eee; padding:4px 8px; border-bottom:1px solid #888; display:flex; gap:10px; align-items:baseline; }}
+  .reg-t span {{ font-size:10.5px; color:#333; }} .reg-t .st {{ margin-left:auto; font-weight:bold; }}
+  .kv {{ width:100%; }} .kv td {{ padding:3px 8px; vertical-align:top; border-top:1px solid #ddd; }} .kv td:first-child {{ width:130px; color:#444; }}
+  .no-print {{ background:#f3f4f6; padding:8px; margin-bottom:10px; }} @media print {{ .no-print {{ display:none; }} }}
+</style></head><body>
+<div class="no-print"><button onclick="window.print()">🖨️ Imprimir / Salvar PDF</button> <a href="/administrativo/contingencia">← Voltar</a></div>
+<div class="cab"><img src="/static/imagens/logo_walmir.png" alt=""><div><h1>Relatório de Contingência do Ponto</h1>E.M. Walmir de Freitas Monteiro · {periodo} · {len(rows)} registro(s)</div></div>
+<div>Situação: {por_st}</div>
+<table class="res"><thead><tr><th>Tipo de desconto</th><th>Registros</th><th>Dias</th></tr></thead><tbody>{resumo}</tbody></table>
+{blocos}</body></html>""")
+
+
+# ============ FOLGAS E ABONOS DO TRE (27/10/2026, a pedido de Felipe) ============
+# Servidor convocado pela Justiça Eleitoral (mesário, presidente, treinamento etc.): os dias de
+# serviço são ABONADOS e, pela Lei 9.504/97 (art. 98), dão direito a folgas — por padrão 2 dias de
+# folga para cada dia de serviço (o número pode ser ajustado em cada registro). A gestão cadastra o
+# servidor, os dias de serviço, o direito de folgas e as folgas já usufruídas; o saldo é calculado.
+# Esses dias também contam como justificados na Conferência com o Ponto.
+
+TRE_FUNCOES = ["Mesário(a)", "Presidente de mesa", "Primeiro(a) mesário(a)", "Segundo(a) mesário(a)",
+               "Secretário(a)", "Apoio logístico / Justiça Eleitoral", "Treinamento", "Outra"]
+
+
+def _tre_pode(prof) -> bool:
+    return bool(prof and (prof.get("is_admin") or prof.get("is_gestor")))
+
+
+def _tre_datas(valor) -> list:
+    try:
+        lista = json.loads(valor) if valor else []
+    except Exception:
+        return []
+    out = []
+    for d in lista:
+        try:
+            date.fromisoformat(str(d))
+            out.append(str(d))
+        except ValueError:
+            pass
+    return sorted(set(out))
+
+
+def _tre_datas_form(valores) -> list:
+    out = []
+    for d in valores or []:
+        d = (d or "").strip()
+        try:
+            date.fromisoformat(d)
+            out.append(d)
+        except ValueError:
+            pass
+    return sorted(set(out))
+
+
+def _tre_direito(r) -> int:
+    """Folgas a que o servidor tem direito: o valor informado ou 2 por dia de serviço."""
+    if r["folgas_direito"] is not None:
+        return int(r["folgas_direito"])
+    return 2 * len(_tre_datas(r["dias_servico_json"]))
+
+
+def _tre_widget_datas(nome_campo: str, rotulo: str, ajuda: str, iniciais: list) -> str:
+    """Lista dinâmica de campos de data (adicionar/remover), enviada como vários campos 'nome_campo'."""
+    tpl = """
+    <fieldset style="margin-top:12px;">
+        <legend>__ROTULO__</legend>
+        <p style="font-size:12px;color:var(--text-muted);margin:0 0 8px 0;">__AJUDA__</p>
+        <div id="dt-__ID__"></div>
+        <button type="button" class="btn" onclick="dtAdd___ID__('')">➕ Adicionar data</button>
+    </fieldset>
+    <script>
+    function dtAdd___ID__(v) {
+        var d = document.createElement('div');
+        d.style.cssText = 'display:flex;gap:8px;margin-bottom:6px;align-items:center;';
+        d.innerHTML = '<input type="date" name="__CAMPO__" style="margin:0;max-width:200px;"><button type="button" class="btn" style="padding:2px 10px;" title="Remover">✕</button>';
+        d.querySelector('input').value = v || '';
+        d.querySelector('button').addEventListener('click', function() { d.remove(); });
+        document.getElementById('dt-__ID__').appendChild(d);
+    }
+    __INICIAIS__.forEach(function(v) { dtAdd___ID__(v); });
+    if (!document.querySelector('#dt-__ID__ input')) dtAdd___ID__('');
+    </script>"""
+    return (tpl.replace("__ID__", nome_campo).replace("__CAMPO__", nome_campo)
+               .replace("__ROTULO__", rotulo).replace("__AJUDA__", ajuda)
+               .replace("__INICIAIS__", json.dumps(iniciais)))
+
+
+async def _tre_processar_arquivo(arquivo, nome_base: str):
+    """Compacta (se imagem) e envia o documento ao Drive. Retorna (nome, drive_id, link, status, aviso)."""
+    if arquivo is None or not arquivo.filename:
+        return None, None, None, None, ""
+    conteudo = await arquivo.read()
+    if not conteudo:
+        return None, None, None, None, ""
+    ext = os.path.splitext(arquivo.filename or "")[1] or ".pdf"
+    mime = arquivo.content_type or "application/octet-stream"
+    aviso = ""
+    if ext.lower() in (".jpg", ".jpeg", ".png", ".webp", ".bmp", ".gif", ".heic") or mime.startswith("image/"):
+        novo, ok_cmp = _compactar_imagem_ate(conteudo)
+        if novo is not conteudo and ok_cmp:
+            conteudo, ext, mime = novo, ".jpg", "image/jpeg"
+        elif not ok_cmp:
+            aviso = f"Não foi possível reduzir a imagem para {LIMITE_ANEXO_KB} KB."
+    drive_id, drive_link, erro = _drive_upload_arquivo(f"{nome_base}{ext}", conteudo, mime)
+    if erro:
+        aviso = (aviso + " " if aviso else "") + f"O documento não foi enviado ao Drive: {erro}"
+    return arquivo.filename, drive_id, drive_link, ("enviado" if drive_id else "erro"), aviso
+
+
+def _tre_form_html(conn, r=None) -> str:
+    profs = conn.execute("SELECT id, nome FROM professores ORDER BY nome").fetchall()
+    sel = r["professor_id"] if r else None
+    opts = '<option value="">— selecione o servidor —</option>' + "".join(
+        f'<option value="{p["id"]}"{" selected" if p["id"] == sel else ""}>{html.escape(p["nome"])}</option>' for p in profs)
+    funcoes = "".join(f'<option value="{html.escape(f)}"></option>' for f in TRE_FUNCOES)
+    dias_serv = _tre_datas(r["dias_servico_json"]) if r else []
+    folgas = _tre_datas(r["folgas_usufruidas_json"]) if r else []
+    w1 = _tre_widget_datas("dia_servico", "📅 Dias de serviço à Justiça Eleitoral (abonados)",
+                           "Dia da eleição, dias de treinamento e outros dias em que o servidor esteve convocado. Cada dia vira abono no ponto.", dias_serv)
+    w2 = _tre_widget_datas("dia_folga", "🏖️ Folgas já usufruídas",
+                           "Datas em que o servidor já folgou por esse serviço. Cada data conta como justificada no ponto.", folgas)
+    v = lambda k: html.escape(str(r[k] or "")) if r else ""
+    direito = "" if (not r or r["folgas_direito"] is None) else str(r["folgas_direito"])
+    return f"""
+        <label>Servidor
+            <select name="professor_id" required>{opts}</select>
+        </label>
+        <div style="display:flex;flex-wrap:wrap;gap:14px;">
+            <label style="flex:2 1 260px;">Eleição / convocação
+                <input type="text" name="eleicao" required value="{v("eleicao")}" placeholder="Ex.: Eleições 2026 — 1º turno">
+            </label>
+            <label style="flex:1 1 220px;">Função
+                <input type="text" name="funcao" list="tre-funcoes" value="{v("funcao")}" placeholder="Ex.: Mesário(a)">
+                <datalist id="tre-funcoes">{funcoes}</datalist>
+            </label>
+        </div>
+        {w1}
+        <label style="margin-top:12px;">Folgas a que tem direito (deixe em branco para calcular: 2 por dia de serviço)
+            <input type="number" name="folgas_direito" min="0" max="60" value="{direito}" style="max-width:160px;" placeholder="automático">
+        </label>
+        {w2}
+        <label style="margin-top:12px;">Observação (opcional)
+            <textarea name="observacao" rows="3" placeholder="Ex.: nº da declaração do TRE, zona/seção, combinação das datas de folga">{v("observacao")}</textarea>
+        </label>
+        <label>Declaração / comprovante do TRE (PDF ou imagem) — opcional
+            <input type="file" name="arquivo" accept=".pdf,.jpg,.jpeg,.png">
+            <small style="color:var(--text-muted);">📷 Imagens são reduzidas automaticamente para até 300 KB.{" Já existe um documento anexado; enviar outro substitui o link." if (r and r["arquivo_drive_link"]) else ""}</small>
+        </label>"""
+
+
+@app.get("/administrativo/tre", response_class=HTMLResponse)
+def tre_listar(request: Request, servidor: Optional[str] = None, eleicao: Optional[str] = None, saldo: Optional[str] = None):
+    prof = get_current_professor(request)
+    if not _tre_pode(prof):
+        return RedirectResponse("/", status_code=303)
+    conn = get_db()
+    rows = conn.execute("""SELECT t.*, p.nome AS prof_nome, p.matricula AS prof_matricula
+                           FROM tre_registros t JOIN professores p ON p.id = t.professor_id
+                           ORDER BY p.nome, t.criado_em DESC""").fetchall()
+    conn.close()
+    eleicoes = sorted({r["eleicao"] for r in rows})
+    qn = _conf_norm(servidor or "")
+    linhas = ""
+    n = tot_direito = tot_usado = 0
+    for r in rows:
+        if qn and qn not in _conf_norm(r["prof_nome"]):
+            continue
+        if eleicao and r["eleicao"] != eleicao:
+            continue
+        dias_s = _tre_datas(r["dias_servico_json"])
+        folgas = _tre_datas(r["folgas_usufruidas_json"])
+        direito = _tre_direito(r)
+        sal = direito - len(folgas)
+        if saldo == "aberto" and sal <= 0:
+            continue
+        n += 1; tot_direito += direito; tot_usado += len(folgas)
+        cor = "var(--green)" if sal == 0 else ("var(--orange)" if sal > 0 else "var(--red)")
+        txt_sal = "quitado" if sal == 0 else (f"{sal} a usufruir" if sal > 0 else f"{-sal} a mais que o direito")
+        fmt_l = lambda L: ", ".join(_fmt_data_br(d)[:5] for d in L) or "—"
+        doc = f'<a href="{html.escape(r["arquivo_drive_link"])}" target="_blank">📎 Ver</a>' if r["arquivo_drive_link"] else (
+            '<span style="color:var(--orange);">⚠ falha no envio</span>' if r["status_upload"] == "erro" else '<span style="color:var(--text-muted);">sem documento</span>')
+        add_folga = (f'<form method="post" action="/administrativo/tre/{r["id"]}/folga" style="display:flex;gap:4px;margin-top:6px;">'
+                     '<input type="date" name="data" required style="margin:0;font-size:11px;padding:2px 4px;">'
+                     '<button class="btn" style="padding:2px 8px;font-size:11px;" title="Registrar folga usufruída">➕ folga</button></form>') if sal > 0 else ""
+        linhas += f"""<tr>
+            <td style="padding:8px;"><strong>{html.escape(r["prof_nome"])}</strong><br><small style="color:var(--text-muted);">{html.escape(r["funcao"] or "")}</small></td>
+            <td style="padding:8px;">{html.escape(r["eleicao"])}</td>
+            <td style="padding:8px;font-size:12px;">{fmt_l(dias_s)}<br><small style="color:var(--text-muted);">{len(dias_s)} dia(s) abonado(s)</small></td>
+            <td style="padding:8px;text-align:center;">{direito}</td>
+            <td style="padding:8px;font-size:12px;">{fmt_l(folgas)}<br><small style="color:var(--text-muted);">{len(folgas)} usufruída(s)</small>{add_folga}</td>
+            <td style="padding:8px;text-align:center;font-weight:700;color:{cor};">{txt_sal}</td>
+            <td style="padding:8px;">{doc}</td>
+            <td style="padding:8px;white-space:nowrap;">
+                <a href="/administrativo/tre/{r["id"]}/editar" class="btn" style="padding:3px 8px;font-size:11px;">✏️</a>
+                <form method="post" action="/administrativo/tre/{r["id"]}/excluir" style="display:inline;" onsubmit="return confirm('Excluir este registro do TRE? Não dá pra desfazer.');">
+                    <button class="btn" style="padding:3px 8px;font-size:11px;color:var(--red);border-color:var(--red);">🗑️</button></form></td>
+        </tr>"""
+    if not linhas:
+        linhas = '<tr><td colspan="8" style="padding:16px;text-align:center;color:var(--text-muted);">Nenhum registro encontrado.</td></tr>'
+    opts_el = '<option value="">Todas as eleições</option>' + "".join(
+        f'<option value="{html.escape(e)}"{" selected" if e == eleicao else ""}>{html.escape(e)}</option>' for e in eleicoes)
+    content = f"""
+        <div class="page-header"><h1>🗳️ Folgas e Abonos do TRE</h1>
+        <p class="subtitle">Servidores convocados pela Justiça Eleitoral: dias de serviço (abono), direito a folgas, folgas usufruídas e saldo.</p></div>
+        <div class="page-actions" style="margin-bottom:12px;"><a href="/administrativo/tre/novo" class="btn btn-primary">+ Novo registro</a></div>
+        <form method="get" style="display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;background:var(--bg-subtle);padding:10px 14px;border-radius:8px;margin-bottom:14px;">
+            <label style="margin:0;flex:1 1 200px;">Servidor<input type="text" name="servidor" value="{html.escape(servidor or "")}" placeholder="parte do nome"></label>
+            <label style="margin:0;flex:1 1 220px;">Eleição<select name="eleicao" onchange="this.form.submit()">{opts_el}</select></label>
+            <label style="margin:0;flex:1 1 180px;">Mostrar<select name="saldo" onchange="this.form.submit()">
+                <option value="">Todos</option><option value="aberto"{" selected" if saldo=="aberto" else ""}>Só com folga a usufruir</option></select></label>
+            <button class="btn">Filtrar</button></form>
+        <p style="font-size:13px;color:var(--text-muted);">{n} registro(s) · {tot_direito} folga(s) de direito · {tot_usado} usufruída(s) · <strong>{tot_direito - tot_usado}</strong> a usufruir.</p>
+        <div style="overflow-x:auto;"><table style="width:100%;border-collapse:collapse;font-size:13px;">
+            <thead><tr style="background:var(--bg-subtle);"><th style="padding:8px;text-align:left;">Servidor</th><th style="padding:8px;text-align:left;">Eleição</th>
+                <th style="padding:8px;text-align:left;">Dias de serviço (abono)</th><th style="padding:8px;">Folgas de direito</th>
+                <th style="padding:8px;text-align:left;">Folgas usufruídas</th><th style="padding:8px;">Saldo</th><th style="padding:8px;text-align:left;">Documento</th><th style="padding:8px;"></th></tr></thead>
+            <tbody>{linhas}</tbody></table></div>"""
+    return HTMLResponse(render_page("Folgas e Abonos do TRE", content, active="administrativo-tre"))
+
+
+@app.get("/administrativo/tre/novo", response_class=HTMLResponse)
+def tre_form_novo(request: Request):
+    prof = get_current_professor(request)
+    if not _tre_pode(prof):
+        return RedirectResponse("/", status_code=303)
+    conn = get_db()
+    corpo = _tre_form_html(conn)
+    conn.close()
+    content = f"""
+        <div class="page-header"><h1>🗳️ Novo registro — Folgas e Abonos do TRE</h1></div>
+        <form action="/administrativo/tre/novo" method="post" enctype="multipart/form-data">
+            {corpo}
+            <div class="page-actions"><button type="submit" class="btn btn-primary">Salvar</button>
+            <a href="/administrativo/tre" class="btn">Cancelar</a></div></form>"""
+    return HTMLResponse(render_page("Novo registro TRE", content, active="administrativo-tre"))
+
+
+@app.post("/administrativo/tre/novo", response_class=HTMLResponse)
+async def tre_criar(request: Request, professor_id: int = Form(...), eleicao: str = Form(...), funcao: str = Form(""),
+                    folgas_direito: str = Form(""), observacao: str = Form(""),
+                    dia_servico: List[str] = Form([]), dia_folga: List[str] = Form([]),
+                    arquivo: Optional[UploadFile] = File(None)):
+    prof = get_current_professor(request)
+    if not _tre_pode(prof):
+        return RedirectResponse("/", status_code=303)
+    conn = get_db()
+    srv = conn.execute("SELECT nome FROM professores WHERE id=?", (professor_id,)).fetchone()
+    if not srv:
+        conn.close()
+        return HTMLResponse(render_page("Erro", '<div class="page-header"><h1>Erro</h1></div><p>Servidor não encontrado.</p><a href="/administrativo/tre/novo" class="btn">Voltar</a>', active="administrativo-tre"))
+    dias_s = _tre_datas_form(dia_servico)
+    nome, did, link, st, aviso = await _tre_processar_arquivo(arquivo, f"{srv['nome']} - TRE - {eleicao.strip()}")
+    direito = int(folgas_direito) if folgas_direito.strip().isdigit() else None
+    conn.execute("""INSERT INTO tre_registros (professor_id, eleicao, funcao, dias_servico_json, folgas_direito,
+                    folgas_usufruidas_json, observacao, arquivo_nome, arquivo_drive_id, arquivo_drive_link, status_upload, criado_por_professor_id)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,?)""",
+                 (professor_id, eleicao.strip(), funcao.strip() or None, json.dumps(dias_s), direito,
+                  json.dumps(_tre_datas_form(dia_folga)), observacao.strip() or None, nome, did, link, st or "sem_documento", prof["id"]))
+    conn.commit()
+    conn.close()
+    if aviso:
+        return HTMLResponse(render_page("Registro salvo", f'<div class="page-header"><h1>✅ Registro salvo</h1></div><div class="tip" style="border-color:var(--orange);">⚠️ {html.escape(aviso)}</div><div class="page-actions" style="margin-top:14px;"><a href="/administrativo/tre" class="btn btn-primary">Ver registros</a></div>', active="administrativo-tre"))
+    return RedirectResponse("/administrativo/tre", status_code=303)
+
+
+@app.get("/administrativo/tre/{tre_id}/editar", response_class=HTMLResponse)
+def tre_form_editar(request: Request, tre_id: int):
+    prof = get_current_professor(request)
+    if not _tre_pode(prof):
+        return RedirectResponse("/", status_code=303)
+    conn = get_db()
+    r = conn.execute("SELECT * FROM tre_registros WHERE id=?", (tre_id,)).fetchone()
+    if not r:
+        conn.close()
+        return HTMLResponse(render_page("Erro", '<div class="empty">Registro não encontrado.</div>', active="administrativo-tre"))
+    corpo = _tre_form_html(conn, r)
+    conn.close()
+    content = f"""
+        <div class="page-header"><h1>✏️ Editar registro — Folgas e Abonos do TRE</h1></div>
+        <form action="/administrativo/tre/{tre_id}/editar" method="post" enctype="multipart/form-data">
+            {corpo}
+            <div class="page-actions"><button type="submit" class="btn btn-primary">Salvar alterações</button>
+            <a href="/administrativo/tre" class="btn">Cancelar</a></div></form>"""
+    return HTMLResponse(render_page("Editar registro TRE", content, active="administrativo-tre"))
+
+
+@app.post("/administrativo/tre/{tre_id}/editar", response_class=HTMLResponse)
+async def tre_salvar_edicao(request: Request, tre_id: int, professor_id: int = Form(...), eleicao: str = Form(...),
+                            funcao: str = Form(""), folgas_direito: str = Form(""), observacao: str = Form(""),
+                            dia_servico: List[str] = Form([]), dia_folga: List[str] = Form([]),
+                            arquivo: Optional[UploadFile] = File(None)):
+    prof = get_current_professor(request)
+    if not _tre_pode(prof):
+        return RedirectResponse("/", status_code=303)
+    conn = get_db()
+    r = conn.execute("SELECT * FROM tre_registros WHERE id=?", (tre_id,)).fetchone()
+    srv = conn.execute("SELECT nome FROM professores WHERE id=?", (professor_id,)).fetchone()
+    if not r or not srv:
+        conn.close()
+        return RedirectResponse("/administrativo/tre", status_code=303)
+    nome, did, link, st, aviso = await _tre_processar_arquivo(arquivo, f"{srv['nome']} - TRE - {eleicao.strip()}")
+    direito = int(folgas_direito) if folgas_direito.strip().isdigit() else None
+    conn.execute("""UPDATE tre_registros SET professor_id=?, eleicao=?, funcao=?, dias_servico_json=?, folgas_direito=?,
+                    folgas_usufruidas_json=?, observacao=?, atualizado_em=CURRENT_TIMESTAMP WHERE id=?""",
+                 (professor_id, eleicao.strip(), funcao.strip() or None, json.dumps(_tre_datas_form(dia_servico)), direito,
+                  json.dumps(_tre_datas_form(dia_folga)), observacao.strip() or None, tre_id))
+    if st:
+        conn.execute("UPDATE tre_registros SET arquivo_nome=?, arquivo_drive_id=?, arquivo_drive_link=?, status_upload=? WHERE id=?",
+                     (nome, did, link, st, tre_id))
+    conn.commit()
+    conn.close()
+    if aviso:
+        return HTMLResponse(render_page("Registro salvo", f'<div class="page-header"><h1>✅ Registro salvo</h1></div><div class="tip" style="border-color:var(--orange);">⚠️ {html.escape(aviso)}</div><div class="page-actions" style="margin-top:14px;"><a href="/administrativo/tre" class="btn btn-primary">Ver registros</a></div>', active="administrativo-tre"))
+    return RedirectResponse("/administrativo/tre", status_code=303)
+
+
+@app.post("/administrativo/tre/{tre_id}/folga")
+def tre_registrar_folga(request: Request, tre_id: int, data: str = Form(...)):
+    """Atalho da listagem: acrescenta uma folga usufruída ao registro."""
+    prof = get_current_professor(request)
+    if not _tre_pode(prof):
+        return RedirectResponse("/", status_code=303)
+    conn = get_db()
+    r = conn.execute("SELECT folgas_usufruidas_json FROM tre_registros WHERE id=?", (tre_id,)).fetchone()
+    if r:
+        lista = sorted(set(_tre_datas(r["folgas_usufruidas_json"]) + _tre_datas_form([data])))
+        conn.execute("UPDATE tre_registros SET folgas_usufruidas_json=?, atualizado_em=CURRENT_TIMESTAMP WHERE id=?", (json.dumps(lista), tre_id))
+        conn.commit()
+    conn.close()
+    return RedirectResponse("/administrativo/tre", status_code=303)
+
+
+@app.post("/administrativo/tre/{tre_id}/excluir")
+def tre_excluir(request: Request, tre_id: int):
+    prof = get_current_professor(request)
+    if not _tre_pode(prof):
+        return RedirectResponse("/", status_code=303)
+    conn = get_db()
+    conn.execute("DELETE FROM tre_registros WHERE id=?", (tre_id,))
+    conn.commit()
+    conn.close()
+    return RedirectResponse("/administrativo/tre", status_code=303)
+
+
+# ============ CONFERÊNCIA COM O PONTO ELETRÔNICO (20/10/2026, a pedido de Felipe) ============
+# Todo mês a prefeitura devolve planilhas do ponto eletrônico (faltas e descontos). Esta tela cruza
+# essas planilhas com as Justificativas que os profissionais cadastraram em "Justificativas para o
+# Ponto" (tabela afastamentos) e devolve um relatório com o link do documento e o que foi escrito.
+
+CONF_DIAS_INTEIROS = {"atestado_medico", "abono_1_3", "abono_2_3", "folga_tre", "abono_integral"}
+CONF_STATUS = {
+    "ok":           ("✅ Justificado", "#16a34a"),
+    "parcial":      ("🟡 Só justificativa parcial (por horário)", "#ca8a04"),
+    "fora":         ("🟠 Há justificativa no mês, mas não cobre este dia", "#ea580c"),
+    "nenhuma":      ("❌ Nenhuma justificativa cadastrada", "#dc2626"),
+    "sem_cadastro": ("❓ Pessoa não encontrada no sistema", "#6b7280"),
+    "sem_dia":      ("⚪ Planilha sem os dias — conferir", "#6b7280"),
+    "deferido":     ("🔵 Já resolvido no ponto (parecer Deferido)", "#2563eb"),
+    "folha":        ("🟣 Lançado na folha (férias/licença)", "#7c3aed"),
+}
+
+
+def _conf_norm(txt) -> str:
+    """Maiúsculas, sem acento e com espaços simples — para comparar nomes."""
+    t = unicodedata.normalize("NFKD", str(txt or "")).encode("ascii", "ignore").decode()
+    return re.sub(r"\s+", " ", t).strip().upper()
+
+
+def _conf_matricula(v) -> str:
+    """Só os dígitos da matrícula, sem zeros à esquerda ('481009', 481009 e '0481009' viram '481009')."""
+    s = re.sub(r"\D", "", str(v or "").split(".")[0] if isinstance(v, float) else str(v or ""))
+    return s.lstrip("0")
+
+
+def _conf_ler_planilha(conteudo: bytes) -> list:
+    """Lê a primeira aba de uma planilha do ponto e devolve uma lista de dicts. Acha as colunas pelo
+    nome do cabeçalho (Matrícula, Nome, Cargo, Unidade..., Situação funcional, Quantitativo, Dias /
+    'Dia e motivo'); a coluna logo depois de 'Dias' é lida como observação."""
+    wb = load_workbook(BytesIO(conteudo), data_only=True)
+    ws = wb.active
+    linhas = list(ws.iter_rows(values_only=True))
+    idx_cab = None
+    for i, r in enumerate(linhas[:15]):
+        if any("MATRIC" in _conf_norm(c) for c in r if c):
+            idx_cab = i
+            break
+    if idx_cab is None:
+        raise ValueError("Não encontrei a linha de títulos (a coluna 'Matrícula') na planilha.")
+    cab = [_conf_norm(c) for c in linhas[idx_cab]]
+
+    def col(*chaves, inicio=False):
+        for j, c in enumerate(cab):
+            for k in chaves:
+                if (c.startswith(k) if inicio else k in c):
+                    return j
+        return None
+
+    c_mat = col("MATRIC"); c_nome = col("NOME"); c_cargo = col("CARGO")
+    c_uni = col("UNIDADE", inicio=True); c_sit = col("SITUACAO")
+    c_qtd = col("QUANTITATIVO"); c_dias = col("DIA", inicio=True)
+    if c_mat is None or c_nome is None:
+        raise ValueError("A planilha precisa ter as colunas 'Matrícula' e 'Nome'.")
+    c_obs = (c_dias + 1) if (c_dias is not None and c_dias + 1 < len(cab)) else None
+
+    def cel(r, j):
+        return r[j] if (j is not None and j < len(r)) else None
+
+    saida = []
+    for r in linhas[idx_cab + 1:]:
+        if not r or not cel(r, c_nome) or not _conf_matricula(cel(r, c_mat)):
+            continue
+        saida.append({
+            "matricula": _conf_matricula(cel(r, c_mat)),
+            "nome": re.sub(r"\s+", " ", str(cel(r, c_nome)).strip()),
+            "cargo": re.sub(r"\s+", " ", str(cel(r, c_cargo) or "").strip()),
+            "unidade": re.sub(r"\s+", " ", str(cel(r, c_uni) or "").strip()),
+            "situacao": re.sub(r"\s+", " ", str(cel(r, c_sit) or "").strip()),
+            "quantitativo": cel(r, c_qtd),
+            "dias_bruto": cel(r, c_dias),
+            "obs": str(cel(r, c_obs)).strip() if cel(r, c_obs) not in (None, "") else "",
+        })
+    return saida
+
+
+def _conf_eh_consulta(conteudo: bytes) -> bool:
+    """True se a planilha é o modelo 'Consulta' do ponto (uma linha por dia/turno, com as colunas
+    'Data Escala' e 'Situação Frequencia')."""
+    try:
+        wb = load_workbook(BytesIO(conteudo), read_only=True, data_only=True)
+        ws = wb.active
+        for r in ws.iter_rows(min_row=1, max_row=3, values_only=True):
+            cab = " | ".join(_conf_norm(c) for c in r if c)
+            if "DATA ESCALA" in cab and "SITUACAO FREQUENCIA" in cab:
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _conf_ler_consulta(conteudo: bytes) -> list:
+    """Lê o modelo 'Consulta' do ponto e devolve uma lista de PESSOAS, cada uma com suas
+    ocorrências por dia: [{matricula, nome, unidade, ocorrencias:[{data(date), turnos, sit,
+    obs_folha, obs_just, parecer, obs_parecer}]}]. Só entram dias com problema no ponto (decreto
+    ou carga horária diferente de 'Normal'); dias normais são ignorados."""
+    wb = load_workbook(BytesIO(conteudo), data_only=True)
+    ws = wb.active
+    linhas = list(ws.iter_rows(values_only=True))
+    idx = None
+    for i, r in enumerate(linhas[:5]):
+        cab = " | ".join(_conf_norm(c) for c in r if c)
+        if "DATA ESCALA" in cab:
+            idx = i
+            break
+    if idx is None:
+        raise ValueError("Não encontrei os títulos do modelo 'Consulta' (coluna 'Data Escala').")
+    cab = [_conf_norm(c) for c in linhas[idx]]
+
+    def col(*chaves):
+        for j, c in enumerate(cab):
+            if any(c.startswith(k) for k in chaves):
+                return j
+        return None
+    c = {"turno": col("TURNO:"), "mat": col("MATRICULA"), "nome": col("NOME"), "local": col("LOCAL"),
+         "data": col("DATA ESCALA"), "just": col("JUSTIFICATIVA:"), "obsf": col("OBS. FOLHA"),
+         "freq": col("SITUACAO FREQUENCIA"), "obsj": col("OBS. JUSTIFICATIVA"),
+         "par": col("SITUACAO PARECER"), "obsp": col("OBS. PARECER")}
+    if None in (c["mat"], c["nome"], c["data"], c["freq"]):
+        raise ValueError("Faltam colunas no modelo 'Consulta' (Matricula, Nome, Data Escala, Situação Frequencia).")
+
+    def g(r, k):
+        j = c[k]
+        v = r[j] if (j is not None and j < len(r)) else None
+        return "" if v is None else re.sub(r"\s+", " ", str(v)).strip()
+
+    pessoas = {}
+    for r in linhas[idx + 1:]:
+        if not r or not _conf_matricula(r[c["mat"]]):
+            continue
+        dt = r[c["data"]]
+        if isinstance(dt, datetime):
+            dt = dt.date()
+        elif isinstance(dt, str):
+            try:
+                dt = datetime.strptime(dt.strip()[:10], "%d/%m/%Y").date()
+            except ValueError:
+                continue
+        if not isinstance(dt, date):
+            continue
+        freq = g(r, "freq")
+        m = re.search(r"Decreto:\s*(.*?)\s*C\.?H\.?:\s*(.*)$", freq, re.I)
+        dec, ch = (m.group(1).strip(), m.group(2).strip()) if m else (freq, freq)
+        if _conf_norm(dec) == "NORMAL" and _conf_norm(ch) == "NORMAL":
+            continue
+        mat = _conf_matricula(r[c["mat"]])
+        p = pessoas.setdefault(mat, {"matricula": mat, "nome": re.sub(r"\s+", " ", str(r[c["nome"]]).strip()),
+                                      "unidade": g(r, "local"), "cargo": "", "ocorrencias": {}})
+        oc = p["ocorrencias"].setdefault(dt, {"data": dt, "turnos": [], "sit": [], "obs_folha": "", "obs_just": "",
+                                              "parecer": "", "obs_parecer": ""})
+        t = g(r, "turno")
+        if t and t not in oc["turnos"]:
+            oc["turnos"].append(t)
+        if freq and freq not in oc["sit"]:
+            oc["sit"].append(freq)
+        oc["obs_folha"] = oc["obs_folha"] or g(r, "obsf")
+        oc["obs_just"] = oc["obs_just"] or g(r, "obsj")
+        oc["parecer"] = oc["parecer"] or g(r, "par")
+        oc["obs_parecer"] = oc["obs_parecer"] or g(r, "obsp")
+    saida = []
+    for p in pessoas.values():
+        p["ocorrencias"] = sorted(p["ocorrencias"].values(), key=lambda o: o["data"])
+        saida.append(p)
+    return saida
+
+
+def _conf_montar_consulta(conn, pessoas, mes, ano):
+    """Cruza as ocorrências diárias do modelo 'Consulta' com as justificativas cadastradas."""
+    profs, por_mat, por_nome = _conf_indices_pessoas(conn)
+    # O mês é o que aparece nas datas da planilha (o mais frequente), não o do formulário.
+    contagem = {}
+    for p in pessoas:
+        for o in p["ocorrencias"]:
+            contagem[(o["data"].year, o["data"].month)] = contagem.get((o["data"].year, o["data"].month), 0) + 1
+    avisos = []
+    if contagem:
+        (ano_pl, mes_pl) = max(contagem, key=contagem.get)
+        if (ano_pl, mes_pl) != (ano, mes):
+            avisos.append(f"As datas da planilha são de {mes_pl:02d}/{ano_pl}; usei esse mês na conferência.")
+        ano, mes = ano_pl, mes_pl
+    afs_por_prof = _conf_afastamentos_do_mes(conn, mes, ano)
+
+    lista = []
+    for p in pessoas:
+        prof, via = _conf_achar_pessoa(p["matricula"], p["nome"], profs, por_mat, por_nome)
+        afs = afs_por_prof.get(prof["id"], []) if prof else []
+        itens = []
+        for o in p["ocorrencias"]:
+            if o["data"].month != mes or o["data"].year != ano:
+                continue
+            if not prof:
+                st, cob = "sem_cadastro", []
+            else:
+                st, cob = _conf_cobertura(afs, o["data"].isoformat())
+            if _conf_norm(o["parecer"]).startswith("DEFERIDO"):
+                st = "deferido"
+            elif o["obs_folha"] and st != "ok":
+                st = "folha"
+            partes = [" / ".join(o["sit"])]
+            if o["turnos"]:
+                partes.insert(0, "Turno: " + ", ".join(o["turnos"]))
+            if o["obs_folha"]:
+                partes.append("Folha: " + o["obs_folha"])
+            if o["obs_just"]:
+                partes.append("Justificativa no ponto: " + o["obs_just"])
+            if o["parecer"] and not _conf_norm(o["parecer"]).startswith("SEM JUSTIFICATIVA"):
+                partes.append("Parecer: " + o["parecer"] + (f" ({o['obs_parecer']})" if o["obs_parecer"] else ""))
+            itens.append({"dia": o["data"].strftime("%d/%m/%Y"), "status": st, "cobertura": cob, "detalhe": " · ".join(partes)})
+        if not itens:
+            continue
+        lista.append({"matricula": p["matricula"], "nome": p["nome"], "cargo": "", "unidade": p["unidade"],
+                      "situacao": "", "quantitativo": "", "dias_bruto": "", "obs": "", "motivo_ponto": "",
+                      "prof": prof, "via": via, "afs": afs, "itens": itens})
+    cont = {k: 0 for k in CONF_STATUS}
+    for x in lista:
+        for i in x["itens"]:
+            cont[i["status"]] += 1
+    return {"mes": mes, "ano": ano, "faltas": [], "descontos": [], "diario": lista, "avisos": avisos,
+            "cont_faltas": {k: 0 for k in CONF_STATUS}, "cont_desc": {k: 0 for k in CONF_STATUS}, "cont_diario": cont}
+
+
+def _conf_dias_faltas(texto) -> tuple:
+    """Planilha de faltas: 'dias 3, 18 e 25/09 - não justificados' -> ([(3,9),(18,9),(25,9)], 'não justificados').
+    Aceita '29/09 - ...', 'dias 3 e 09/09 - ...' e 'dia 3/09 e 5/09'."""
+    t = str(texto or "").strip()
+    dias = []
+    for m in re.finditer(r"(\d{1,2}(?:\s*(?:,|e)\s*\d{1,2})*)\s*/\s*(\d{1,2})", t):
+        mes = int(m.group(2))
+        for d in re.findall(r"\d{1,2}", m.group(1)):
+            dias.append((int(d), mes))
+    motivo = t.split(" - ", 1)[1].strip() if " - " in t else ""
+    return dias, motivo
+
+
+def _conf_dias_descontos(valor) -> tuple:
+    """Planilha de descontos: '16,23,30' ou '24.25' (= dias 24 e 25) ou o número 1.8 (= dias 1 e 8).
+    Devolve (lista de dias, aviso). Número decimal terminado em 1, 2 ou 3 é ambíguo
+    (2.2 pode ser dias 2 e 2... ou 2 e 20, porque o Excel corta o zero final) e gera aviso."""
+    if valor in (None, ""):
+        return [], ""
+    aviso = ""
+    if isinstance(valor, (int, float)):
+        txt = repr(float(valor)) if isinstance(valor, float) else str(valor)
+        if txt.endswith(".0"):
+            txt = txt[:-2]
+        if isinstance(valor, float) and "." in txt and len(txt.split(".")[1]) == 1 and txt.split(".")[1] in ("1", "2", "3"):
+            aviso = f"o valor '{txt}' pode ser os dias {txt.split('.')[0]} e {txt.split('.')[1]} ou {txt.split('.')[0]} e {txt.split('.')[1]}0 — confira"
+    else:
+        txt = str(valor)
+    dias = [int(d) for d in re.findall(r"\d{1,2}", txt) if 1 <= int(d) <= 31]
+    return dias, aviso
+
+
+def _conf_indices_pessoas(conn):
+    profs = conn.execute("SELECT id, nome, email, matricula FROM professores").fetchall()
+    por_mat, por_nome = {}, {}
+    for p in profs:
+        m = _conf_matricula(_matricula_professor(p))
+        if m:
+            por_mat.setdefault(m, p)
+        por_nome.setdefault(_conf_norm(p["nome"]), p)
+    return profs, por_mat, por_nome
+
+
+def _conf_achar_pessoa(matricula, nome, profs, por_mat, por_nome):
+    """(professor|None, como_achou). Tenta matrícula, depois nome igual e por fim nome truncado
+    (o ponto corta o nome em ~35 letras)."""
+    if matricula in por_mat:
+        return por_mat[matricula], "matrícula"
+    n = _conf_norm(nome)
+    if n in por_nome:
+        return por_nome[n], "nome (matrícula diferente)"
+    if len(n) >= 20:
+        cands = [p for p in profs if _conf_norm(p["nome"]).startswith(n) or n.startswith(_conf_norm(p["nome"]))]
+        if len(cands) == 1:
+            return cands[0], "nome parcial"
+    return None, ""
+
+
+def _conf_afastamentos_do_mes(conn, mes, ano):
+    import calendar
+    ult = calendar.monthrange(ano, mes)[1]
+    ini, fim = f"{ano:04d}-{mes:02d}-01", f"{ano:04d}-{mes:02d}-{ult:02d}"
+    rows = conn.execute(
+        """SELECT * FROM afastamentos WHERE data_inicio <= ? AND data_fim >= ? ORDER BY data_inicio""", (fim, ini)).fetchall()
+    por_prof = {}
+    for r in rows:
+        por_prof.setdefault(r["professor_id"], []).append({
+            "id": r["id"], "tipo": r["tipo"], "tipo_label": TIPOS_AFASTAMENTO.get(r["tipo"], r["tipo"]),
+            "ini": r["data_inicio"], "fim": r["data_fim"], "horario": _fmt_horario_afastamento(r),
+            "obs": r["observacao"] or "", "link": r["arquivo_drive_link"] or "",
+            "arquivo_nome": r["arquivo_nome"] or "", "status_upload": r["status_upload"],
+            "criado_em": str(r["criado_em"] or "")[:16],
+        })
+    # Folgas e abonos do TRE cadastrados contam como justificados (dia inteiro)
+    for t in conn.execute("SELECT * FROM tre_registros").fetchall():
+        for dias, tipo, rotulo in ((_tre_datas(t["dias_servico_json"]), "abono_integral", "Abono — serviço à Justiça Eleitoral (TRE)"),
+                                   (_tre_datas(t["folgas_usufruidas_json"]), "folga_tre", "Folga TRE")):
+            for d in dias:
+                if ini <= d <= fim:
+                    por_prof.setdefault(t["professor_id"], []).append({
+                        "id": None, "tipo": tipo, "tipo_label": rotulo, "ini": d, "fim": d, "horario": "—",
+                        "obs": ((t["eleicao"] or "") + (" — " + t["funcao"] if t["funcao"] else "") +
+                                (" · " + t["observacao"] if t["observacao"] else "")),
+                        "link": t["arquivo_drive_link"] or "", "arquivo_nome": t["arquivo_nome"] or "",
+                        "status_upload": t["status_upload"], "criado_em": str(t["criado_em"] or "")[:16],
+                        "url_cadastro": f"/administrativo/tre/{t['id']}/editar"})
+    return por_prof
+
+
+def _conf_cobertura(afs, data_iso):
+    """(status, [afastamentos que cobrem o dia])."""
+    cobre = [a for a in afs if a["ini"] <= data_iso <= a["fim"]]
+    if any(a["tipo"] in CONF_DIAS_INTEIROS for a in cobre):
+        return "ok", cobre
+    if cobre:
+        return "parcial", cobre
+    return ("fora" if afs else "nenhuma"), []
+
+
+def _conf_montar(conn, faltas, descontos, mes, ano):
+    profs, por_mat, por_nome = _conf_indices_pessoas(conn)
+    afs_por_prof = _conf_afastamentos_do_mes(conn, mes, ano)
+    avisos = []
+
+    def base(item):
+        prof, via = _conf_achar_pessoa(item["matricula"], item["nome"], profs, por_mat, por_nome)
+        return prof, via, (afs_por_prof.get(prof["id"], []) if prof else [])
+
+    res_faltas = []
+    for it in faltas:
+        prof, via, afs = base(it)
+        dias, motivo = _conf_dias_faltas(it["dias_bruto"])
+        itens = []
+        for d, m in dias:
+            try:
+                dt = date(ano, m, d)
+            except ValueError:
+                avisos.append(f"{it['nome']}: dia inválido '{d}/{m:02d}' na planilha de faltas.")
+                continue
+            if m != mes:
+                avisos.append(f"{it['nome']}: a planilha cita {d:02d}/{m:02d}, mas o mês escolhido é {mes:02d}/{ano}.")
+            if not prof:
+                st, cob = "sem_cadastro", []
+            else:
+                st, cob = _conf_cobertura(afs, dt.isoformat())
+            itens.append({"dia": dt.strftime("%d/%m/%Y"), "status": st, "cobertura": cob})
+        if not itens:
+            itens.append({"dia": "—", "status": "sem_dia" if prof else "sem_cadastro", "cobertura": []})
+        res_faltas.append({**it, "prof": prof, "via": via, "afs": afs, "motivo_ponto": motivo or str(it["dias_bruto"] or ""), "itens": itens})
+
+    res_desc = []
+    for it in descontos:
+        prof, via, afs = base(it)
+        dias, aviso = _conf_dias_descontos(it["dias_bruto"])
+        if aviso:
+            avisos.append(f"{it['nome']}: {aviso}.")
+        itens = []
+        for d in dias:
+            try:
+                dt = date(ano, mes, d)
+            except ValueError:
+                avisos.append(f"{it['nome']}: dia {d} não existe em {mes:02d}/{ano}.")
+                continue
+            if not prof:
+                st, cob = "sem_cadastro", []
+            else:
+                st, cob = _conf_cobertura(afs, dt.isoformat())
+            itens.append({"dia": dt.strftime("%d/%m/%Y"), "status": st, "cobertura": cob})
+        if not itens:
+            if not prof:
+                st = "sem_cadastro"
+            else:
+                st = "sem_dia" if afs else "nenhuma"
+            itens.append({"dia": "—", "status": st, "cobertura": []})
+        res_desc.append({**it, "prof": prof, "via": via, "afs": afs, "itens": itens})
+
+    def contar(lista):
+        c = {k: 0 for k in CONF_STATUS}
+        for x in lista:
+            for i in x["itens"]:
+                c[i["status"]] += 1
+        return c
+    return {"mes": mes, "ano": ano, "faltas": res_faltas, "descontos": res_desc, "avisos": avisos,
+            "cont_faltas": contar(res_faltas), "cont_desc": contar(res_desc)}
+
+
+def _conf_linhas(item):
+    """Linhas planas (uma por dia × justificativa) usadas na tela e no Excel."""
+    linhas = []
+    for i in item["itens"]:
+        regs = i["cobertura"] or (item["afs"] if i["status"] in ("fora", "sem_dia") else [])
+        if not regs:
+            linhas.append((i, None))
+        for a in regs:
+            linhas.append((i, a))
+    return linhas
+
+
+def _conf_html(res, token):
+    esc = html.escape
+    meses = ["", "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho", "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"]
+
+    def chip(st):
+        txt, cor = CONF_STATUS[st]
+        return f'<span class="cf-chip" style="background:{cor};">{txt}</span>'
+
+    def cards(cont, titulo):
+        total = sum(cont.values())
+        partes = "".join(
+            f'<div class="cf-card"><div class="cf-num" style="color:{CONF_STATUS[k][1]};">{v}</div>'
+            f'<div class="cf-lbl">{CONF_STATUS[k][0]}</div></div>' for k, v in cont.items() if v)
+        return f'<h3 style="margin:22px 0 8px;">{titulo} <small style="font-weight:400;color:var(--text-muted);">({total} ocorrência(s))</small></h3><div class="cf-cards">{partes or "<em>Nada nesta planilha.</em>"}</div>'
+
+    def tabela(lista, tipo):
+        if not lista:
+            return '<p style="color:var(--text-muted);">Nenhuma linha desta unidade na planilha.</p>'
+        cab_extra = "Desconto" if tipo == "desc" else ("Situação no ponto" if tipo == "dia" else "Motivo no ponto")
+        out = ['<div style="overflow-x:auto;"><table class="cf-tab"><thead><tr>'
+               f'<th>Servidor</th><th>{cab_extra}</th><th>Dia</th><th>Conferência</th>'
+               '<th>Justificativa cadastrada</th><th>O que o servidor escreveu</th><th>Documento</th></tr></thead><tbody>']
+        for k, it in enumerate(lista):
+            zebra = "cf-z1" if k % 2 else "cf-z0"
+            sit = esc(it["situacao"]) if tipo == "desc" else esc(it["motivo_ponto"])
+            if tipo == "desc":
+                sit += f' · {esc(str(it["quantitativo"]))} dia(s)'
+                if it["obs"]:
+                    sit += f'<br><small>Obs. da planilha: {esc(it["obs"])}</small>'
+            linhas = _conf_linhas(it)
+            for n, (i, a) in enumerate(linhas):
+                # nome e motivo em todas as linhas, para o filtro "só pendências" nunca esconder quem é a pessoa
+                pessoa = (f'<strong>{esc(it["nome"])}</strong><br><small>Mat. {esc(it["matricula"])} · {esc(it["cargo"])}'
+                          + (f'<br>achado por {esc(it["via"])}' if it["via"] and it["via"] != "matrícula" else "") + '</small>')
+                detalhe = esc(i.get("detalhe", "")) if tipo == "dia" else sit
+                if a:
+                    per = f'{_fmt_data_br(a["ini"])}' + (f' a {_fmt_data_br(a["fim"])}' if a["fim"] != a["ini"] else "")
+                    just = f'<strong>{esc(a["tipo_label"])}</strong><br>{per}' + (f' · {esc(a["horario"])}' if a["horario"] and a["horario"] != "—" else "")
+                    obs = esc(a["obs"]) or '<em style="color:var(--text-muted);">sem observação</em>'
+                    if a["link"]:
+                        doc = f'<a href="{esc(a["link"])}" target="_blank">📎 Abrir documento</a>'
+                    elif a["status_upload"] == "erro":
+                        doc = "⚠️ falha no envio ao Drive"
+                    else:
+                        doc = '<span style="color:var(--text-muted);">sem documento anexado</span>'
+                    doc += f' · <a href="{a.get("url_cadastro") or "/administrativo/afastamentos/" + str(a["id"]) + "/editar"}" target="_blank">ver cadastro</a>'
+                else:
+                    just = obs = doc = '<span style="color:var(--text-muted);">—</span>'
+                out.append(f'<tr class="{zebra}" data-st="{i["status"]}"><td>{pessoa}</td><td>{detalhe}</td><td style="white-space:nowrap;">{i["dia"]}</td>'
+                           f'<td>{chip(i["status"])}</td><td>{just}</td><td>{obs}</td><td>{doc}</td></tr>')
+        out.append('</tbody></table></div>')
+        return "".join(out)
+
+    avisos = ""
+    if res["avisos"]:
+        avisos = ('<div class="tip" style="border-color:var(--orange);margin:14px 0;"><strong>Atenção:</strong><ul style="margin:6px 0 0 18px;">' +
+                  "".join(f"<li>{esc(a)}</li>" for a in res["avisos"][:30]) + '</ul></div>')
+    css = """<style>
+    .cf-cards{display:flex;gap:10px;flex-wrap:wrap}.cf-card{border:1px solid var(--border);border-radius:8px;padding:10px 14px;min-width:150px;background:var(--card)}
+    .cf-num{font-size:26px;font-weight:800}.cf-lbl{font-size:12px;color:var(--text-muted)}
+    .cf-chip{display:inline-block;color:#fff;border-radius:12px;padding:2px 9px;font-size:11px;font-weight:600;white-space:nowrap}
+    .cf-tab{width:100%;border-collapse:collapse;font-size:12.5px}.cf-tab th{background:var(--bg-subtle);padding:7px;text-align:left;position:sticky;top:0}
+    .cf-tab td{padding:7px;vertical-align:top;border-top:1px solid var(--border)}.cf-z1{background:var(--bg-subtle)}
+    </style>"""
+    js = """<script>
+    function cfFiltrar(v){document.querySelectorAll('.cf-tab tbody tr').forEach(function(tr){
+      var st=tr.getAttribute('data-st'); var pend=(st!=='ok' && st!=='deferido' && st!=='folha');
+      tr.style.display=(v==='todos'||pend)?'':'none';});}
+    </script>"""
+    topo = (f'<div class="page-header"><h1>🔎 Conferência com o Ponto — {meses[res["mes"]]}/{res["ano"]}</h1></div>'
+            f'<div class="page-actions" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:6px;">'
+            f'<a class="btn btn-primary" href="/administrativo/conferencia-ponto/excel/{token}">📥 Baixar relatório em Excel</a>'
+            f'<a class="btn" href="/administrativo/conferencia-ponto">← Nova conferência</a>'
+            f'<label style="margin:0 0 0 auto;font-size:13px;">Mostrar <select onchange="cfFiltrar(this.value)"><option value="todos">Tudo</option><option value="pend">Só pendências (sem ✅, 🔵 ou 🟣)</option></select></label></div>')
+    corpo = ""
+    if res.get("diario") is not None:
+        corpo += cards(res["cont_diario"], "Ocorrências do ponto (dias com falta ou desconto)") + tabela(res["diario"], "dia")
+    if res["faltas"] or (res.get("diario") is None and not res["descontos"]):
+        corpo += cards(res["cont_faltas"], "Planilha de FALTAS") + tabela(res["faltas"], "falta")
+    if res["descontos"]:
+        corpo += cards(res["cont_desc"], "Planilha de DESCONTOS") + tabela(res["descontos"], "desc")
+    return css + topo + avisos + corpo + js
+
+
+def _conf_excel(res) -> bytes:
+    wb = Workbook()
+    meses = ["", "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho", "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"]
+    cores = {"ok": "DCFCE7", "parcial": "FEF9C3", "fora": "FFEDD5", "nenhuma": "FEE2E2", "sem_cadastro": "E5E7EB", "sem_dia": "E5E7EB", "deferido": "DBEAFE", "folha": "EDE9FE"}
+    cab_fill = PatternFill(start_color="4B5563", end_color="4B5563", fill_type="solid")
+
+    ws = wb.active
+    ws.title = "Resumo"
+    ws.append([f"Conferência com o ponto — {meses[res['mes']]}/{res['ano']}"]); ws["A1"].font = Font(bold=True, size=14)
+    ws.append([])
+    blocos = []
+    if res.get("diario") is not None:
+        blocos.append(("Ocorrências do ponto (dias com falta ou desconto)", res["cont_diario"]))
+    if res["faltas"] or (res.get("diario") is None and not res["descontos"]):
+        blocos.append(("Planilha de FALTAS", res["cont_faltas"]))
+    if res["descontos"]:
+        blocos.append(("Planilha de DESCONTOS", res["cont_desc"]))
+    for titulo, cont in blocos:
+        ws.append([titulo]); ws.cell(ws.max_row, 1).font = Font(bold=True)
+        for k, v in cont.items():
+            ws.append([CONF_STATUS[k][0], v])
+        ws.append([])
+    if res["avisos"]:
+        ws.append(["Avisos"]); ws.cell(ws.max_row, 1).font = Font(bold=True)
+        for a in res["avisos"]:
+            ws.append([a])
+    ws.column_dimensions["A"].width = 70
+
+    def folha(nome, lista, tipo):
+        w = wb.create_sheet(nome)
+        cab = ["Matrícula", "Nome", "Cargo", "Desconto / motivo no ponto", "Obs. da planilha", "Dia", "Conferência",
+               "Justificativa cadastrada", "Período cadastrado", "Horário", "O que o servidor escreveu",
+               "Link do documento", "Envio ao Drive", "Cadastrada em", "Como achei a pessoa"]
+        w.append(cab)
+        for c in w[1]:
+            c.font = Font(bold=True, color="FFFFFF"); c.fill = cab_fill; c.alignment = Alignment(horizontal="center", wrap_text=True)
+        for it in lista:
+            det = (f'{it["situacao"]} · {it["quantitativo"]} dia(s)' if tipo == "desc" else it["motivo_ponto"])
+            for i, a in _conf_linhas(it):
+                if tipo == "dia":
+                    det = i.get("detalhe", "")
+                per = ""
+                if a:
+                    per = _fmt_data_br(a["ini"]) + (f' a {_fmt_data_br(a["fim"])}' if a["fim"] != a["ini"] else "")
+                w.append([it["matricula"], it["nome"], it["cargo"], det, it["obs"], i["dia"], CONF_STATUS[i["status"]][0],
+                          a["tipo_label"] if a else "", per, (a["horario"] if a and a["horario"] != "—" else ""),
+                          a["obs"] if a else "", a["link"] if a else "",
+                          {"enviado": "enviado", "erro": "FALHA no envio", "sem_documento": "sem documento"}.get(a["status_upload"], a["status_upload"]) if a else "",
+                          a["criado_em"] if a else "", it["via"] or "não encontrado"])
+                w.cell(w.max_row, 7).fill = PatternFill(start_color=cores[i["status"]], end_color=cores[i["status"]], fill_type="solid")
+                if a and a["link"]:
+                    c = w.cell(w.max_row, 12); c.hyperlink = a["link"]; c.font = Font(color="0563C1", underline="single")
+        for n, larg in enumerate([11, 34, 22, 30, 24, 12, 34, 24, 24, 14, 44, 44, 14, 16, 18], start=1):
+            w.column_dimensions[get_column_letter(n)].width = larg
+        w.freeze_panes = "C2"
+        for row in w.iter_rows(min_row=2):
+            for c in row:
+                c.alignment = Alignment(wrap_text=True, vertical="top")
+
+    if res.get("diario") is not None:
+        folha("Ponto x Sistema", res["diario"], "dia")
+    if res["faltas"]:
+        folha("Faltas x Sistema", res["faltas"], "falta")
+    if res["descontos"]:
+        folha("Descontos x Sistema", res["descontos"], "desc")
+    if len(wb.sheetnames) == 1:
+        folha("Faltas x Sistema", res["faltas"], "falta")
+    buf = BytesIO(); wb.save(buf)
+    return buf.getvalue()
+
+
+def _conf_dir():
+    import tempfile
+    d = os.path.join(tempfile.gettempdir(), "conferencia_ponto")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+@app.get("/administrativo/conferencia-ponto", response_class=HTMLResponse)
+def form_conferencia_ponto(request: Request):
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/", status_code=303)
+    hoje = date.today()
+    mes_ant = hoje.month - 1 or 12
+    ano_ant = hoje.year if hoje.month > 1 else hoje.year - 1
+    meses = ["", "Janeiro", "Fevereiro", "Março", "Abril", "Maio", "Junho", "Julho", "Agosto", "Setembro", "Outubro", "Novembro", "Dezembro"]
+    opts = "".join(f'<option value="{i}"{" selected" if i == mes_ant else ""}>{meses[i]}</option>' for i in range(1, 13))
+    content = f"""
+        <div class="page-header"><h1>🔎 Conferência com o Ponto</h1>
+        <p class="subtitle">Suba as planilhas do ponto eletrônico e o sistema cruza com as Justificativas cadastradas pelos servidores.</p></div>
+        <form action="/administrativo/conferencia-ponto" method="post" enctype="multipart/form-data" style="max-width:640px;">
+            <div style="display:flex;gap:12px;flex-wrap:wrap;">
+                <label style="flex:1 1 160px;">Mês das planilhas <select name="mes">{opts}</select></label>
+                <label style="flex:1 1 120px;">Ano <input type="number" name="ano" value="{ano_ant}" min="2024" max="2035" required></label>
+                <label style="flex:2 1 220px;">Só a unidade que contém <input type="text" name="unidade" value="WALMIR"></label>
+            </div>
+            <label><strong>Planilha do ponto — modelo "Consulta"</strong> (uma linha por dia/turno, com "Data Escala" e "Situação Frequencia")
+                <input type="file" name="arquivo_consulta" accept=".xlsx"></label>
+            <p style="font-size:12px;color:var(--text-muted);margin:-4px 0 10px 0;">O mês é lido das datas da planilha. Só entram os dias com falta ou desconto; dias já deferidos pelo ponto e férias/licença lançadas na folha aparecem separados, sem contar como pendência.</p>
+            <details style="margin-bottom:10px;"><summary style="cursor:pointer;font-size:13px;">Modelos antigos (relação de frequência — faltas / descontos)</summary>
+            <label>Planilha de FALTAS (relação de frequência — faltas)
+                <input type="file" name="arquivo_faltas" accept=".xlsx"></label>
+            <label>Planilha de DESCONTOS (relação de frequência — descontos)
+                <input type="file" name="arquivo_descontos" accept=".xlsx"></label></details>
+            <div class="tip">Pode subir só uma das duas. Na planilha de descontos, se a coluna "Dias" estiver preenchida (ex.: 16,23,30), o sistema confere dia a dia. As planilhas não ficam guardadas: o relatório gerado fica disponível por 24 horas para baixar.</div>
+            <div class="page-actions"><button type="submit" class="btn btn-primary">Gerar relatório</button></div>
+        </form>"""
+    return HTMLResponse(render_page("Conferência com o Ponto", content, active="administrativo-conferencia"))
+
+
+@app.post("/administrativo/conferencia-ponto", response_class=HTMLResponse)
+async def gerar_conferencia_ponto(request: Request, mes: int = Form(...), ano: int = Form(...), unidade: str = Form("WALMIR"),
+                                  arquivo_faltas: Optional[UploadFile] = File(None), arquivo_descontos: Optional[UploadFile] = File(None),
+                                  arquivo_consulta: Optional[UploadFile] = File(None)):
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/", status_code=303)
+
+    def erro(msg):
+        return HTMLResponse(render_page("Conferência com o Ponto", f'<div class="page-header"><h1>Não consegui gerar</h1></div><p>{html.escape(msg)}</p><a href="/administrativo/conferencia-ponto" class="btn">Voltar</a>', active="administrativo-conferencia"))
+
+    if not (1 <= mes <= 12):
+        return erro("Mês inválido.")
+    faltas, descontos, consulta = [], [], []
+    filtro = _conf_norm(unidade)
+    try:
+        # O modelo "Consulta" é reconhecido pelos títulos, em qualquer um dos três campos de arquivo.
+        for campo in (arquivo_consulta, arquivo_faltas, arquivo_descontos):
+            if campo is None or not campo.filename:
+                continue
+            dados = await campo.read()
+            if _conf_eh_consulta(dados):
+                consulta += [x for x in _conf_ler_consulta(dados) if filtro in _conf_norm(x["unidade"])]
+            elif campo is arquivo_faltas:
+                faltas = [x for x in _conf_ler_planilha(dados) if filtro in _conf_norm(x["unidade"])]
+            elif campo is arquivo_descontos:
+                descontos = [x for x in _conf_ler_planilha(dados) if filtro in _conf_norm(x["unidade"])]
+            else:
+                faltas = [x for x in _conf_ler_planilha(dados) if filtro in _conf_norm(x["unidade"])]
+    except Exception as e:
+        return erro(f"Problema ao ler a planilha: {e}")
+    if not faltas and not descontos and not consulta:
+        return erro(f"Nenhuma linha com falta ou desconto encontrada. Confira se subiu ao menos uma planilha .xlsx e se a unidade '{unidade}' aparece nela (coluna Local/Unidade).")
+
+    conn = get_db()
+    res = _conf_montar(conn, faltas, descontos, mes, ano) if (faltas or descontos) else None
+    if consulta:
+        res_c = _conf_montar_consulta(conn, consulta, mes, ano)
+        if res is None:
+            res = res_c
+        else:
+            res["diario"] = res_c["diario"]; res["cont_diario"] = res_c["cont_diario"]; res["avisos"] += res_c["avisos"]
+    conn.close()
+
+    # guarda o Excel por 24h (pasta temporária do servidor) para o botão de download
+    pasta = _conf_dir()
+    import time as _t
+    for f in os.listdir(pasta):
+        fp = os.path.join(pasta, f)
+        try:
+            if _t.time() - os.path.getmtime(fp) > 86400:
+                os.remove(fp)
+        except OSError:
+            pass
+    token = secrets.token_urlsafe(16)
+    with open(os.path.join(pasta, f"{token}.xlsx"), "wb") as fh:
+        fh.write(_conf_excel(res))
+    with open(os.path.join(pasta, f"{token}.nome"), "w") as fh:
+        fh.write(f"conferencia_ponto_{ano}_{mes:02d}.xlsx")
+    return HTMLResponse(render_page("Conferência com o Ponto", _conf_html(res, token), active="administrativo-conferencia"))
+
+
+@app.get("/administrativo/conferencia-ponto/excel/{token}")
+def baixar_conferencia_ponto(request: Request, token: str):
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/", status_code=303)
+    if not re.fullmatch(r"[A-Za-z0-9_-]{10,40}", token):
+        return RedirectResponse("/administrativo/conferencia-ponto", status_code=303)
+    caminho = os.path.join(_conf_dir(), f"{token}.xlsx")
+    if not os.path.exists(caminho):
+        return HTMLResponse(render_page("Conferência com o Ponto", '<div class="page-header"><h1>Relatório expirado</h1></div><p>Os relatórios ficam disponíveis por 24 horas. Gere novamente.</p><a href="/administrativo/conferencia-ponto" class="btn btn-primary">Nova conferência</a>', active="administrativo-conferencia"))
+    nome = "conferencia_ponto.xlsx"
+    try:
+        nome = open(os.path.join(_conf_dir(), f"{token}.nome")).read().strip() or nome
+    except OSError:
+        pass
+    with open(caminho, "rb") as fh:
+        dados = fh.read()
+    return StreamingResponse(BytesIO(dados), media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                             headers={"Content-Disposition": f"attachment; filename={nome}"})
+
+
+
+# ============ ATESTADOS MÉDICOS DE ALUNOS (27/08/2026) ============
+# Mesma estrutura das Justificativas para o Ponto (afastamentos de profissionais), mas
+# pra estudantes. Só Apoio Educacional, Gestão e Admin enxergam esse módulo — não
+# aparece pra docentes comuns. Editar/excluir é exclusivo de Gestão/Admin (Apoio só
+# cadastra) — a pedido.
+
+def _pode_ver_atestados_alunos(prof) -> bool:
+    return bool(prof and (prof.get("is_admin") or prof.get("is_gestor") or prof.get("papel") in ("apoio", "gestao")))
+
+
+def _pode_editar_atestados_alunos(prof) -> bool:
+    return bool(prof and (prof.get("is_admin") or prof.get("is_gestor") or prof.get("papel") == "gestao"))
+
+
+@app.get("/administrativo/atestados-alunos/novo", response_class=HTMLResponse)
+def form_novo_atestado_aluno(request: Request, aluno_id: Optional[str] = None):
+    prof = get_current_professor(request)
+    if not _pode_ver_atestados_alunos(prof):
+        return RedirectResponse("/", status_code=303)
+
+    conn = get_db()
+    turmas = conn.execute("SELECT id, nome, ano_letivo FROM turmas ORDER BY ano_letivo DESC, nome").fetchall()
+    alunos_todos = conn.execute("SELECT id, turma_id, nome FROM alunos ORDER BY nome").fetchall()
+    conn.close()
+    opts_turmas = "".join(f'<option value="{t["id"]}">{t["nome"]} ({t["ano_letivo"]})</option>' for t in turmas)
+
+    alunos_por_turma = {}
+    for a in alunos_todos:
+        alunos_por_turma.setdefault(a["turma_id"], []).append({"id": a["id"], "nome": a["nome"]})
+    alunos_por_turma_json = json.dumps(alunos_por_turma, ensure_ascii=False)
+
+    # Se veio com aluno_id na URL (atalho da tela inicial), pré-seleciona turma e aluno
+    # ao carregar a página — 28/08/2026.
+    aluno_id_int = int(aluno_id) if aluno_id and aluno_id.strip().isdigit() else None
+    turma_pre_selecionada = None
+    if aluno_id_int:
+        aluno_encontrado = next((a for a in alunos_todos if a["id"] == aluno_id_int), None)
+        if aluno_encontrado:
+            turma_pre_selecionada = aluno_encontrado["turma_id"]
+    pre_selecao_js = (
+        f"document.getElementById('sel-turma-atestado').value = '{turma_pre_selecionada}'; "
+        f"_atualizarAlunosAtestado(document.getElementById('sel-turma-atestado'), {aluno_id_int});"
+        if turma_pre_selecionada else ""
+    )
+
+    content = f"""
+        <div class="page-header">
+            <h1>🩺 Novo Atestado Médico de Aluno</h1>
+            <p class="subtitle">Registre o período do atestado — não é necessário anexar arquivo, só os dados.</p>
+        </div>
+        <form action="/administrativo/atestados-alunos/novo" method="post">
+            <div style="display:flex; flex-wrap:wrap; gap:14px;">
+                <label style="flex:1 1 220px; margin:0;">Turma
+                    <select id="sel-turma-atestado" required onchange="_atualizarAlunosAtestado(this)">
+                        <option value="">— selecione —</option>
+                        {opts_turmas}
+                    </select>
+                </label>
+                <label style="flex:1 1 220px; margin:0;">Aluno
+                    <select name="aluno_id" id="sel-aluno-atestado" required>
+                        <option value="">— selecione a turma primeiro —</option>
+                    </select>
+                </label>
+            </div>
+            <div style="display:flex; flex-wrap:wrap; gap:14px;">
+                <label style="flex:1 1 200px;">Data de início
+                    <input type="date" name="data_inicio" required>
+                </label>
+                <label style="flex:1 1 200px;">Data de término
+                    <input type="date" name="data_fim" required>
+                </label>
+            </div>
+            <p style="font-size:12px; color:var(--text-muted); margin-top:-8px;">Pra um único dia, use a mesma data nos dois campos.</p>
+            <label>Observação (opcional)
+                <textarea name="observacao" rows="3" placeholder="Algum detalhe adicional, se necessário"></textarea>
+            </label>
+            <div class="page-actions">
+                <button type="submit" class="btn btn-primary">Registrar atestado</button>
+                <a href="/administrativo/atestados-alunos" class="btn">Ver atestados cadastrados</a>
+            </div>
+        </form>
+        <script>
+        const _alunosPorTurmaAtestado = {alunos_por_turma_json};
+        function _atualizarAlunosAtestado(selTurma, alunoIdPreSelecionado) {{
+            const selAluno = document.getElementById('sel-aluno-atestado');
+            const lista = _alunosPorTurmaAtestado[selTurma.value] || [];
+            lista.sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'));
+            selAluno.innerHTML = '<option value="">— selecione —</option>' +
+                lista.map(a => `<option value="${{a.id}}">${{a.nome}}</option>`).join('');
+            if (alunoIdPreSelecionado) {{ selAluno.value = String(alunoIdPreSelecionado); }}
+        }}
+        {pre_selecao_js}
+        </script>
+    """
+    return HTMLResponse(render_page("Novo Atestado de Aluno", content, active="atestados-alunos-novo"))
+
+
+@app.post("/administrativo/atestados-alunos/novo", response_class=HTMLResponse)
+async def criar_atestado_aluno(request: Request, aluno_id: int = Form(...), data_inicio: str = Form(...),
+                                data_fim: str = Form(...), observacao: str = Form("")):
+    prof = get_current_professor(request)
+    if not _pode_ver_atestados_alunos(prof):
+        return RedirectResponse("/", status_code=303)
+
+    conn = get_db()
+    aluno = conn.execute("SELECT nome FROM alunos WHERE id = ?", (aluno_id,)).fetchone()
+    if not aluno:
+        conn.close()
+        return HTMLResponse(render_page("Erro", '<div class="page-header"><h1>Erro</h1></div><p>Aluno não encontrado.</p><a href="/administrativo/atestados-alunos/novo" class="btn">Voltar</a>', active="atestados-alunos-novo"))
+
+    # Confere as datas ANTES de gravar — um atestado com data vazia/inválida derrubava a
+    # tela inteira de listagem pra todo mundo depois (12/09/2026, corrigindo bug
+    # relatado por Felipe).
+    try:
+        if date.fromisoformat(data_inicio) > date.fromisoformat(data_fim):
+            raise ValueError("data_inicio depois de data_fim")
+    except ValueError:
+        conn.close()
+        return HTMLResponse(render_page("Erro", '<div class="page-header"><h1>Erro</h1></div><p>Data de início e término precisam ser válidas, e a data de início não pode ser depois da data de término.</p><a href="/administrativo/atestados-alunos/novo" class="btn">Voltar</a>', active="atestados-alunos-novo"))
+
+    # Sem anexo — só os dados (28/08/2026, a pedido). Fica sem status_upload/arquivo,
+    # já que não há mais upload pro Drive nesse fluxo.
+    conn.execute("""
+        INSERT INTO atestados_alunos (aluno_id, data_inicio, data_fim, observacao, criado_por_professor_id)
+        VALUES (?, ?, ?, ?, ?)
+    """, (aluno_id, data_inicio, data_fim, observacao.strip() or None, prof["id"]))
+    conn.commit()
+    conn.close()
+
+    content = f"""
+        <div class="page-header"><h1>✅ Atestado registrado</h1></div>
+        <p>Aluno: <strong>{aluno["nome"]}</strong> · Período: {_fmt_data_br(data_inicio)} a {_fmt_data_br(data_fim)}</p>
+        <div class="page-actions" style="margin-top:16px;">
+            <a href="/administrativo/atestados-alunos" class="btn btn-primary">Ver atestados cadastrados</a>
+            <a href="/administrativo/atestados-alunos/novo" class="btn">Novo atestado</a>
+        </div>
+    """
+    return HTMLResponse(render_page("Atestado registrado", content, active="atestados-alunos-novo"))
+
+
+def _atestados_dias(r) -> tuple:
+    """(dias corridos, dias úteis seg-sex) de um atestado; (None, None) se a data for inválida."""
+    try:
+        ini, fim = date.fromisoformat(r["data_inicio"]), date.fromisoformat(r["data_fim"])
+    except (ValueError, TypeError):
+        return None, None
+    if fim < ini:
+        return None, None
+    corridos = (fim - ini).days + 1
+    uteis = sum(1 for i in range(corridos) if (ini + timedelta(days=i)).weekday() < 5)
+    return corridos, uteis
+
+
+def _atestados_filtrar(conn, nome: str = "", turma_id: Optional[int] = None, de: str = "", ate: str = "",
+                       aluno_id: Optional[int] = None) -> list:
+    """Atestados de alunos com os filtros da tela (24/11/2026): nome (parte do nome, sem
+    ligar para acentos/maiúsculas), turma, período (atestados que tocam o período) e aluno."""
+    cond, params = [], []
+    if turma_id:
+        cond.append("al.turma_id = ?"); params.append(turma_id)
+    if aluno_id:
+        cond.append("al.id = ?"); params.append(aluno_id)
+    if de:
+        cond.append("at.data_fim >= ?"); params.append(de)
+    if ate:
+        cond.append("at.data_inicio <= ?"); params.append(ate)
+    where = (" AND " + " AND ".join(cond)) if cond else ""
+    linhas = conn.execute(f"""
+        SELECT at.*, al.nome AS aluno_nome, al.id AS aluno_id_, t.nome AS turma_nome, t.ano_letivo AS ano_letivo
+        FROM atestados_alunos at
+        JOIN alunos al ON al.id = at.aluno_id
+        JOIN turmas t ON t.id = al.turma_id
+        WHERE 1=1 {where}
+        ORDER BY at.data_inicio DESC
+    """, params).fetchall()
+    busca = _nome_comparavel(nome)
+    if busca:
+        linhas = [r for r in linhas if busca in _nome_comparavel(r["aluno_nome"])]
+    return linhas
+
+
+def _data_iso_ou_vazio(v) -> str:
+    v = (v or "").strip()
+    try:
+        return date.fromisoformat(v).isoformat()
+    except ValueError:
+        return ""
+
+
+@app.get("/administrativo/atestados-alunos", response_class=HTMLResponse)
+def listar_atestados_alunos(request: Request, turma_id: Optional[str] = None, nome: str = "", de: str = "", ate: str = ""):
+    prof = get_current_professor(request)
+    if not _pode_ver_atestados_alunos(prof):
+        return RedirectResponse("/", status_code=303)
+    turma_id_int = int(turma_id) if turma_id and turma_id.strip().isdigit() else None
+    pode_editar = _pode_editar_atestados_alunos(prof)
+    nome = (nome or "").strip()[:80]
+    de, ate = _data_iso_ou_vazio(de), _data_iso_ou_vazio(ate)
+
+    conn = get_db()
+    turmas = conn.execute("SELECT id, nome FROM turmas ORDER BY nome").fetchall()
+    registros = _atestados_filtrar(conn, nome, turma_id_int, de, ate)
+    nomes_alunos = sorted({r["aluno_nome"] for r in conn.execute(
+        "SELECT DISTINCT al.nome AS aluno_nome FROM atestados_alunos at JOIN alunos al ON al.id = at.aluno_id").fetchall()})
+    conn.close()
+
+    opts_turmas = '<option value="">— todas as turmas —</option>' + "".join(
+        f'<option value="{t["id"]}"{" selected" if turma_id_int == t["id"] else ""}>{html.escape(t["nome"])}</option>' for t in turmas
+    )
+    tem_filtro = bool(nome or turma_id_int or de or ate)
+    qs = urllib.parse.urlencode({k: v for k, v in (("nome", nome), ("turma_id", turma_id_int or ""), ("de", de), ("ate", ate)) if v})
+
+    total_corridos = total_uteis = 0
+    if not registros:
+        msg_vazio = "Nenhum atestado encontrado com esses filtros." if tem_filtro else "Nenhum atestado registrado ainda."
+        linhas = f'<tr><td colspan="{7 if pode_editar else 6}" style="padding:16px; text-align:center; color:var(--text-muted);">{msg_vazio}</td></tr>'
+    else:
+        linhas = ""
+        for r in registros:
+            # Um único registro com data ausente/mal formada não pode derrubar a página
+            # inteira pra todo mundo — 12/09/2026, corrigindo o erro relatado por Felipe
+            # (a tela toda ficava fora do ar por causa de 1 registro incompleto).
+            corridos, uteis = _atestados_dias(r)
+            total_corridos += corridos or 0
+            total_uteis += uteis or 0
+            acoes_html = ""
+            if pode_editar:
+                acoes_html = (
+                    f'<a href="/administrativo/atestados-alunos/{r["id"]}/editar" class="btn" style="padding:3px 8px; font-size:11px;">✏️</a> '
+                    f'<form method="post" action="/administrativo/atestados-alunos/{r["id"]}/excluir" style="display:inline;" onsubmit="return confirm(\'Excluir esse atestado?\');">'
+                    f'<button type="submit" class="btn" style="padding:3px 8px; font-size:11px; color:var(--red); border-color:var(--red);">🗑️</button></form>'
+                )
+            link_aluno = (f'<a href="/administrativo/atestados-alunos/relatorio?aluno_id={r["aluno_id_"]}" target="_blank" '
+                          f'title="Imprimir / PDF das faltas deste aluno" style="text-decoration:none;">🖨️</a>')
+            linhas += f"""<tr>
+                <td style="padding:8px;">{html.escape(r["aluno_nome"])} {link_aluno}</td>
+                <td style="padding:8px;">{html.escape(r["turma_nome"])}</td>
+                <td style="padding:8px;">{_fmt_data_br(r["data_inicio"])} a {_fmt_data_br(r["data_fim"])}</td>
+                <td style="padding:8px; text-align:center;">{corridos if corridos is not None else "—"}</td>
+                <td style="padding:8px; text-align:center;">{uteis if uteis is not None else "—"}</td>
+                <td style="padding:8px; font-size:12px; color:var(--text-muted);">{html.escape(r["observacao"] or "—")}</td>
+                {f'<td style="padding:8px; white-space:nowrap;">{acoes_html}</td>' if pode_editar else ""}
+            </tr>"""
+
+    opts_nomes = "".join(f'<option value="{html.escape(n, quote=True)}"></option>' for n in nomes_alunos)
+    resumo = ""
+    if registros:
+        n_alunos = len({r["aluno_id_"] for r in registros})
+        resumo = (f'<div style="font-size:13px; color:var(--text-muted); margin:0 0 8px;">{len(registros)} atestado(s) · '
+                  f'{n_alunos} aluno(s) · <strong>{total_corridos}</strong> dia(s) corrido(s) · <strong>{total_uteis}</strong> dia(s) útil(eis) (seg. a sex.)</div>')
+
+    content = f"""
+        <div class="page-header">
+            <h1>🩺 Atestados Médicos de Alunos</h1>
+        </div>
+        <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:12px; margin-bottom:14px;">
+            <a href="/administrativo/atestados-alunos/novo" class="btn btn-primary">+ Novo atestado</a>
+        </div>
+        <form method="get" class="card" style="padding:12px 14px; margin-bottom:12px; display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end;">
+            <label style="margin:0; flex:2 1 240px;">🔎 Pesquisar por nome
+                <input type="search" name="nome" value="{html.escape(nome, quote=True)}" list="atest-nomes" placeholder="Digite parte do nome do aluno" autocomplete="off">
+                <datalist id="atest-nomes">{opts_nomes}</datalist>
+            </label>
+            <label style="margin:0; flex:1 1 160px;">Turma <select name="turma_id">{opts_turmas}</select></label>
+            <label style="margin:0; flex:1 1 140px;">De <input type="date" name="de" value="{de}"></label>
+            <label style="margin:0; flex:1 1 140px;">Até <input type="date" name="ate" value="{ate}"></label>
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+                <button type="submit" class="btn btn-primary">Buscar</button>
+                {'<a href="/administrativo/atestados-alunos" class="btn">Limpar</a>' if tem_filtro else ""}
+                <a href="/administrativo/atestados-alunos/relatorio{("?" + qs) if qs else ""}" target="_blank" class="btn">🖨️ Imprimir / PDF</a>
+            </div>
+        </form>
+        <p style="font-size:12px; color:var(--text-muted); margin:0 0 8px;">O botão <strong>Imprimir / PDF</strong> gera o relatório das faltas justificadas com o que está filtrado acima
+        (para salvar em PDF, escolha "Salvar como PDF" na janela de impressão). O 🖨️ ao lado do nome gera o relatório só daquele aluno.</p>
+        {resumo}
+        <div style="overflow-x:auto;">
+        <table style="width:100%; border-collapse:collapse; font-size:13px;">
+            <thead><tr style="background:var(--bg-subtle);">
+                <th style="padding:8px; text-align:left;">Aluno</th>
+                <th style="padding:8px; text-align:left;">Turma</th>
+                <th style="padding:8px; text-align:left;">Período</th>
+                <th style="padding:8px;" title="Dias corridos (inclui sábado e domingo)">Dias</th>
+                <th style="padding:8px;" title="Dias de segunda a sexta dentro do período">Dias úteis</th>
+                <th style="padding:8px; text-align:left;">Observação</th>
+                {'<th style="padding:8px;">Ações</th>' if pode_editar else ""}
+            </tr></thead>
+            <tbody>{linhas}</tbody>
+        </table>
+        </div>
+    """
+    return HTMLResponse(render_page("Atestados de Alunos", content, active="atestados-alunos"))
+
+
+@app.get("/administrativo/atestados-alunos/relatorio", response_class=HTMLResponse)
+def relatorio_atestados_alunos(request: Request, turma_id: Optional[str] = None, nome: str = "", de: str = "", ate: str = "",
+                              aluno_id: Optional[str] = None):
+    """Relatório para imprimir / salvar em PDF das faltas justificadas por atestado médico
+    (24/11/2026, a pedido de Felipe). Agrupa por aluno, com subtotal de dias e, quando houver,
+    as faltas lançadas no boletim por trimestre (para conferência)."""
+    prof = get_current_professor(request)
+    if not _pode_ver_atestados_alunos(prof):
+        return RedirectResponse("/", status_code=303)
+    turma_id_int = int(turma_id) if turma_id and str(turma_id).strip().isdigit() else None
+    aluno_id_int = int(aluno_id) if aluno_id and str(aluno_id).strip().isdigit() else None
+    nome = (nome or "").strip()[:80]
+    de, ate = _data_iso_ou_vazio(de), _data_iso_ou_vazio(ate)
+
+    conn = get_db()
+    registros = _atestados_filtrar(conn, nome, turma_id_int, de, ate, aluno_id_int)
+    turma_nome = ""
+    if turma_id_int:
+        t = conn.execute("SELECT nome FROM turmas WHERE id = ?", (turma_id_int,)).fetchone()
+        turma_nome = t["nome"] if t else ""
+    por_aluno = {}
+    for r in registros:
+        por_aluno.setdefault(r["aluno_id_"], {"nome": r["aluno_nome"], "turma": r["turma_nome"], "ano": r["ano_letivo"], "itens": []})["itens"].append(r)
+    # Faltas lançadas no boletim (soma de todas as disciplinas) por trimestre — conferência.
+    faltas_boletim = {}
+    for aid, info in por_aluno.items():
+        linhas_f = conn.execute("""SELECT trimestre, SUM(faltas) AS total FROM boletim_faltas
+                                   WHERE aluno_id = ? AND ano = ? GROUP BY trimestre ORDER BY trimestre""",
+                                (aid, info["ano"])).fetchall()
+        faltas_boletim[aid] = {f["trimestre"]: f["total"] or 0 for f in linhas_f}
+    conn.close()
+
+    filtros = []
+    if aluno_id_int and por_aluno:
+        filtros.append(f"Aluno: {html.escape(next(iter(por_aluno.values()))['nome'])}")
+    if nome:
+        filtros.append(f"Nome contém: “{html.escape(nome)}”")
+    if turma_nome:
+        filtros.append(f"Turma: {html.escape(turma_nome)}")
+    if de or ate:
+        filtros.append(f"Período: {_fmt_data_br(de) if de else 'início'} a {_fmt_data_br(ate) if ate else 'hoje'}")
+    filtros_html = " · ".join(filtros) if filtros else "Todos os atestados registrados"
+
+    blocos = ""
+    tot_c = tot_u = tot_n = 0
+    for aid, info in sorted(por_aluno.items(), key=lambda kv: (_nome_comparavel(kv[1]["turma"]), _nome_comparavel(kv[1]["nome"]))):
+        itens = sorted(info["itens"], key=lambda r: r["data_inicio"] or "")
+        linhas = ""
+        sub_c = sub_u = 0
+        for r in itens:
+            c_, u_ = _atestados_dias(r)
+            sub_c += c_ or 0
+            sub_u += u_ or 0
+            linhas += (f'<tr><td>{_fmt_data_br(r["data_inicio"])}</td><td>{_fmt_data_br(r["data_fim"])}</td>'
+                       f'<td class="c">{c_ if c_ is not None else "—"}</td><td class="c">{u_ if u_ is not None else "—"}</td>'
+                       f'<td>{html.escape(r["observacao"] or "")}</td></tr>')
+        tot_c += sub_c; tot_u += sub_u; tot_n += len(itens)
+        fb = faltas_boletim.get(aid) or {}
+        linha_boletim = ""
+        if fb:
+            partes = " · ".join(f"{t}º tri: {fb[t]}" for t in sorted(fb))
+            linha_boletim = (f'<div class="fb">Faltas lançadas no boletim {info["ano"]} (aulas, todas as disciplinas): {partes} '
+                             f'· total {sum(fb.values())}</div>')
+        blocos += f"""
+        <div class="aluno">
+            <div class="aluno-cab"><strong>{html.escape(info["nome"])}</strong> <span>— Turma {html.escape(info["turma"])}</span></div>
+            <table>
+                <thead><tr><th>Início</th><th>Término</th><th class="c">Dias</th><th class="c">Dias úteis</th><th>Observação</th></tr></thead>
+                <tbody>{linhas}</tbody>
+                <tfoot><tr><td colspan="2">Total do aluno ({len(itens)} atestado{"s" if len(itens) != 1 else ""})</td>
+                    <td class="c">{sub_c}</td><td class="c">{sub_u}</td><td></td></tr></tfoot>
+            </table>
+            {linha_boletim}
+        </div>"""
+    if not blocos:
+        blocos = '<p style="text-align:center; color:#666; margin:30px 0;">Nenhum atestado encontrado com esses filtros.</p>'
+    resumo_geral = (f'<div class="resumo">{tot_n} atestado(s) · {len(por_aluno)} aluno(s) · {tot_c} dia(s) corrido(s) · '
+                    f'{tot_u} dia(s) útil(eis) de segunda a sexta</div>') if por_aluno else ""
+    meses = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho", "agosto", "setembro", "outubro", "novembro", "dezembro"]
+    hoje = date.today()
+    gerado = f"{hoje.day} de {meses[hoje.month - 1]} de {hoje.year}"
+
+    pagina = f"""<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8">
+<title>Atestados médicos — faltas justificadas</title>
+<style>
+    @media print {{ @page {{ size: A4; margin: 14mm; }} .no-print {{ display: none !important; }}
+                   body {{ -webkit-print-color-adjust: exact; print-color-adjust: exact; }} }}
+    body {{ margin: 0; background: #fff; font-family: Helvetica, Arial, sans-serif; color: #222; }}
+    .pag {{ padding: 14px 20px; max-width: 780px; margin: 0 auto; font-size: 12px; }}
+    .cab {{ display: flex; align-items: center; justify-content: center; gap: 12px; margin-bottom: 4px; }}
+    h2 {{ text-align: center; margin: 10px 0 4px; font-size: 16px; }}
+    .filtros {{ text-align: center; color: #555; font-size: 11px; margin-bottom: 12px; }}
+    .resumo {{ background: #f3f4f6; border-radius: 4px; padding: 6px 10px; margin-bottom: 12px; font-size: 12px; }}
+    .aluno {{ margin-bottom: 14px; break-inside: avoid; page-break-inside: avoid; }}
+    .aluno-cab {{ font-size: 13px; border-bottom: 2px solid #333; padding-bottom: 3px; margin-bottom: 4px; }}
+    .aluno-cab span {{ color: #555; font-weight: 400; }}
+    table {{ width: 100%; border-collapse: collapse; font-size: 11.5px; }}
+    th, td {{ border: 1px solid #bbb; padding: 4px 6px; text-align: left; vertical-align: top; }}
+    th {{ background: #eee; }}
+    td.c, th.c {{ text-align: center; width: 70px; }}
+    tfoot td {{ font-weight: 700; background: #fafafa; }}
+    .fb {{ font-size: 11px; color: #444; margin-top: 4px; }}
+    .rodape {{ font-size: 9px; color: #888; border-top: 1px solid #ddd; padding-top: 5px; margin-top: 24px; text-align: center; }}
+    .acoes {{ text-align: center; margin: 10px 0 16px; }}
+    .acoes button, .acoes a {{ font-size: 13px; padding: 7px 14px; margin: 0 4px; cursor: pointer; }}
+</style>
+</head><body>
+<div class="pag">
+    <div class="acoes no-print">
+        <button onclick="window.print()">🖨️ Imprimir / Salvar PDF</button>
+        <a href="javascript:window.close()">Fechar</a>
+    </div>
+    <div class="cab">
+        <img src="/static/imagens/logo_walmir.png" alt="" style="height:44px; width:auto;">
+        <div style="text-align:center;">
+            <div style="font-weight:700; font-size:15px;">E.M Walmir de Freitas Monteiro</div>
+            <div style="font-size:12px; color:#555;">Volta Redonda — RJ</div>
+        </div>
+    </div>
+    <h2>ATESTADOS MÉDICOS — FALTAS JUSTIFICADAS</h2>
+    <div class="filtros">{filtros_html}</div>
+    {resumo_geral}
+    {blocos}
+    <div class="rodape">Dias = dias corridos do atestado (inclui sábado e domingo) · Dias úteis = segunda a sexta dentro do período
+    (feriados e recessos não são descontados).<br>Gerado pelo Sistema Pedagógico — E.M Walmir de Freitas Monteiro · {gerado}</div>
+</div>
+<script>window.onload = function() {{ setTimeout(function() {{ window.print(); }}, 400); }};</script>
+</body></html>"""
+    return HTMLResponse(pagina)
+
+
+@app.get("/administrativo/atestados-alunos/{atestado_id}/editar", response_class=HTMLResponse)
+def form_editar_atestado_aluno(request: Request, atestado_id: int):
+    prof = get_current_professor(request)
+    if not _pode_editar_atestados_alunos(prof):
+        return RedirectResponse("/", status_code=303)
+    conn = get_db()
+    r = conn.execute("""
+        SELECT at.*, al.nome AS aluno_nome FROM atestados_alunos at
+        JOIN alunos al ON al.id = at.aluno_id WHERE at.id = ?
+    """, (atestado_id,)).fetchone()
+    conn.close()
+    if not r:
+        return HTMLResponse(render_page("Erro", '<div class="empty">Atestado não encontrado.</div>', active=""))
+
+    content = f"""
+        <div class="page-header"><h1>✏️ Editar Atestado — {r["aluno_nome"]}</h1></div>
+        <form action="/administrativo/atestados-alunos/{atestado_id}/editar" method="post">
+            <div style="display:flex; flex-wrap:wrap; gap:14px;">
+                <label style="flex:1 1 200px;">Data de início<input type="date" name="data_inicio" value="{r["data_inicio"]}" required></label>
+                <label style="flex:1 1 200px;">Data de término<input type="date" name="data_fim" value="{r["data_fim"]}" required></label>
+            </div>
+            <label>Observação<textarea name="observacao" rows="3">{r["observacao"] or ""}</textarea></label>
+            <div class="page-actions">
+                <button type="submit" class="btn btn-primary">Salvar alterações</button>
+                <a href="/administrativo/atestados-alunos" class="btn">Cancelar</a>
+            </div>
+        </form>
+    """
+    return HTMLResponse(render_page("Editar Atestado", content, active="atestados-alunos"))
+
+
+@app.post("/administrativo/atestados-alunos/{atestado_id}/editar")
+async def salvar_edicao_atestado_aluno(request: Request, atestado_id: int, data_inicio: str = Form(...),
+                                        data_fim: str = Form(...), observacao: str = Form("")):
+    prof = get_current_professor(request)
+    if not _pode_editar_atestados_alunos(prof):
+        return RedirectResponse("/", status_code=303)
+    try:
+        if date.fromisoformat(data_inicio) > date.fromisoformat(data_fim):
+            raise ValueError("data_inicio depois de data_fim")
+    except ValueError:
+        return HTMLResponse(render_page("Erro", '<div class="page-header"><h1>Erro</h1></div><p>Data de início e término precisam ser válidas, e a data de início não pode ser depois da data de término.</p><a href="/administrativo/atestados-alunos" class="btn">Voltar</a>', active="atestados-alunos"))
+    conn = get_db()
+    conn.execute("""UPDATE atestados_alunos SET data_inicio=?, data_fim=?, observacao=?, atualizado_em=CURRENT_TIMESTAMP WHERE id=?""",
+                 (data_inicio, data_fim, observacao.strip() or None, atestado_id))
+    conn.commit()
+    conn.close()
+    return RedirectResponse("/administrativo/atestados-alunos", status_code=303)
+
+
+@app.post("/administrativo/atestados-alunos/{atestado_id}/excluir")
+def excluir_atestado_aluno(request: Request, atestado_id: int):
+    prof = get_current_professor(request)
+    if not _pode_editar_atestados_alunos(prof):
+        return RedirectResponse("/", status_code=303)
+    # Só apaga o registro do banco — o arquivo no Drive fica, por segurança (evita perda
+    # de documento por exclusão acidental) — 27/08/2026.
+    conn = get_db()
+    conn.execute("DELETE FROM atestados_alunos WHERE id = ?", (atestado_id,))
+    conn.commit()
+    conn.close()
+    return RedirectResponse("/administrativo/atestados-alunos", status_code=303)
+
+
+# ============ OCORRÊNCIAS DISCIPLINARES (ORIENTAÇÃO EDUCACIONAL) — 28/08/2026 ============
+# Registro de ocorrência disciplinar de aluno, com documento formatado (cabeçalho da
+# escola, igual boletim/prova) gerado sob demanda pra impressão/PDF — sem depender de
+# upload nem de IA externa (Gemini Workspace ≠ Gemini API, ver conversa). Só Orientação
+# Educacional, Gestão e Admin acessam.
+
+def _pode_ver_ocorrencias(prof) -> bool:
+    return bool(prof and (prof.get("is_admin") or prof.get("is_gestor") or prof.get("papel") in ("orientacao", "gestao")))
+
+
+def _pode_editar_ocorrencias(prof) -> bool:
+    return bool(prof and (prof.get("is_admin") or prof.get("is_gestor") or prof.get("papel") == "gestao"))
+
+
+def _assinantes_normalizar(nomes, cargos):
+    """Monta a lista [{nome, cargo}] a partir dos campos do formulário, ignorando linhas
+    sem nome (22/10/2026)."""
+    out = []
+    nomes = nomes or []
+    cargos = cargos or []
+    for i, n in enumerate(nomes):
+        n = (n or "").strip()
+        if not n:
+            continue
+        c = (cargos[i] if i < len(cargos) else "") or ""
+        out.append({"nome": n[:120], "cargo": c.strip()[:120]})
+    return out[:8]
+
+
+def _assinantes_carregar(valor):
+    try:
+        lista = json.loads(valor) if valor else []
+    except Exception:
+        return []
+    return [x for x in lista if isinstance(x, dict) and x.get("nome")]
+
+
+def _assinantes_widget_html(conn, assinantes_iniciais):
+    """Bloco do formulário 'Profissionais que assinarão o documento': linhas com Nome +
+    Cargo; o nome sugere os profissionais cadastrados (preenche o cargo sozinho) mas aceita
+    qualquer nome digitado (ex.: psicólogo, conselheiro tutelar, convidado)."""
+    profs = conn.execute("SELECT nome, cargo FROM professores ORDER BY nome").fetchall()
+    cargos_por_nome = {p["nome"]: (p["cargo"] or "") for p in profs}
+    opts = "".join(f'<option value="{html.escape(p["nome"])}"></option>' for p in profs)
+    iniciais = assinantes_iniciais or [{"nome": "", "cargo": ""}]
+    tpl = """
+    <fieldset id="assin-box" style="margin-top:14px;">
+        <legend>✍️ Profissionais que assinarão o documento</legend>
+        <p style="font-size:12px;color:var(--text-muted);margin:0 0 8px 0;">Comece a digitar para escolher um profissional cadastrado (o cargo preenche sozinho) ou escreva qualquer nome. Aparecem na linha de assinaturas do documento impresso, junto com a assinatura do aluno e do responsável.</p>
+        <datalist id="assin-lista">__OPTS__</datalist>
+        <div id="assin-linhas"></div>
+        <button type="button" class="btn" onclick="assinAdd('','')">➕ Adicionar profissional</button>
+    </fieldset>
+    <script>
+    var ASSIN_CARGOS = __CARGOS__;
+    function assinAdd(nome, cargo) {
+        var d = document.createElement('div');
+        d.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;margin-bottom:6px;align-items:center;';
+        d.innerHTML = '<input type="text" name="assin_nome" list="assin-lista" placeholder="Nome do profissional" style="flex:2 1 220px;margin:0;">'
+            + '<input type="text" name="assin_cargo" placeholder="Cargo / função" style="flex:1 1 180px;margin:0;">'
+            + '<button type="button" class="btn" title="Remover" style="padding:2px 10px;">✕</button>';
+        var inputs = d.querySelectorAll('input');
+        inputs[0].value = nome || ''; inputs[1].value = cargo || '';
+        inputs[0].addEventListener('change', function() {
+            if (ASSIN_CARGOS[inputs[0].value] !== undefined && !inputs[1].value) inputs[1].value = ASSIN_CARGOS[inputs[0].value];
+        });
+        d.querySelector('button').addEventListener('click', function() { d.remove(); });
+        document.getElementById('assin-linhas').appendChild(d);
+    }
+    var ASSIN_INICIAIS = __INICIAIS__;
+    ASSIN_INICIAIS.forEach(function(a) { assinAdd(a.nome, a.cargo); });
+    </script>
+    """
+    return (tpl.replace("__OPTS__", opts)
+               .replace("__CARGOS__", json.dumps(cargos_por_nome, ensure_ascii=False).replace("</", "<\\/"))
+               .replace("__INICIAIS__", json.dumps(iniciais, ensure_ascii=False).replace("</", "<\\/")))
+
+
+def _envolvidos_widget_html(conn, excluir_ids=None) -> str:
+    """Bloco 'Outros alunos envolvidos (opcional)' (30/11/2026): escolhe turma → aluno →
+    Adicionar. Cada aluno escolhido recebe o SEU registro (mesmo conteúdo), na pasta dele."""
+    turmas = conn.execute("SELECT id, nome, ano_letivo FROM turmas ORDER BY ano_letivo DESC, nome").fetchall()
+    alunos = conn.execute("SELECT id, turma_id, nome FROM alunos WHERE COALESCE(status,'ativo')='ativo' ORDER BY nome").fetchall()
+    por_turma = {}
+    for a in alunos:
+        por_turma.setdefault(str(a["turma_id"]), []).append({"id": a["id"], "nome": a["nome"]})
+    nomes_turma = {str(t["id"]): t["nome"] for t in turmas}
+    opts = "".join(f'<option value="{t["id"]}">{html.escape(t["nome"])} ({t["ano_letivo"]})</option>' for t in turmas)
+    tpl = """
+    <fieldset id="env-box" style="margin-top:14px;">
+        <legend>👥 Outros alunos envolvidos <span style="font-weight:400; color:var(--text-muted);">(opcional)</span></legend>
+        <p style="font-size:12px; color:var(--text-muted); margin:0 0 8px;">Adicione aqui os outros alunos que participaram. <strong>Cada um recebe o seu próprio
+        registro</strong>, com o mesmo conteúdo, que fica na pasta de cada aluno (e pode ser impresso separadamente).</p>
+        <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:flex-end;">
+            <label style="flex:1 1 180px; margin:0;">Turma<select id="env-turma"><option value="">— turma —</option>__OPTS__</select></label>
+            <label style="flex:2 1 240px; margin:0;">Aluno<select id="env-aluno"><option value="">— escolha a turma —</option></select></label>
+            <button type="button" class="btn" id="env-add">➕ Adicionar</button>
+        </div>
+        <div id="env-lista" style="display:flex; flex-wrap:wrap; gap:6px; margin-top:10px;"></div>
+    </fieldset>
+    <script>
+    (function(){
+      var DADOS = __DADOS__, TURMAS = __TURMAS__, EXCLUIR = __EXCLUIR__;
+      var selT = document.getElementById('env-turma'), selA = document.getElementById('env-aluno'), lista = document.getElementById('env-lista');
+      function escolhidos(){ return Array.prototype.map.call(lista.querySelectorAll('input[name=alunos_extras]'), function(i){ return +i.value; }); }
+      function principal(){ var p = document.getElementById('sel-aluno-ocorrencia'); return p ? +p.value : 0; }
+      selT.addEventListener('change', function(){
+        var l = (DADOS[selT.value] || []).slice().sort(function(a,b){ return a.nome.localeCompare(b.nome,'pt-BR'); });
+        selA.innerHTML = '<option value="">— selecione —</option>' + l.map(function(a){ return '<option value="'+a.id+'">'+a.nome.replace(/</g,'&lt;')+'</option>'; }).join('');
+      });
+      document.getElementById('env-add').addEventListener('click', function(){
+        var id = +selA.value; if(!id) return;
+        if(escolhidos().indexOf(id) >= 0 || EXCLUIR.indexOf(id) >= 0 || id === principal()){ alert('Este aluno já está no registro.'); return; }
+        var nome = selA.options[selA.selectedIndex].text, turma = TURMAS[selT.value] || '';
+        var chip = document.createElement('span');
+        chip.style.cssText = 'display:inline-flex; align-items:center; gap:6px; background:var(--accent-bg, #eff6ff); border:1px solid var(--accent-border, #bfdbfe); border-radius:14px; padding:3px 10px; font-size:13px;';
+        chip.innerHTML = '<input type="hidden" name="alunos_extras" value="'+id+'">' + nome.replace(/</g,'&lt;') + ' <small style="color:var(--text-muted);">(' + turma + ')</small>'
+          + ' <button type="button" title="Remover" style="border:none; background:none; cursor:pointer; font-size:15px; color:var(--red, #b91c1c); padding:0;">×</button>';
+        chip.querySelector('button').addEventListener('click', function(){ chip.remove(); });
+        lista.appendChild(chip);
+        selA.value = '';
+      });
+    })();
+    </script>"""
+    return (tpl.replace("__OPTS__", opts)
+               .replace("__DADOS__", json.dumps(por_turma, ensure_ascii=False).replace("</", "<\\/"))
+               .replace("__TURMAS__", json.dumps(nomes_turma, ensure_ascii=False).replace("</", "<\\/"))
+               .replace("__EXCLUIR__", json.dumps(sorted(int(x) for x in (excluir_ids or [])))))
+
+
+def _ocorr_grupo(conn, ocorrencia_id: int) -> list:
+    """Registros do mesmo grupo (inclui o próprio): [{id, aluno_id, aluno_nome, turma_nome}]."""
+    r = conn.execute("SELECT grupo_id FROM ocorrencias_alunos WHERE id = ?", (ocorrencia_id,)).fetchone()
+    if not r or not r["grupo_id"]:
+        return []
+    return [dict(x) for x in conn.execute("""
+        SELECT oc.id, oc.aluno_id, al.nome AS aluno_nome, t.nome AS turma_nome
+        FROM ocorrencias_alunos oc JOIN alunos al ON al.id = oc.aluno_id LEFT JOIN turmas t ON t.id = al.turma_id
+        WHERE oc.grupo_id = ? ORDER BY al.nome""", (r["grupo_id"],)).fetchall()]
+
+
+def _ocorr_copiar_para_alunos(conn, origem_id: int, aluno_ids, prof_id) -> list:
+    """Cria, para cada aluno, um registro igual ao 'origem' (mesmo grupo). Devolve os ids novos."""
+    o = conn.execute("SELECT * FROM ocorrencias_alunos WHERE id = ?", (origem_id,)).fetchone()
+    if not o:
+        return []
+    grupo = o["grupo_id"] or origem_id
+    if not o["grupo_id"]:
+        conn.execute("UPDATE ocorrencias_alunos SET grupo_id = ? WHERE id = ?", (grupo, origem_id))
+    ja = {x["aluno_id"] for x in conn.execute("SELECT aluno_id FROM ocorrencias_alunos WHERE grupo_id = ? OR id = ?", (grupo, origem_id)).fetchall()}
+    novos = []
+    for aid in aluno_ids:
+        if aid in ja or not conn.execute("SELECT 1 FROM alunos WHERE id = ?", (aid,)).fetchone():
+            continue
+        cur = conn.execute("""INSERT INTO ocorrencias_alunos (aluno_id, tipo, data_ocorrencia, descricao, encaminhamento, criado_por_professor_id,
+                              natureza_registro, outro_aluno_envolvido, natureza_ato, medida_disciplinar, assinantes_json, assinatura_aluno, grupo_id)
+                              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                           (aid, o["tipo"], o["data_ocorrencia"], o["descricao"], o["encaminhamento"], prof_id, o["natureza_registro"],
+                            o["outro_aluno_envolvido"], o["natureza_ato"], o["medida_disciplinar"], o["assinantes_json"],
+                            o["assinatura_aluno"] if "assinatura_aluno" in o.keys() else 0, grupo))
+        novos.append(cur.lastrowid)
+        ja.add(aid)
+    return novos
+
+
+def _ids_validos(lista) -> list:
+    out = []
+    for x in lista or []:
+        x = str(x).strip()
+        if x.isdigit() and int(x) not in out:
+            out.append(int(x))
+    return out[:40]
+
+
+@app.get("/orientacao/ocorrencias/novo", response_class=HTMLResponse)
+def form_nova_ocorrencia(request: Request, aluno_id: Optional[str] = None):
+    prof = get_current_professor(request)
+    if not _pode_ver_ocorrencias(prof):
+        return RedirectResponse("/", status_code=303)
+
+    conn = get_db()
+    turmas = conn.execute("SELECT id, nome, ano_letivo FROM turmas ORDER BY ano_letivo DESC, nome").fetchall()
+    alunos_todos = conn.execute("SELECT id, turma_id, nome FROM alunos ORDER BY nome").fetchall()
+    _eu = conn.execute("SELECT nome, cargo FROM professores WHERE id=?", (prof["id"],)).fetchone()
+    assinantes_html = _assinantes_widget_html(conn, [{"nome": _eu["nome"], "cargo": _eu["cargo"] or ""}] if _eu else [])
+    envolvidos_html = _envolvidos_widget_html(conn)
+    conn.close()
+    opts_turmas = "".join(f'<option value="{t["id"]}" data-nome="{t["nome"]}">{t["nome"]} ({t["ano_letivo"]})</option>' for t in turmas)
+    opts_tipo = "".join(f'<option value="{k}">{v}</option>' for k, v in TIPOS_OCORRENCIA.items())
+    opts_natureza_ato = "".join(f'<option value="{k}">{v}</option>' for k, v in NATUREZA_ATO.items())
+
+    alunos_por_turma = {}
+    for a in alunos_todos:
+        alunos_por_turma.setdefault(a["turma_id"], []).append({"id": a["id"], "nome": a["nome"]})
+    alunos_por_turma_json = json.dumps(alunos_por_turma, ensure_ascii=False)
+    medidas_json = json.dumps(MEDIDAS_DISCIPLINARES, ensure_ascii=False)
+    tipos_com_outro_aluno_json = json.dumps(list(TIPOS_COM_OUTRO_ALUNO))
+    carometro_links_json = json.dumps(CAROMETRO_LINKS, ensure_ascii=False)
+
+    aluno_id_int = int(aluno_id) if aluno_id and aluno_id.strip().isdigit() else None
+    pre_selecao_js = ""
+    if aluno_id_int:
+        aluno_pre = next((a for a in alunos_todos if a["id"] == aluno_id_int), None)
+        if aluno_pre:
+            pre_selecao_js = f"""
+            document.getElementById('sel-turma-ocorrencia').value = '{aluno_pre["turma_id"]}';
+            _atualizarAlunosOcorrencia(document.getElementById('sel-turma-ocorrencia'), {aluno_id_int});
+            _atualizarCarometroOcorrencia(document.getElementById('sel-turma-ocorrencia'));
+            """
+
+    content = f"""
+        <div class="page-header">
+            <h1>📋 Novo Registro — Orientação Educacional</h1>
+            <p class="subtitle">Registrado por: <strong>{prof["nome"]}</strong> · depois é possível gerar o documento formatado com o cabeçalho da escola pra impressão ou PDF.</p>
+        </div>
+        <form action="/orientacao/ocorrencias/novo" method="post" onsubmit="var b=this.querySelector('button[type=submit]'); if(b.dataset.enviado){{return false;}} b.dataset.enviado='1'; b.textContent='Gravando…'; b.style.opacity='.6'; return true;">
+            <fieldset>
+                <legend>Isso é uma ocorrência disciplinar ou um atendimento?</legend>
+                <label style="display:flex; align-items:center; gap:8px; padding:10px; border:1px solid var(--border); border-radius:6px; margin-bottom:8px; cursor:pointer;">
+                    <input type="radio" name="natureza_registro" value="ocorrencia" checked style="width:auto;" onchange="_toggleNaturezaRegistro('ocorrencia')"> <strong>Ocorrência disciplinar</strong> — regida pelo regimento da escola
+                </label>
+                <label style="display:flex; align-items:center; gap:8px; padding:10px; border:1px solid var(--border); border-radius:6px; margin-bottom:8px; cursor:pointer;">
+                    <input type="radio" name="natureza_registro" value="atendimento" style="width:auto;" onchange="_toggleNaturezaRegistro('atendimento')"> <strong>Atendimento</strong> — acolhimento/orientação, sem classificação disciplinar
+                </label>
+            </fieldset>
+
+            <div style="display:flex; flex-wrap:wrap; gap:14px; align-items:flex-end;">
+                <label style="flex:1 1 220px; margin:0;">Turma
+                    <select id="sel-turma-ocorrencia" required onchange="_atualizarAlunosOcorrencia(this); _atualizarCarometroOcorrencia(this);">
+                        <option value="">— selecione —</option>
+                        {opts_turmas}
+                    </select>
+                </label>
+                <label style="flex:1 1 220px; margin:0;">Aluno
+                    <select name="aluno_id" id="sel-aluno-ocorrencia" required>
+                        <option value="">— selecione a turma primeiro —</option>
+                    </select>
+                </label>
+                <label style="flex:1 1 180px; margin:0;">Data
+                    <input type="date" name="data_ocorrencia" required>
+                </label>
+                <a id="btn-carometro-ocorrencia" href="/carometro" target="_blank" rel="noopener" class="btn" style="display:none;">🖼️ Carômetro</a>
+            </div>
+
+            <div id="bloco-campos-ocorrencia">
+                <div style="display:flex; flex-wrap:wrap; gap:14px;">
+                    <label style="flex:1 1 220px;">Tipo de ocorrência
+                        <select name="tipo" id="sel-tipo-ocorrencia" onchange="_toggleOutroAlunoOcorrencia(this.value)">
+                            <option value="">— selecione —</option>
+                            {opts_tipo}
+                        </select>
+                    </label>
+                </div>
+                <div id="bloco-outro-aluno" style="display:none;">
+                    <label>Nome do outro aluno envolvido
+                        <input type="text" name="outro_aluno_envolvido" placeholder="Nome completo do outro estudante envolvido">
+                    </label>
+                </div>
+                <div style="display:flex; flex-wrap:wrap; gap:14px;">
+                    <label style="flex:1 1 220px;">Natureza do ato (Regimento)
+                        <select name="natureza_ato" id="sel-natureza-ato" onchange="_atualizarMedidasDisciplinares(this.value)">
+                            <option value="">— selecione —</option>
+                            {opts_natureza_ato}
+                        </select>
+                    </label>
+                    <label style="flex:1 1 300px;">Medida disciplinar aplicada
+                        <select name="medida_disciplinar" id="sel-medida-disciplinar">
+                            <option value="">— selecione a natureza do ato primeiro —</option>
+                        </select>
+                    </label>
+                </div>
+            </div>
+
+            <label>Descrição da ocorrência
+                <textarea name="descricao" rows="6" required placeholder="Relato do ocorrido, com o máximo de detalhe possível — esse texto vai pro documento formatado."></textarea>
+            </label>
+            <label>Encaminhamento (opcional)
+                <textarea name="encaminhamento" rows="3" placeholder="Providências tomadas, conversa com responsáveis, etc."></textarea>
+            </label>
+            {envolvidos_html}
+            {assinantes_html}
+            <label style="display:flex; align-items:center; gap:8px; margin-top:10px; font-weight:400;">
+                <input type="checkbox" name="assinatura_aluno" value="1" style="width:auto; margin:0;"> Incluir linha de assinatura do(a) aluno(a) no documento <span style="color:var(--text-muted); font-size:12px;">(opcional)</span>
+            </label>
+            <div class="page-actions">
+                <button type="submit" class="btn btn-primary">Registrar</button>
+                <a href="/orientacao/ocorrencias" class="btn">Ver registros anteriores</a>
+            </div>
+        </form>
+        <script>
+        const _alunosPorTurmaOcorrencia = {alunos_por_turma_json};
+        const _medidasDisciplinaresPorNatureza = {medidas_json};
+        const _tiposComOutroAluno = {tipos_com_outro_aluno_json};
+        const _carometroLinksOcorrencia = {carometro_links_json};
+
+        function _atualizarAlunosOcorrencia(selTurma, alunoIdPreSelecionado) {{
+            const selAluno = document.getElementById('sel-aluno-ocorrencia');
+            const lista = _alunosPorTurmaOcorrencia[selTurma.value] || [];
+            lista.sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'));
+            selAluno.innerHTML = '<option value="">— selecione —</option>' +
+                lista.map(a => `<option value="${{a.id}}">${{a.nome}}</option>`).join('');
+            if (alunoIdPreSelecionado) {{ selAluno.value = String(alunoIdPreSelecionado); }}
+        }}
+
+        function _toggleNaturezaRegistro(natureza) {{
+            const bloco = document.getElementById('bloco-campos-ocorrencia');
+            const ehOcorrencia = natureza === 'ocorrencia';
+            bloco.style.display = ehOcorrencia ? 'block' : 'none';
+            document.getElementById('sel-tipo-ocorrencia').required = ehOcorrencia;
+        }}
+
+        function _toggleOutroAlunoOcorrencia(tipoSelecionado) {{
+            const bloco = document.getElementById('bloco-outro-aluno');
+            bloco.style.display = _tiposComOutroAluno.includes(tipoSelecionado) ? 'block' : 'none';
+        }}
+
+        function _atualizarMedidasDisciplinares(natureza) {{
+            const sel = document.getElementById('sel-medida-disciplinar');
+            const lista = _medidasDisciplinaresPorNatureza[natureza] || [];
+            sel.innerHTML = '<option value="">— selecione —</option>' +
+                lista.map(m => `<option value="${{m}}">${{m}}</option>`).join('');
+        }}
+
+        function _atualizarCarometroOcorrencia(selTurma) {{
+            const opt = selTurma.selectedOptions[0];
+            const btn = document.getElementById('btn-carometro-ocorrencia');
+            const nomeTurma = opt ? opt.dataset.nome : null;
+            const link = nomeTurma ? _carometroLinksOcorrencia[nomeTurma] : null;
+            if (link) {{
+                btn.href = link;
+                btn.style.display = 'inline-flex';
+            }} else {{
+                btn.style.display = 'none';
+            }}
+        }}
+        {pre_selecao_js}
+        _toggleNaturezaRegistro('ocorrencia');
+        </script>
+    """
+    return HTMLResponse(render_page("Nova Ocorrência", content, active="ocorrencias-novo"))
+
+
+@app.post("/orientacao/ocorrencias/novo", response_class=HTMLResponse)
+async def criar_ocorrencia(request: Request, aluno_id: int = Form(...), tipo: str = Form(""),
+                            data_ocorrencia: str = Form(...), descricao: str = Form(...),
+                            encaminhamento: str = Form(""), natureza_registro: str = Form("ocorrencia"),
+                            outro_aluno_envolvido: str = Form(""), natureza_ato: str = Form(""),
+                            medida_disciplinar: str = Form(""), assinatura_aluno: str = Form(""),
+                            assin_nome: List[str] = Form([]), assin_cargo: List[str] = Form([]),
+                            alunos_extras: List[str] = Form([])):
+    prof = get_current_professor(request)
+    if not _pode_ver_ocorrencias(prof):
+        return RedirectResponse("/", status_code=303)
+    if natureza_registro not in ("ocorrencia", "atendimento"):
+        natureza_registro = "ocorrencia"
+    # Tipo só é obrigatório quando é ocorrência disciplinar de verdade — um atendimento
+    # não precisa de classificação (02/09/2026).
+    if natureza_registro == "ocorrencia" and tipo not in TIPOS_OCORRENCIA:
+        return HTMLResponse(render_page("Erro", '<div class="page-header"><h1>Erro</h1></div><p>Tipo de ocorrência inválido.</p><a href="/orientacao/ocorrencias/novo" class="btn">Voltar</a>', active="ocorrencias-novo"))
+    # tipo é NOT NULL no banco (coluna antiga) — usa string vazia em vez de None quando é
+    # atendimento, pra não precisar recriar a tabela em produção (02/09/2026).
+    tipo = tipo if tipo in TIPOS_OCORRENCIA else ""
+
+    conn = get_db()
+    aluno = conn.execute("SELECT nome FROM alunos WHERE id = ?", (aluno_id,)).fetchone()
+    if not aluno:
+        conn.close()
+        return HTMLResponse(render_page("Erro", '<div class="page-header"><h1>Erro</h1></div><p>Aluno não encontrado.</p><a href="/orientacao/ocorrencias/novo" class="btn">Voltar</a>', active="ocorrencias-novo"))
+
+    # Clique repetido no "Registrar" (30/11/2026): se o MESMO registro (aluno, data, tipo,
+    # descrição) acabou de ser gravado, não grava de novo — só completa os alunos que faltarem.
+    ja_existia = conn.execute("""
+        SELECT id FROM ocorrencias_alunos
+        WHERE aluno_id = ? AND data_ocorrencia = ? AND COALESCE(tipo,'') = ? AND COALESCE(natureza_registro,'ocorrencia') = ?
+          AND TRIM(descricao) = ? AND criado_em >= datetime('now', '-30 minutes')
+        ORDER BY id LIMIT 1""", (aluno_id, data_ocorrencia, tipo, natureza_registro, descricao.strip())).fetchone()
+    if ja_existia:
+        ocorrencia_id = ja_existia["id"]
+        extras = [a for a in _ids_validos(alunos_extras) if a != aluno_id]
+        if extras:
+            _ocorr_copiar_para_alunos(conn, ocorrencia_id, extras, prof["id"])
+        conn.commit()
+        conn.close()
+        return RedirectResponse(f"/orientacao/ocorrencias/aluno/{aluno_id}?aviso=ja_registrado", status_code=303)
+    cursor = conn.execute("""
+        INSERT INTO ocorrencias_alunos (aluno_id, tipo, data_ocorrencia, descricao, encaminhamento, criado_por_professor_id, natureza_registro, outro_aluno_envolvido, natureza_ato, medida_disciplinar, assinantes_json, assinatura_aluno)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (aluno_id, tipo, data_ocorrencia, descricao.strip(), encaminhamento.strip() or None, prof["id"],
+          natureza_registro, outro_aluno_envolvido.strip() or None, natureza_ato.strip() or None, medida_disciplinar.strip() or None,
+          json.dumps(_assinantes_normalizar(assin_nome, assin_cargo), ensure_ascii=False), 1 if assinatura_aluno else 0))
+    ocorrencia_id = cursor.lastrowid
+    extras = [a for a in _ids_validos(alunos_extras) if a != aluno_id]
+    if extras:
+        _ocorr_copiar_para_alunos(conn, ocorrencia_id, extras, prof["id"])
+    grupo = _ocorr_grupo(conn, ocorrencia_id)
+    conn.commit()
+    conn.close()
+
+    label_natureza = "Ocorrência" if natureza_registro == "ocorrencia" else "Atendimento"
+    tipo_str = f' · Tipo: <strong>{TIPOS_OCORRENCIA[tipo]}</strong>' if tipo else ""
+    outros_html = ""
+    if len(grupo) > 1:
+        outros_html = ('<div class="card" style="padding:12px 16px; margin-top:12px;"><strong>👥 Registro feito para '
+                       f'{len(grupo)} alunos</strong> — cada um com o seu documento:<ul style="margin:8px 0 0 18px;">'
+                       + "".join(f'<li>{html.escape(g["aluno_nome"])} <span style="color:var(--text-muted);">({html.escape(g["turma_nome"] or "")})</span> · '
+                                 f'<a href="/orientacao/ocorrencias/{g["id"]}/documento" target="_blank">🖨️ documento</a> · '
+                                 f'<a href="/orientacao/ocorrencias/aluno/{g["aluno_id"]}">📁 pasta</a></li>' for g in grupo)
+                       + '</ul></div>')
+    content = f"""
+        <div class="page-header"><h1>✅ {label_natureza} registrada(o)</h1></div>
+        <p>Aluno: <strong>{aluno["nome"]}</strong>{tipo_str} · Data: {_fmt_data_br(data_ocorrencia)}</p>
+        {outros_html}
+        <div class="page-actions" style="margin-top:16px;">
+            <a href="/orientacao/ocorrencias/{ocorrencia_id}/documento" class="btn btn-primary" target="_blank">🖨️ Gerar documento formatado</a>
+            <a href="/orientacao/ocorrencias" class="btn">Ver todos os registros</a>
+            <a href="/orientacao/ocorrencias/novo" class="btn">Novo registro</a>
+        </div>
+    """
+    return HTMLResponse(render_page("Ocorrência registrada", content, active="ocorrencias-novo"))
+
+
+@app.get("/orientacao/ocorrencias", response_class=HTMLResponse)
+def listar_ocorrencias(request: Request, turma_id: Optional[str] = None, tipo: Optional[str] = None, nome: str = ""):
+    prof = get_current_professor(request)
+    if not _pode_ver_ocorrencias(prof):
+        return RedirectResponse("/", status_code=303)
+    turma_id_int = int(turma_id) if turma_id and turma_id.strip().isdigit() else None
+    tipo_filtro = tipo if tipo in TIPOS_OCORRENCIA else None
+    pode_editar = _pode_editar_ocorrencias(prof)
+
+    conn = get_db()
+    turmas = conn.execute("SELECT id, nome FROM turmas ORDER BY nome").fetchall()
+
+    where_extra = []
+    params = []
+    if turma_id_int:
+        where_extra.append("al.turma_id = ?")
+        params.append(turma_id_int)
+    if tipo_filtro:
+        where_extra.append("oc.tipo = ?")
+        params.append(tipo_filtro)
+    where_sql = ("AND " + " AND ".join(where_extra)) if where_extra else ""
+
+    registros = conn.execute(f"""
+        SELECT oc.*, al.nome AS aluno_nome, t.nome AS turma_nome
+        FROM ocorrencias_alunos oc
+        JOIN alunos al ON al.id = oc.aluno_id
+        JOIN turmas t ON t.id = al.turma_id
+        WHERE 1=1 {where_sql}
+        ORDER BY oc.data_ocorrencia DESC, oc.id DESC
+    """, params).fetchall()
+    _n_dup = sum(len(d["ids"]) - 1 for d in _ocorr_duplicados(conn)) if pode_editar else 0
+    nome = (nome or "").strip()[:80]
+    if nome:
+        _b = _nome_comparavel(nome)
+        registros = [r for r in registros if _b in _nome_comparavel(r["aluno_nome"])]
+    # Nomes dos outros alunos de cada grupo (registro feito para vários alunos) — 30/11/2026.
+    _grupos = {}
+    for g in conn.execute("""SELECT oc.grupo_id, oc.id, al.nome FROM ocorrencias_alunos oc JOIN alunos al ON al.id = oc.aluno_id
+                             WHERE oc.grupo_id IS NOT NULL""").fetchall():
+        _grupos.setdefault(g["grupo_id"], []).append((g["id"], g["nome"]))
+
+    # Estatística por tipo — respeitando os mesmos filtros de turma (mas não o de tipo,
+    # senão o gráfico sempre mostraria só uma barra) — 28/08/2026.
+    where_stats = "AND al.turma_id = ?" if turma_id_int else ""
+    params_stats = [turma_id_int] if turma_id_int else []
+    stats_rows = conn.execute(f"""
+        SELECT oc.tipo, COUNT(*) AS total
+        FROM ocorrencias_alunos oc
+        JOIN alunos al ON al.id = oc.aluno_id
+        WHERE 1=1 {where_stats}
+        GROUP BY oc.tipo
+    """, params_stats).fetchall()
+    conn.close()
+
+    stats_por_tipo = {r["tipo"]: r["total"] for r in stats_rows}
+    total_geral = sum(stats_por_tipo.values())
+    stats_html = ""
+    if total_geral == 0:
+        stats_html = '<p style="font-size:12px; color:var(--text-muted);">Nenhuma ocorrência pra gerar estatística ainda.</p>'
+    else:
+        for k, label in TIPOS_OCORRENCIA.items():
+            qtd = stats_por_tipo.get(k, 0)
+            if qtd == 0:
+                continue
+            pct = (qtd / total_geral) * 100
+            stats_html += f"""
+            <div style="margin-bottom:6px;">
+                <div style="display:flex; justify-content:space-between; font-size:12px; margin-bottom:2px;">
+                    <span>{label}</span><span style="color:var(--text-muted);">{qtd}</span>
+                </div>
+                <div style="background:#eee; border-radius:3px; height:8px;">
+                    <div style="width:{pct}%; background:var(--accent); height:100%; border-radius:3px;"></div>
+                </div>
+            </div>"""
+
+    opts_turmas = '<option value="">— todas as turmas —</option>' + "".join(
+        f'<option value="{t["id"]}"{" selected" if turma_id_int == t["id"] else ""}>{t["nome"]}</option>' for t in turmas
+    )
+    opts_tipo_filtro = '<option value="">— todos os tipos —</option>' + "".join(
+        f'<option value="{k}"{" selected" if tipo_filtro == k else ""}>{v}</option>' for k, v in TIPOS_OCORRENCIA.items()
+    )
+    turma_nome_filtro = next((t["nome"] for t in turmas if t["id"] == turma_id_int), None)
+    titulo_stats_sufixo = f" — {turma_nome_filtro}" if turma_nome_filtro else ""
+
+    if not registros:
+        linhas = f'<tr><td colspan="{6 if pode_editar else 5}" style="padding:16px; text-align:center; color:var(--text-muted);">Nenhuma ocorrência registrada ainda.</td></tr>'
+    else:
+        linhas = ""
+        for r in registros:
+            acoes_html = f'<a href="/orientacao/ocorrencias/{r["id"]}/documento" class="btn" style="padding:3px 8px; font-size:11px;" target="_blank">🖨️</a> '
+            if pode_editar:
+                acoes_html += (
+                    f'<a href="/orientacao/ocorrencias/{r["id"]}/editar" class="btn" style="padding:3px 8px; font-size:11px;">✏️</a> '
+                    f'<form method="post" action="/orientacao/ocorrencias/{r["id"]}/excluir" style="display:inline;" onsubmit="return confirm(\'Excluir esse registro de ocorrência?\');">'
+                    f'<button type="submit" class="btn" style="padding:3px 8px; font-size:11px; color:var(--red); border-color:var(--red);">🗑️</button></form>'
+                )
+            _outros = [n for i, n in _grupos.get(r["grupo_id"], []) if i != r["id"]] if r["grupo_id"] else []
+            _selo = (f' <span title="Também envolvidos: {html.escape(", ".join(_outros), quote=True)}" style="background:var(--accent-bg, #eff6ff); '
+                     f'color:var(--accent, #1d4ed8); font-size:10px; padding:1px 6px; border-radius:8px; cursor:help; white-space:nowrap;">👥 +{len(_outros)}</span>') if _outros else ""
+            linhas += f"""<tr>
+                <td style="padding:8px;"><a href="/orientacao/ocorrencias/aluno/{r["aluno_id"]}" title="Abrir a pasta do aluno">{html.escape(r["aluno_nome"])}</a>{_selo}</td>
+                <td style="padding:8px;">{r["turma_nome"]}</td>
+                <td style="padding:8px;">{TIPOS_OCORRENCIA.get(r["tipo"], r["tipo"]) or ("Atendimento" if r["natureza_registro"] == "atendimento" else "—")}</td>
+                <td style="padding:8px;">{_fmt_data_br(r["data_ocorrencia"])}</td>
+                <td style="padding:8px; font-size:12px; color:var(--text-muted); max-width:260px;">{(r["descricao"][:80] + "…") if len(r["descricao"]) > 80 else r["descricao"]}</td>
+                <td style="padding:8px; white-space:nowrap;">{acoes_html}</td>
+            </tr>"""
+
+    content = f"""
+        <div class="page-header">
+            <h1>📋 Ocorrências Disciplinares</h1>
+        </div>
+        {(f'<div style="background:#fff7ed; color:#9a3412; border:1px solid #fdba74; padding:10px 14px; border-radius:6px; margin-bottom:12px; font-size:13px;">'
+          f'⚠️ Há <strong>{_n_dup}</strong> registro(s) gravado(s) em duplicidade. <a href="/orientacao/ocorrencias/duplicados"><strong>Ver e remover</strong></a></div>') if _n_dup else ""}
+        <div style="display:grid; grid-template-columns: 2fr 1fr; gap:20px; align-items:start;">
+            <div>
+                <div style="display:flex; justify-content:space-between; align-items:flex-end; flex-wrap:wrap; gap:12px; margin-bottom:14px;">
+                    <a href="/orientacao/ocorrencias/novo" class="btn btn-primary">+ Nova ocorrência</a>
+                    <form method="get" style="display:flex; gap:10px; margin:0; flex-wrap:wrap; align-items:flex-end;">
+                        <label style="margin:0;">🔎 Aluno <input type="search" name="nome" value="{html.escape(nome, quote=True)}" placeholder="nome do aluno" style="width:170px;"></label>
+                        <label style="margin:0;">Turma <select name="turma_id" onchange="this.form.submit();">{opts_turmas}</select></label>
+                        <label style="margin:0;">Tipo <select name="tipo" onchange="this.form.submit();">{opts_tipo_filtro}</select></label>
+                    </form>
+                </div>
+                <table style="width:100%; border-collapse:collapse; font-size:13px;">
+                    <thead><tr style="background:var(--bg-subtle);">
+                        <th style="padding:8px; text-align:left;">Aluno</th>
+                        <th style="padding:8px; text-align:left;">Turma</th>
+                        <th style="padding:8px; text-align:left;">Tipo</th>
+                        <th style="padding:8px; text-align:left;">Data</th>
+                        <th style="padding:8px; text-align:left;">Descrição</th>
+                        <th style="padding:8px;">Ações</th>
+                    </tr></thead>
+                    <tbody>{linhas}</tbody>
+                </table>
+            </div>
+            <div class="card" style="padding:16px;">
+                <h2 style="margin:0 0 12px 0; font-size:14px; text-transform:uppercase; letter-spacing:1px; color:var(--text-muted);">📊 Por tipo{titulo_stats_sufixo}</h2>
+                {stats_html}
+            </div>
+        </div>
+    """
+    return HTMLResponse(render_page("Ocorrências Disciplinares", content, active="ocorrencias"))
+
+
+def _ocorr_duplicados(conn) -> list:
+    """Conjuntos de registros IGUAIS do mesmo aluno (mesma data, tipo, natureza e descrição).
+    Devolve [{aluno_nome, turma_nome, data, tipo, ids:[...]}] — o 1º id (mais antigo) é o que fica."""
+    linhas = conn.execute("""
+        SELECT oc.aluno_id, oc.data_ocorrencia, COALESCE(oc.tipo,'') AS tipo, COALESCE(oc.natureza_registro,'ocorrencia') AS nat,
+               TRIM(oc.descricao) AS d, GROUP_CONCAT(oc.id) AS ids, COUNT(*) AS n, al.nome AS aluno_nome, t.nome AS turma_nome
+        FROM ocorrencias_alunos oc JOIN alunos al ON al.id = oc.aluno_id LEFT JOIN turmas t ON t.id = al.turma_id
+        GROUP BY oc.aluno_id, oc.data_ocorrencia, COALESCE(oc.tipo,''), COALESCE(oc.natureza_registro,'ocorrencia'), TRIM(oc.descricao)
+        HAVING COUNT(*) > 1
+        ORDER BY t.nome, al.nome""").fetchall()
+    return [{"aluno_nome": r["aluno_nome"], "turma_nome": r["turma_nome"], "data": r["data_ocorrencia"],
+             "tipo": TIPOS_OCORRENCIA.get(r["tipo"], r["tipo"]) or ("Atendimento" if r["nat"] == "atendimento" else "—"),
+             "ids": sorted(int(x) for x in str(r["ids"]).split(","))} for r in linhas]
+
+
+@app.get("/orientacao/ocorrencias/duplicados", response_class=HTMLResponse)
+def ocorrencias_duplicados(request: Request, msg: str = ""):
+    prof = get_current_professor(request)
+    if not _pode_editar_ocorrencias(prof):
+        return RedirectResponse("/orientacao/ocorrencias", status_code=303)
+    conn = get_db()
+    dups = _ocorr_duplicados(conn)
+    conn.close()
+    sobra = sum(len(d["ids"]) - 1 for d in dups)
+    linhas = "".join(f'<tr style="border-top:1px solid var(--border);"><td style="padding:6px 8px;">{html.escape(d["aluno_nome"])}</td>'
+                     f'<td style="padding:6px 8px;">{html.escape(d["turma_nome"] or "")}</td><td style="padding:6px 8px;">{_fmt_data_br(d["data"])}</td>'
+                     f'<td style="padding:6px 8px;">{html.escape(d["tipo"])}</td><td style="padding:6px 8px; text-align:center;">{len(d["ids"])}</td>'
+                     f'<td style="padding:6px 8px; text-align:center; color:var(--red); font-weight:600;">{len(d["ids"]) - 1}</td></tr>' for d in dups)
+    msg_html = f'<div style="background:#ecfdf5; color:#047857; border:1px solid #10b981; padding:10px 14px; border-radius:6px; margin-bottom:12px; font-size:13px;">{html.escape(msg)}</div>' if msg else ""
+    if dups:
+        corpo = f"""
+        <div class="card" style="padding:12px 16px; margin-bottom:12px; display:flex; flex-wrap:wrap; gap:10px; justify-content:space-between; align-items:center;">
+            <div><strong>{len(dups)}</strong> aluno(s) com registro repetido · <strong>{sobra}</strong> cópia(s) a mais.
+            <div style="font-size:12px; color:var(--text-muted);">Fica o registro <strong>mais antigo</strong> de cada aluno; as cópias iguais (mesma data, tipo e descrição) são apagadas.</div></div>
+            <form method="post" action="/orientacao/ocorrencias/duplicados" onsubmit="return confirm('Apagar as {sobra} cópia(s) repetida(s)? Fica 1 registro de cada aluno.');">
+                <button type="submit" class="btn btn-primary">🧹 Remover as {sobra} cópia(s)</button></form>
+        </div>
+        <div style="overflow-x:auto;"><table style="width:100%; border-collapse:collapse; font-size:13px;">
+            <thead><tr style="background:var(--bg-subtle);"><th style="padding:6px 8px; text-align:left;">Aluno</th><th style="padding:6px 8px; text-align:left;">Turma</th>
+            <th style="padding:6px 8px; text-align:left;">Data</th><th style="padding:6px 8px; text-align:left;">Tipo</th><th style="padding:6px 8px;">Registros iguais</th>
+            <th style="padding:6px 8px;">A remover</th></tr></thead><tbody>{linhas}</tbody></table></div>"""
+    else:
+        corpo = '<div class="card" style="padding:20px; text-align:center; color:var(--text-muted);">✅ Nenhum registro repetido.</div>'
+    content = f"""
+        <div class="page-header"><h1>🧹 Registros repetidos</h1>
+            <p class="subtitle">Registros gravados mais de uma vez para o mesmo aluno (ex.: botão “Registrar” clicado várias vezes). <a href="/orientacao/ocorrencias">← voltar</a></p></div>
+        {msg_html}{corpo}"""
+    return HTMLResponse(render_page("Registros repetidos", content, active="ocorrencias"))
+
+
+@app.post("/orientacao/ocorrencias/duplicados")
+def ocorrencias_duplicados_limpar(request: Request):
+    prof = get_current_professor(request)
+    if not _pode_editar_ocorrencias(prof):
+        return RedirectResponse("/orientacao/ocorrencias", status_code=303)
+    conn = get_db()
+    apagados = 0
+    for d in _ocorr_duplicados(conn):
+        for i in d["ids"][1:]:
+            conn.execute("DELETE FROM ocorrencias_alunos WHERE id = ?", (i,))
+            apagados += 1
+    conn.commit()
+    conn.close()
+    return RedirectResponse("/orientacao/ocorrencias/duplicados?msg=" + urllib.parse.quote(f"{apagados} cópia(s) repetida(s) removida(s)."), status_code=303)
+
+
+@app.get("/orientacao/ocorrencias/aluno/{aluno_id}", response_class=HTMLResponse)
+def pasta_ocorrencias_aluno(request: Request, aluno_id: int, aviso: str = ""):
+    """Pasta do aluno (30/11/2026): todas as ocorrências e atendimentos dele, inclusive os
+    registros feitos junto com outros alunos."""
+    prof = get_current_professor(request)
+    if not _pode_ver_ocorrencias(prof):
+        return RedirectResponse("/", status_code=303)
+    pode_editar = _pode_editar_ocorrencias(prof)
+    conn = get_db()
+    al = conn.execute("""SELECT al.*, t.nome AS turma_nome, t.ano_letivo FROM alunos al LEFT JOIN turmas t ON t.id = al.turma_id
+                         WHERE al.id = ?""", (aluno_id,)).fetchone()
+    if not al:
+        conn.close()
+        return RedirectResponse("/orientacao/ocorrencias", status_code=303)
+    regs = conn.execute("SELECT * FROM ocorrencias_alunos WHERE aluno_id = ? ORDER BY data_ocorrencia DESC, id DESC", (aluno_id,)).fetchall()
+    grupos = {}
+    for r in regs:
+        if r["grupo_id"]:
+            grupos[r["id"]] = [g for g in _ocorr_grupo(conn, r["id"]) if g["aluno_id"] != aluno_id]
+    conn.close()
+    n_oc = sum(1 for r in regs if (r["natureza_registro"] or "ocorrencia") == "ocorrencia")
+    n_at = len(regs) - n_oc
+    cards = ""
+    for r in regs:
+        eh_oc = (r["natureza_registro"] or "ocorrencia") == "ocorrencia"
+        titulo = (TIPOS_OCORRENCIA.get(r["tipo"], r["tipo"]) or "Ocorrência") if eh_oc else "Atendimento"
+        extras = []
+        if r["natureza_ato"]:
+            extras.append(f'Natureza: {NATUREZA_ATO.get(r["natureza_ato"], r["natureza_ato"])}')
+        if r["medida_disciplinar"]:
+            extras.append(f'Medida: {html.escape(r["medida_disciplinar"])}')
+        outros = grupos.get(r["id"]) or []
+        outros_html = ('<div style="font-size:12px; margin-top:6px;">👥 Junto com: '
+                       + ", ".join(f'<a href="/orientacao/ocorrencias/aluno/{g["aluno_id"]}">{html.escape(g["aluno_nome"])}</a> ({html.escape(g["turma_nome"] or "")})' for g in outros)
+                       + '</div>') if outros else ""
+        acoes = f'<a href="/orientacao/ocorrencias/{r["id"]}/documento" class="btn" style="padding:3px 8px; font-size:11px;" target="_blank">🖨️ Documento</a> '
+        if pode_editar:
+            acoes += (f'<a href="/orientacao/ocorrencias/{r["id"]}/editar" class="btn" style="padding:3px 8px; font-size:11px;">✏️</a> '
+                      f'<form method="post" action="/orientacao/ocorrencias/{r["id"]}/excluir?volta=pasta" style="display:inline;" '
+                      f'onsubmit="return confirm(\'Excluir o registro DESTE aluno? (Os registros dos outros alunos envolvidos continuam.)\');">'
+                      f'<button type="submit" class="btn" style="padding:3px 8px; font-size:11px; color:var(--red);">🗑️</button></form>')
+        cards += f"""
+        <div class="card" style="padding:12px 16px; margin-bottom:10px; border-left:4px solid {'var(--red, #b91c1c)' if eh_oc else 'var(--accent, #2563eb)'};">
+            <div style="display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap;">
+                <div><strong>{_fmt_data_br(r["data_ocorrencia"])} · {html.escape(titulo)}</strong>
+                    <div style="font-size:12px; color:var(--text-muted);">{" · ".join(extras)}</div></div>
+                <div style="white-space:nowrap;">{acoes}</div>
+            </div>
+            <div style="font-size:13px; margin-top:6px; white-space:pre-wrap;">{html.escape(r["descricao"] or "")}</div>
+            {f'<div style="font-size:12px; margin-top:6px; color:var(--text-muted);"><strong>Encaminhamento:</strong> {html.escape(r["encaminhamento"])}</div>' if r["encaminhamento"] else ""}
+            {outros_html}
+        </div>"""
+    if not cards:
+        cards = '<div class="card" style="padding:20px; text-align:center; color:var(--text-muted);">Nenhum registro para este aluno.</div>'
+    content = f"""
+        <div class="page-header"><h1>📁 {html.escape(al["nome"])}</h1>
+            <p class="subtitle">Turma {html.escape(al["turma_nome"] or "—")} ({al["ano_letivo"] or ""}) · {n_oc} ocorrência(s) · {n_at} atendimento(s) ·
+            <a href="/orientacao/ocorrencias">← todos os registros</a></p></div>
+        {('<div style="background:#fff7ed; color:#9a3412; border:1px solid #fdba74; padding:10px 14px; border-radius:6px; margin-bottom:12px; font-size:13px;">'
+          'Este registro <strong>já tinha sido gravado</strong> há poucos minutos (o botão foi clicado mais de uma vez) — '
+          'não foi criada outra cópia.</div>') if aviso == "ja_registrado" else ""}
+        <div style="margin-bottom:12px;"><a href="/orientacao/ocorrencias/novo?aluno_id={aluno_id}" class="btn btn-primary">+ Novo registro para este aluno</a></div>
+        {cards}"""
+    return HTMLResponse(render_page(f"Pasta — {al['nome']}", content, active="ocorrencias"))
+
+
+@app.get("/orientacao/ocorrencias/{ocorrencia_id}/documento", response_class=HTMLResponse)
+def documento_ocorrencia(request: Request, ocorrencia_id: int):
+    prof = get_current_professor(request)
+    if not _pode_ver_ocorrencias(prof):
+        return RedirectResponse("/", status_code=303)
+
+    conn = get_db()
+    r = conn.execute("""
+        SELECT oc.*, al.nome AS aluno_nome, t.nome AS turma_nome, p.nome AS registrado_por, p.cargo AS cargo_registrado_por
+        FROM ocorrencias_alunos oc
+        JOIN alunos al ON al.id = oc.aluno_id
+        JOIN turmas t ON t.id = al.turma_id
+        LEFT JOIN professores p ON p.id = oc.criado_por_professor_id
+        WHERE oc.id = ?
+    """, (ocorrencia_id,)).fetchone()
+    conn.close()
+    if not r:
+        return HTMLResponse(render_page("Erro", '<div class="empty">Ocorrência não encontrada.</div>', active=""))
+
+    encaminhamento_html = ""
+    if r["encaminhamento"]:
+        encaminhamento_html = f"""
+        <h3 style="font-size:12px; text-transform:uppercase; letter-spacing:0.5px; color:#555; border-bottom:1px solid #ddd; padding-bottom:3px; margin:16px 0 6px 0;">Encaminhamento</h3>
+        <p style="white-space:pre-wrap; font-size:13px; line-height:1.6;">{html.escape(r["encaminhamento"])}</p>
+        """
+
+    natureza_registro = r["natureza_registro"] if "natureza_registro" in r.keys() else "ocorrencia"
+    titulo_doc = "REGISTRO DE OCORRÊNCIA DISCIPLINAR" if natureza_registro == "ocorrencia" else "REGISTRO DE ATENDIMENTO"
+
+    responsavel_com_cargo = r["registrado_por"] or "—"
+    if r["registrado_por"] and ("cargo_registrado_por" in r.keys()) and r["cargo_registrado_por"]:
+        responsavel_com_cargo += f' — {r["cargo_registrado_por"]}'
+
+    linhas_tabela = f"""
+        <tr><td style="width:150px; color:#555; padding:3px 0;">Aluno</td><td style="font-weight:700;">{r["aluno_nome"]}</td></tr>
+        <tr><td style="color:#555; padding:3px 0;">Turma</td><td>{r["turma_nome"]}</td></tr>
+        <tr><td style="color:#555; padding:3px 0;">Data</td><td>{_fmt_data_br(r["data_ocorrencia"])}</td></tr>
+        <tr><td style="color:#555; padding:3px 0;">Responsável pelo registro</td><td>{responsavel_com_cargo}</td></tr>
+    """
+    if r["tipo"]:
+        linhas_tabela += f'<tr><td style="color:#555; padding:3px 0;">Tipo</td><td>{TIPOS_OCORRENCIA.get(r["tipo"], r["tipo"])}</td></tr>'
+    if "outro_aluno_envolvido" in r.keys() and r["outro_aluno_envolvido"]:
+        linhas_tabela += f'<tr><td style="color:#555; padding:3px 0;">Outro aluno envolvido</td><td>{r["outro_aluno_envolvido"]}</td></tr>'
+    _conn_g = get_db()
+    _outros = [g for g in _ocorr_grupo(_conn_g, ocorrencia_id) if g["id"] != ocorrencia_id]
+    _conn_g.close()
+    if _outros:
+        linhas_tabela += ('<tr><td style="color:#555; padding:3px 0; vertical-align:top;">Outros alunos envolvidos</td><td>'
+                          + "; ".join(f'{html.escape(g["aluno_nome"])} ({html.escape(g["turma_nome"] or "")})' for g in _outros) + '</td></tr>')
+    if "natureza_ato" in r.keys() and r["natureza_ato"]:
+        linhas_tabela += f'<tr><td style="color:#555; padding:3px 0;">Natureza do ato</td><td>{NATUREZA_ATO.get(r["natureza_ato"], r["natureza_ato"])}</td></tr>'
+    if "medida_disciplinar" in r.keys() and r["medida_disciplinar"]:
+        linhas_tabela += f'<tr><td style="color:#555; padding:3px 0;">Medida disciplinar aplicada</td><td>{r["medida_disciplinar"]}</td></tr>'
+
+    nome_assinatura = r["registrado_por"] or "Orientação Educacional"
+    cargo_assinatura_html = ""
+    if r["registrado_por"] and ("cargo_registrado_por" in r.keys()) and r["cargo_registrado_por"]:
+        cargo_assinatura_html = f'<div style="font-size:10px; color:#666; margin-top:2px;">{r["cargo_registrado_por"]}</div>'
+
+    # Profissionais escolhidos no formulário (22/10/2026); sem escolha, mantém o antigo
+    # (quem registrou).
+    assinantes = _assinantes_carregar(r["assinantes_json"] if "assinantes_json" in r.keys() else None)
+    if assinantes:
+        blocos_prof = "".join(
+            f'<div style="border-top:1px solid #333; padding-top:4px; width:200px;">{html.escape(x["nome"])}'
+            + (f'<div style="font-size:10px; color:#666; margin-top:2px;">{html.escape(x.get("cargo") or "")}</div>' if x.get("cargo") else "")
+            + '</div>' for x in assinantes)
+    else:
+        blocos_prof = f'<div style="border-top:1px solid #333; padding-top:4px; width:200px;">{nome_assinatura}{cargo_assinatura_html}</div>'
+
+    # Assinatura do(a) aluno(a): opcional, marcada no formulário (24/11/2026).
+    linha_aluno = ""
+    if "assinatura_aluno" in r.keys() and r["assinatura_aluno"]:
+        linha_aluno = (f'<div style="border-top:1px solid #333; padding-top:4px; width:200px;">{html.escape(r["aluno_nome"])}'
+                       f'<div style="font-size:10px; color:#666; margin-top:2px;">Aluno(a)</div></div>')
+
+    html_completo = f"""<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8">
+<title>{titulo_doc} · {r["aluno_nome"]}</title>
+<style>
+    @media print {{ @page {{ size: A4; margin: 15mm; }} body {{ -webkit-print-color-adjust: exact; print-color-adjust: exact; }} }}
+    body {{ margin:0; background:#fff; font-family: Helvetica, Arial, sans-serif; }}
+</style>
+</head><body>
+<div style="padding:14px 20px; max-width:760px; margin:0 auto; font-size:13px;">
+    <div style="display:flex; align-items:center; justify-content:center; gap:12px; margin-bottom:6px;">
+        <img src="/static/imagens/logo_walmir.png" alt="" style="height:44px; width:auto;">
+        <div style="text-align:center;">
+            <div style="font-weight:700; font-size:15px;">E.M Walmir de Freitas Monteiro</div>
+            <div style="font-size:12px; color:#555;">Volta Redonda — RJ</div>
+        </div>
+    </div>
+    <h2 style="text-align:center; margin:14px 0 20px 0; font-size:17px;">{titulo_doc}</h2>
+
+    <table style="width:100%; margin-bottom:14px; font-size:13px;">
+        {linhas_tabela}
+    </table>
+
+    <h3 style="font-size:12px; text-transform:uppercase; letter-spacing:0.5px; color:#555; border-bottom:1px solid #ddd; padding-bottom:3px; margin:0 0 6px 0;">Descrição</h3>
+    <p style="white-space:pre-wrap; font-size:13px; line-height:1.6;">{html.escape(r["descricao"])}</p>
+    {encaminhamento_html}
+
+    <div style="margin-top:60px; display:flex; justify-content:space-around; text-align:center; font-size:11px; flex-wrap:wrap; gap:28px 16px;">
+        {blocos_prof}
+        {linha_aluno}
+    </div>
+
+    <div style="font-size:9px; color:#888; border-top:1px solid #ddd; padding-top:5px; margin-top:30px; text-align:center;">
+        Gerado automaticamente — E.M Walmir de Freitas Monteiro · {datetime.now().strftime("%d de %B de %Y")}
+    </div>
+</div>
+<script>window.onload = () => window.print();</script>
+</body></html>"""
+    return HTMLResponse(html_completo)
+
+
+@app.get("/orientacao/ocorrencias/{ocorrencia_id}/editar", response_class=HTMLResponse)
+def form_editar_ocorrencia(request: Request, ocorrencia_id: int):
+    prof = get_current_professor(request)
+    if not _pode_editar_ocorrencias(prof):
+        return RedirectResponse("/", status_code=303)
+    conn = get_db()
+    r = conn.execute("""
+        SELECT oc.*, al.nome AS aluno_nome FROM ocorrencias_alunos oc
+        JOIN alunos al ON al.id = oc.aluno_id WHERE oc.id = ?
+    """, (ocorrencia_id,)).fetchone()
+    assinantes_html = _assinantes_widget_html(conn, _assinantes_carregar(r["assinantes_json"]) if r else [])
+    grupo = _ocorr_grupo(conn, ocorrencia_id) if r else []
+    envolvidos_html = _envolvidos_widget_html(conn, [g["aluno_id"] for g in grupo] + ([r["aluno_id"]] if r else []))
+    conn.close()
+    if not r:
+        return HTMLResponse(render_page("Erro", '<div class="empty">Ocorrência não encontrada.</div>', active=""))
+    outros = [g for g in grupo if g["id"] != ocorrencia_id]
+    grupo_html = ""
+    if outros:
+        grupo_html = ('<div class="card" style="padding:12px 16px; margin-bottom:12px; border-left:4px solid var(--accent);">'
+                      f'👥 Este registro também foi feito para: '
+                      + ", ".join(f'<a href="/orientacao/ocorrencias/{g["id"]}/editar">{html.escape(g["aluno_nome"])}</a> ({html.escape(g["turma_nome"] or "")})' for g in outros)
+                      + '<label style="display:flex; gap:8px; align-items:center; margin:8px 0 0; font-weight:600;">'
+                      '<input type="checkbox" name="aplicar_grupo" value="1" checked style="width:auto; margin:0;"> '
+                      f'Aplicar estas alterações também aos registros dos outros {len(outros)} aluno(s)</label>'
+                      '<div style="font-size:12px; color:var(--text-muted); margin-top:2px;">Para tirar um aluno do grupo, abra a pasta dele e exclua o registro dele.</div></div>')
+
+    opts_tipo = '<option value="">— nenhum —</option>' + "".join(f'<option value="{k}"{" selected" if r["tipo"]==k else ""}>{v}</option>' for k, v in TIPOS_OCORRENCIA.items())
+    opts_natureza_ato = '<option value="">— nenhuma —</option>' + "".join(f'<option value="{k}"{" selected" if r["natureza_ato"]==k else ""}>{v}</option>' for k, v in NATUREZA_ATO.items())
+    medida_atual = r["medida_disciplinar"] or ""
+    natureza_registro_atual = r["natureza_registro"] if "natureza_registro" in r.keys() else "ocorrencia"
+    content = f"""
+        <div class="page-header"><h1>✏️ Editar Registro — {r["aluno_nome"]}</h1></div>
+        <form action="/orientacao/ocorrencias/{ocorrencia_id}/editar" method="post" onsubmit="var b=this.querySelector('button[type=submit]'); if(b.dataset.enviado){{return false;}} b.dataset.enviado='1'; b.textContent='Gravando…'; b.style.opacity='.6'; return true;">
+            {grupo_html}
+            <label>Natureza do registro
+                <select name="natureza_registro">
+                    <option value="ocorrencia"{" selected" if natureza_registro_atual=="ocorrencia" else ""}>Ocorrência disciplinar</option>
+                    <option value="atendimento"{" selected" if natureza_registro_atual=="atendimento" else ""}>Atendimento</option>
+                </select>
+            </label>
+            <div style="display:flex; flex-wrap:wrap; gap:14px;">
+                <label style="flex:1 1 220px;">Tipo<select name="tipo">{opts_tipo}</select></label>
+                <label style="flex:1 1 180px;">Data<input type="date" name="data_ocorrencia" value="{r["data_ocorrencia"]}" required></label>
+            </div>
+            <label>Nome do outro aluno envolvido (se houver)
+                <input type="text" name="outro_aluno_envolvido" value="{r["outro_aluno_envolvido"] or ""}">
+            </label>
+            <div style="display:flex; flex-wrap:wrap; gap:14px;">
+                <label style="flex:1 1 220px;">Natureza do ato (Regimento)<select name="natureza_ato">{opts_natureza_ato}</select></label>
+                <label style="flex:1 1 300px;">Medida disciplinar aplicada
+                    <input type="text" name="medida_disciplinar" value="{medida_atual}">
+                </label>
+            </div>
+            <label>Descrição<textarea name="descricao" rows="6" required>{r["descricao"]}</textarea></label>
+            <label>Encaminhamento<textarea name="encaminhamento" rows="3">{r["encaminhamento"] or ""}</textarea></label>
+            {envolvidos_html}
+            {assinantes_html}
+            <label style="display:flex; align-items:center; gap:8px; margin-top:10px; font-weight:400;">
+                <input type="checkbox" name="assinatura_aluno" value="1" style="width:auto; margin:0;"{" checked" if ("assinatura_aluno" in r.keys() and r["assinatura_aluno"]) else ""}> Incluir linha de assinatura do(a) aluno(a) no documento <span style="color:var(--text-muted); font-size:12px;">(opcional)</span>
+            </label>
+            <div class="page-actions">
+                <button type="submit" class="btn btn-primary">Salvar alterações</button>
+                <a href="/orientacao/ocorrencias" class="btn">Cancelar</a>
+            </div>
+        </form>
+    """
+    return HTMLResponse(render_page("Editar Ocorrência", content, active="ocorrencias"))
+
+
+@app.post("/orientacao/ocorrencias/{ocorrencia_id}/editar")
+async def salvar_edicao_ocorrencia(request: Request, ocorrencia_id: int, tipo: str = Form(""),
+                                    data_ocorrencia: str = Form(...), descricao: str = Form(...),
+                                    encaminhamento: str = Form(""), natureza_registro: str = Form("ocorrencia"),
+                                    outro_aluno_envolvido: str = Form(""), natureza_ato: str = Form(""),
+                                    medida_disciplinar: str = Form(""), assinatura_aluno: str = Form(""),
+                                    assin_nome: List[str] = Form([]), assin_cargo: List[str] = Form([]),
+                                    alunos_extras: List[str] = Form([]), aplicar_grupo: str = Form("")):
+    prof = get_current_professor(request)
+    if not _pode_editar_ocorrencias(prof):
+        return RedirectResponse("/", status_code=303)
+    if natureza_registro not in ("ocorrencia", "atendimento"):
+        natureza_registro = "ocorrencia"
+    tipo_final = tipo if tipo in TIPOS_OCORRENCIA else ""
+    natureza_ato_final = natureza_ato if natureza_ato in NATUREZA_ATO else None
+    conn = get_db()
+    # Registros que recebem as alterações: este e, se marcado, os dos outros alunos do grupo.
+    alvos = [ocorrencia_id]
+    if aplicar_grupo:
+        alvos = [g["id"] for g in _ocorr_grupo(conn, ocorrencia_id)] or [ocorrencia_id]
+    for alvo in alvos:
+        conn.execute("""UPDATE ocorrencias_alunos SET tipo=?, data_ocorrencia=?, descricao=?, encaminhamento=?,
+                         natureza_registro=?, outro_aluno_envolvido=?, natureza_ato=?, medida_disciplinar=?,
+                         assinantes_json=?, assinatura_aluno=?, atualizado_em=CURRENT_TIMESTAMP WHERE id=?""",
+                     (tipo_final, data_ocorrencia, descricao.strip(), encaminhamento.strip() or None,
+                      natureza_registro, outro_aluno_envolvido.strip() or None, natureza_ato_final,
+                      medida_disciplinar.strip() or None,
+                      json.dumps(_assinantes_normalizar(assin_nome, assin_cargo), ensure_ascii=False),
+                      1 if assinatura_aluno else 0, alvo))
+    extras = _ids_validos(alunos_extras)
+    if extras:
+        _ocorr_copiar_para_alunos(conn, ocorrencia_id, extras, prof["id"])
+    conn.commit()
+    conn.close()
+    return RedirectResponse("/orientacao/ocorrencias", status_code=303)
+
+
+@app.post("/orientacao/ocorrencias/{ocorrencia_id}/excluir")
+def excluir_ocorrencia(request: Request, ocorrencia_id: int):
+    prof = get_current_professor(request)
+    if not _pode_editar_ocorrencias(prof):
+        return RedirectResponse("/", status_code=303)
+    conn = get_db()
+    _al = conn.execute("SELECT aluno_id FROM ocorrencias_alunos WHERE id = ?", (ocorrencia_id,)).fetchone()
+    conn.execute("DELETE FROM ocorrencias_alunos WHERE id = ?", (ocorrencia_id,))
+    conn.commit()
+    if _al and request.query_params.get("volta") == "pasta":
+        conn.close()
+        return RedirectResponse(f"/orientacao/ocorrencias/aluno/{_al['aluno_id']}", status_code=303)
+    conn.close()
+    return RedirectResponse("/orientacao/ocorrencias", status_code=303)
+
+
+# ============ CALENDÁRIO DO TRIMESTRE (base do Documento Norteador) — 04/09/2026 ============
+# Compartilhado entre TODAS as disciplinas dentro de um trimestre/ano (confirmado por
+# Felipe) — cadastrado uma vez pelo admin/gestão, reaproveitado por cada Documento
+# Norteador automaticamente.
+
+@app.get("/norteador/calendario", response_class=HTMLResponse)
+def calendario_trimestre(request: Request, trimestre: Optional[int] = None, ano: Optional[int] = None):
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/", status_code=303)
+    hoje = date.today()
+    trimestre = trimestre or 1
+    ano = ano or hoje.year
+
+    conn = get_db()
+    semanas = conn.execute(
+        "SELECT * FROM calendario_semanas WHERE trimestre=? AND ano_letivo=? ORDER BY ordem", (trimestre, ano)
+    ).fetchall()
+    alertas = conn.execute(
+        "SELECT * FROM calendario_alertas WHERE trimestre=? AND ano_letivo=? ORDER BY id", (trimestre, ano)
+    ).fetchall()
+    conn.close()
+    alertas_por_semana = {}
+    for al in alertas:
+        alertas_por_semana.setdefault(al["ordem_apos_semana_id"], []).append(al)
+
+    linhas = ""
+    for al in alertas_por_semana.get(None, []):
+        linhas += f"""<tr style="background:var(--orange-bg);"><td colspan="4" style="padding:6px 10px; font-size:12px;">⚠ {al["texto"]}
+            <a href="/norteador/calendario/alerta/{al["id"]}/editar" class="btn" style="padding:1px 6px; font-size:10px; margin-left:8px;">editar</a>
+            <form method="post" action="/norteador/calendario/alerta/{al["id"]}/excluir" style="display:inline;"><button type="submit" class="btn" style="padding:1px 6px; font-size:10px; margin-left:4px;">excluir</button></form></td></tr>"""
+    for s in semanas:
+        linhas += f"""<tr>
+            <td style="padding:6px 10px; font-weight:600;">{s["label"]}</td>
+            <td style="padding:6px 10px; font-size:12px; color:var(--text-muted);">{s["nota"] or "—"}</td>
+            <td style="padding:6px 10px; text-align:center;">{s["ordem"]}</td>
+            <td style="padding:6px 10px;">
+                <a href="/norteador/calendario/semana/{s["id"]}/editar" class="btn" style="padding:2px 8px; font-size:11px;">✏️</a>
+                <form method="post" action="/norteador/calendario/semana/{s["id"]}/excluir" style="display:inline;" onsubmit="return confirm('Excluir essa semana? Isso também apaga o planejamento já preenchido nela em todas as disciplinas.');"><button type="submit" class="btn" style="padding:2px 8px; font-size:11px; color:var(--red); border-color:var(--red);">🗑️</button></form>
+            </td>
+        </tr>"""
+        for al in alertas_por_semana.get(s["id"], []):
+            linhas += f"""<tr style="background:var(--orange-bg);"><td colspan="4" style="padding:6px 10px; font-size:12px;">⚠ {al["texto"]}
+                <a href="/norteador/calendario/alerta/{al["id"]}/editar" class="btn" style="padding:1px 6px; font-size:10px; margin-left:8px;">editar</a>
+                <form method="post" action="/norteador/calendario/alerta/{al["id"]}/excluir" style="display:inline;"><button type="submit" class="btn" style="padding:1px 6px; font-size:10px; margin-left:4px;">excluir</button></form></td></tr>"""
+
+    opts_semana_alerta = '<option value="">— no início do trimestre —</option>' + "".join(
+        f'<option value="{s["id"]}">Depois de "{s["label"]}"</option>' for s in semanas
+    )
+
+    content = f"""
+        <div class="page-header">
+            <h1>📅 Calendário do Trimestre</h1>
+            <p class="subtitle">Compartilhado entre todas as disciplinas — cadastre aqui uma vez só. {trimestre}º Trimestre {ano}.</p>
+        </div>
+        <form method="get" style="display:flex; gap:12px; margin-bottom:18px;">
+            <label style="margin:0;">Trimestre <select name="trimestre" onchange="this.form.submit();">
+                <option value="1"{' selected' if trimestre==1 else ''}>1º</option>
+                <option value="2"{' selected' if trimestre==2 else ''}>2º</option>
+                <option value="3"{' selected' if trimestre==3 else ''}>3º</option>
+            </select></label>
+            <label style="margin:0;">Ano <input type="number" name="ano" value="{ano}" onchange="this.form.submit();"></label>
+        </form>
+
+        <table style="width:100%; border-collapse:collapse; font-size:13px; margin-bottom:24px;">
+            <thead><tr style="background:var(--bg-subtle);">
+                <th style="padding:6px 10px; text-align:left;">Semana</th>
+                <th style="padding:6px 10px; text-align:left;">Nota</th>
+                <th style="padding:6px 10px;">Ordem</th>
+                <th style="padding:6px 10px;"></th>
+            </tr></thead>
+            <tbody>{linhas if linhas else '<tr><td colspan="4" style="padding:16px; text-align:center; color:var(--text-muted);">Nenhuma semana cadastrada ainda.</td></tr>'}</tbody>
+        </table>
+
+        <div style="display:grid; grid-template-columns:1fr 1fr; gap:20px;">
+            <div class="card" style="padding:16px;">
+                <h3 style="margin-top:0; font-size:14px;">+ Adicionar semana</h3>
+                <form action="/norteador/calendario/semana/nova" method="post">
+                    <input type="hidden" name="trimestre" value="{trimestre}">
+                    <input type="hidden" name="ano" value="{ano}">
+                    <label>Rótulo da semana<input type="text" name="label" required placeholder='Ex: "18 a 22/5"'></label>
+                    <label>Nota (opcional)<input type="text" name="nota" placeholder="Ex: 19/5 Discussão Pedagógica sem aula"></label>
+                    <label>Ordem<input type="number" name="ordem" required value="{len(semanas)+1}"></label>
+                    <button type="submit" class="btn btn-primary">Adicionar semana</button>
+                </form>
+            </div>
+            <div class="card" style="padding:16px;">
+                <h3 style="margin-top:0; font-size:14px;">+ Adicionar alerta (aviso de largura total)</h3>
+                <form action="/norteador/calendario/alerta/novo" method="post">
+                    <input type="hidden" name="trimestre" value="{trimestre}">
+                    <input type="hidden" name="ano" value="{ano}">
+                    <label>Aparece depois de
+                        <select name="ordem_apos_semana_id">{opts_semana_alerta}</select>
+                    </label>
+                    <label>Texto do alerta<textarea name="texto" rows="2" required placeholder='Ex: "ALERTA - ENTREGA DAS PROVAS DO 3º TRIMESTRE - 30/10"'></textarea></label>
+                    <button type="submit" class="btn btn-primary">Adicionar alerta</button>
+                </form>
+            </div>
+        </div>
+    """
+    return HTMLResponse(render_page("Calendário do Trimestre", content, active="norteador-calendario"))
+
+
+@app.post("/norteador/calendario/semana/nova")
+def criar_semana_calendario(request: Request, trimestre: int = Form(...), ano: int = Form(...),
+                             label: str = Form(...), nota: str = Form(""), ordem: int = Form(...)):
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/", status_code=303)
+    conn = get_db()
+    conn.execute("INSERT INTO calendario_semanas (trimestre, ano_letivo, ordem, label, nota) VALUES (?, ?, ?, ?, ?)",
+                 (trimestre, ano, ordem, label.strip(), nota.strip() or None))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(f"/norteador/calendario?trimestre={trimestre}&ano={ano}", status_code=303)
+
+
+@app.post("/norteador/calendario/semana/{semana_id}/excluir")
+def excluir_semana_calendario(request: Request, semana_id: int):
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/", status_code=303)
+    conn = get_db()
+    s = conn.execute("SELECT trimestre, ano_letivo FROM calendario_semanas WHERE id=?", (semana_id,)).fetchone()
+    conn.execute("DELETE FROM calendario_semanas WHERE id = ?", (semana_id,))
+    conn.commit()
+    conn.close()
+    if s:
+        return RedirectResponse(f"/norteador/calendario?trimestre={s['trimestre']}&ano={s['ano_letivo']}", status_code=303)
+    return RedirectResponse("/norteador/calendario", status_code=303)
+
+
+@app.get("/norteador/calendario/semana/{semana_id}/editar", response_class=HTMLResponse)
+def form_editar_semana_calendario(request: Request, semana_id: int):
+    """Corrige uma semana cadastrada no trimestre errado sem apagar o planejamento já
+    preenchido nela (editar em vez de excluir+recriar preserva o id da semana, que é
+    referenciado por documento_norteador_semanas — 05/09/2026, a pedido de Felipe)."""
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/", status_code=303)
+    conn = get_db()
+    s = conn.execute("SELECT * FROM calendario_semanas WHERE id = ?", (semana_id,)).fetchone()
+    conn.close()
+    if not s:
+        return HTMLResponse(render_page("Erro", '<div class="empty">Semana não encontrada.</div>', active="norteador-calendario"))
+
+    tri_opts = "".join(
+        f'<option value="{t}"{" selected" if s["trimestre"]==t else ""}>{t}º Trimestre</option>' for t in (1, 2, 3)
+    )
+    content = f"""
+        <div class="page-header">
+            <h1>✏️ Editar semana do calendário</h1>
+            <p class="subtitle">Corrigir trimestre/ano aqui preserva o planejamento já preenchido nessa semana em todas as disciplinas — diferente de excluir e recriar.</p>
+        </div>
+        <form method="post" action="/norteador/calendario/semana/{semana_id}/editar">
+            <label>Rótulo da semana<input type="text" name="label" required value="{s["label"]}"></label>
+            <label>Nota (opcional)<input type="text" name="nota" value="{s["nota"] or ""}"></label>
+            <div style="display:grid; grid-template-columns: 1fr 1fr 1fr; gap:12px;">
+                <label>Trimestre<select name="trimestre" required>{tri_opts}</select></label>
+                <label>Ano letivo<input type="number" name="ano_letivo" required value="{s["ano_letivo"]}"></label>
+                <label>Ordem<input type="number" name="ordem" required value="{s["ordem"]}"></label>
+            </div>
+            <div class="page-actions">
+                <button type="submit" class="btn btn-primary">Salvar</button>
+                <a href="/norteador/calendario?trimestre={s['trimestre']}&ano={s['ano_letivo']}" class="btn">Cancelar</a>
+            </div>
+        </form>
+    """
+    return HTMLResponse(render_page("Editar semana", content, active="norteador-calendario"))
+
+
+@app.post("/norteador/calendario/semana/{semana_id}/editar")
+def salvar_edicao_semana_calendario(request: Request, semana_id: int, label: str = Form(...),
+                                     nota: str = Form(""), trimestre: int = Form(...),
+                                     ano_letivo: int = Form(...), ordem: int = Form(...)):
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/", status_code=303)
+    conn = get_db()
+    conn.execute(
+        "UPDATE calendario_semanas SET label=?, nota=?, trimestre=?, ano_letivo=?, ordem=? WHERE id=?",
+        (label.strip(), nota.strip() or None, trimestre, ano_letivo, ordem, semana_id)
+    )
+    conn.commit()
+    conn.close()
+    return RedirectResponse(f"/norteador/calendario?trimestre={trimestre}&ano={ano_letivo}", status_code=303)
+
+
+@app.post("/norteador/calendario/alerta/novo")
+def criar_alerta_calendario(request: Request, trimestre: int = Form(...), ano: int = Form(...),
+                             ordem_apos_semana_id: str = Form(""), texto: str = Form(...)):
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/", status_code=303)
+    semana_ref = int(ordem_apos_semana_id) if ordem_apos_semana_id.strip().isdigit() else None
+    conn = get_db()
+    conn.execute("INSERT INTO calendario_alertas (trimestre, ano_letivo, ordem_apos_semana_id, texto) VALUES (?, ?, ?, ?)",
+                 (trimestre, ano, semana_ref, texto.strip()))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(f"/norteador/calendario?trimestre={trimestre}&ano={ano}", status_code=303)
+
+
+@app.post("/norteador/calendario/alerta/{alerta_id}/excluir")
+def excluir_alerta_calendario(request: Request, alerta_id: int):
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/", status_code=303)
+    conn = get_db()
+    al = conn.execute("SELECT trimestre, ano_letivo FROM calendario_alertas WHERE id=?", (alerta_id,)).fetchone()
+    conn.execute("DELETE FROM calendario_alertas WHERE id = ?", (alerta_id,))
+    conn.commit()
+    conn.close()
+    if al:
+        return RedirectResponse(f"/norteador/calendario?trimestre={al['trimestre']}&ano={al['ano_letivo']}", status_code=303)
+    return RedirectResponse("/norteador/calendario", status_code=303)
+
+
+@app.get("/norteador/calendario/alerta/{alerta_id}/editar", response_class=HTMLResponse)
+def form_editar_alerta_calendario(request: Request, alerta_id: int):
+    """Corrige o texto/posição de um alerta já cadastrado sem precisar excluir e
+    recriar (05/09/2026, a pedido de Felipe)."""
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/", status_code=303)
+    conn = get_db()
+    al = conn.execute("SELECT * FROM calendario_alertas WHERE id = ?", (alerta_id,)).fetchone()
+    if not al:
+        conn.close()
+        return HTMLResponse(render_page("Erro", '<div class="empty">Alerta não encontrado.</div>', active="norteador-calendario"))
+    semanas = conn.execute(
+        "SELECT * FROM calendario_semanas WHERE trimestre=? AND ano_letivo=? ORDER BY ordem", (al["trimestre"], al["ano_letivo"])
+    ).fetchall()
+    conn.close()
+
+    opts_semana_alerta = '<option value=""' + (' selected' if not al["ordem_apos_semana_id"] else '') + '>— no início do trimestre —</option>' + "".join(
+        f'<option value="{s["id"]}"{" selected" if al["ordem_apos_semana_id"]==s["id"] else ""}>Depois de "{s["label"]}"</option>' for s in semanas
+    )
+    content = f"""
+        <div class="page-header">
+            <h1>✏️ Editar alerta do calendário</h1>
+        </div>
+        <form method="post" action="/norteador/calendario/alerta/{alerta_id}/editar">
+            <label>Texto do alerta<textarea name="texto" rows="2" required>{al["texto"]}</textarea></label>
+            <label>Posição<select name="ordem_apos_semana_id">{opts_semana_alerta}</select></label>
+            <div class="page-actions">
+                <button type="submit" class="btn btn-primary">Salvar</button>
+                <a href="/norteador/calendario?trimestre={al['trimestre']}&ano={al['ano_letivo']}" class="btn">Cancelar</a>
+            </div>
+        </form>
+    """
+    return HTMLResponse(render_page("Editar alerta", content, active="norteador-calendario"))
+
+
+@app.post("/norteador/calendario/alerta/{alerta_id}/editar")
+def salvar_edicao_alerta_calendario(request: Request, alerta_id: int, texto: str = Form(...),
+                                     ordem_apos_semana_id: str = Form("")):
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/", status_code=303)
+    semana_ref = int(ordem_apos_semana_id) if ordem_apos_semana_id.strip().isdigit() else None
+    conn = get_db()
+    al = conn.execute("SELECT trimestre, ano_letivo FROM calendario_alertas WHERE id=?", (alerta_id,)).fetchone()
+    conn.execute("UPDATE calendario_alertas SET texto=?, ordem_apos_semana_id=? WHERE id=?",
+                 (texto.strip(), semana_ref, alerta_id))
+    conn.commit()
+    conn.close()
+    if al:
+        return RedirectResponse(f"/norteador/calendario?trimestre={al['trimestre']}&ano={al['ano_letivo']}", status_code=303)
+    return RedirectResponse("/norteador/calendario", status_code=303)
+
+
+# ============ REFERENCIAL CURRICULAR — CRUD manual — 04/09/2026 ============
+# Além do seed automático (_seed_referencial_curricular, a partir de PDFs oficiais da
+# rede), Felipe pode cadastrar/editar blocos manualmente aqui — necessário pra
+# disciplinas como Educação Física, cujo Referencial oficial é organizado por BIMESTRE
+# e precisa ser redistribuído em TRIMESTRE (cobertura hoje incompleta). Mesma dinâmica
+# de busca de habilidades BNCC usada no cadastro de questões (widget bncc-container):
+# ele digita/busca a habilidade e pode usar o botão "Preencher com a descrição BNCC"
+# pra puxar um texto-base pro objeto de conhecimento — mas o campo continua 100%
+# editável/redigitável, assim como unidade temática, ano e trimestre.
+
+_BNCC_WIDGET_JS = '\n    <script>\n    (function() {\n        var container = document.getElementById(\'bncc-container\');\n        var hiddenInput = document.getElementById(\'bncc-hidden\');\n        var searchInput = document.getElementById(\'bncc-search\');\n        var chipsDiv = document.getElementById(\'bncc-chips\');\n        var resultsDiv = document.getElementById(\'bncc-results\');\n        var discSel = document.querySelector(\'select[name="disciplina_id"]\');\n        if (!container || !hiddenInput || !searchInput) return;\n        var selecionados = [];\n        function renderChips() {\n            chipsDiv.innerHTML = \'\';\n            selecionados.forEach(function(cod) {\n                var chip = document.createElement(\'span\');\n                chip.style.cssText = \'display:inline-flex;align-items:center;gap:4px;background:var(--accent-bg);color:var(--accent);border:1px solid var(--accent-border);border-radius:4px;padding:2px 8px;font-size:12px;font-weight:600;\';\n                chip.innerHTML = cod + \' <button type="button" style="background:none;border:none;cursor:pointer;color:var(--accent);font-size:14px;padding:0;line-height:1;" title="Remover">\\xd7</button>\';\n                chip.querySelector(\'button\').addEventListener(\'click\', function() {\n                    selecionados = selecionados.filter(function(c){return c!==cod;});\n                    renderChips();\n                });\n                chipsDiv.appendChild(chip);\n            });\n            hiddenInput.value = selecionados.join(\', \');\n        }\n        function adicionar(cod) {\n            cod = cod.trim().toUpperCase();\n            if (!cod || selecionados.indexOf(cod) >= 0) return;\n            selecionados.push(cod); renderChips(); resultsDiv.innerHTML = \'\'; searchInput.value = \'\';\n        }\n        function buscar() {\n            var q = searchInput.value.trim();\n            if (q.length < 2) { resultsDiv.innerHTML = \'\'; return; }\n            var disc = discSel ? discSel.value : \'\';\n            var pareceCode = /^[A-Za-z]{2}\\d{2}[A-Za-z]{2}\\d{2}/.test(q);\n            var url = pareceCode ? \'/habilidades/buscar?codigos=\' + encodeURIComponent(q.toUpperCase())\n                : \'/habilidades/buscar?q=\' + encodeURIComponent(q) + (disc ? \'&disciplina_id=\' + disc : \'\');\n            fetch(url).then(function(r){return r.json();}).then(function(data) {\n                var results = [];\n                if (pareceCode) { Object.keys(data).forEach(function(k){if(k!==\'results\') results.push({codigo:k,descricao:data[k]});}); }\n                else { results = data.results || []; }\n                if (results.length === 0) {\n                    if (pareceCode) {\n                        resultsDiv.innerHTML = \'<div style="padding:6px 8px;font-size:12px;color:var(--text-muted);">Código não encontrado. <button type="button" style="background:none;border:none;color:var(--accent);cursor:pointer;font-size:12px;padding:0;text-decoration:underline;">Adicionar mesmo assim</button></div>\';\n                        resultsDiv.querySelector(\'button\').addEventListener(\'click\', function(){adicionar(q);});\n                    } else {\n                        resultsDiv.innerHTML = \'<div style="padding:6px 8px;font-size:12px;color:var(--text-muted);">Nenhum resultado.</div>\';\n                    }\n                    return;\n                }\n                var html = \'<div style="color:var(--text-muted);font-size:11px;padding:4px 2px;">\' + results.length + \' habilidade(s) \\u2014 clique para adicionar:</div>\';\n                results.forEach(function(r) {\n                    html += \'<div data-cod="\' + r.codigo + \'" style="padding:6px 8px;border:1px solid var(--border);border-radius:4px;margin-bottom:3px;cursor:pointer;background:var(--card);font-size:12px;" onmouseover="this.style.background=\\\'var(--accent-bg)\\\'" onmouseout="this.style.background=\\\'var(--card)\\\'"><strong style="color:var(--accent);">\' + r.codigo + \'</strong> \\xb7 \' + (r.descricao||\'\').replace(/</g,\'&lt;\') + \'</div>\';\n                });\n                resultsDiv.innerHTML = html;\n            }).catch(function(){resultsDiv.innerHTML=\'\';});\n        }\n        var _t;\n        searchInput.addEventListener(\'input\', function(){clearTimeout(_t); _t=setTimeout(buscar,350);});\n        searchInput.addEventListener(\'keydown\', function(e){if(e.key===\'Enter\'){e.preventDefault();buscar();}});\n        if (discSel) discSel.addEventListener(\'change\', buscar);\n        resultsDiv.addEventListener(\'click\', function(e){\n            var item = e.target.closest(\'[data-cod]\');\n            if (item) adicionar(item.dataset.cod);\n        });\n        var init = hiddenInput.value.trim();\n        if (init) {\n            init.split(/[,\\n]/).map(function(x){return x.trim().toUpperCase();}).filter(Boolean).forEach(function(c){\n                if(selecionados.indexOf(c)<0) selecionados.push(c);\n            });\n            renderChips();\n        }\n\n        // Botão "Preencher com a descrição BNCC" — busca a descrição oficial de cada\n        // habilidade selecionada e acrescenta como linha nova no textarea de objetos de\n        // conhecimento (não sobrescreve o que já foi digitado; só ignora descrições\n        // que já estão lá pra não duplicar em cliques repetidos).\n        var btnPreencher = document.getElementById(\'bncc-preencher-objetos\');\n        var objetosArea = document.getElementById(\'objetos-conhecimento-textarea\');\n        if (btnPreencher && objetosArea) {\n            btnPreencher.addEventListener(\'click\', function() {\n                if (selecionados.length === 0) { alert(\'Selecione ao menos uma habilidade BNCC primeiro.\'); return; }\n                fetch(\'/habilidades/buscar?codigos=\' + encodeURIComponent(selecionados.join(\',\'))).then(function(r){return r.json();}).then(function(data) {\n                    var atual = objetosArea.value;\n                    var linhasAtuais = atual.split(\'\\n\');\n                    selecionados.forEach(function(cod) {\n                        var desc = data[cod];\n                        if (desc && linhasAtuais.indexOf(desc) < 0) {\n                            atual = atual ? (atual + \'\\n\' + desc) : desc;\n                            linhasAtuais.push(desc);\n                        }\n                    });\n                    objetosArea.value = atual;\n                });\n            });\n        }\n    })();\n    </script>\n'
+
+
+def _referencial_form_html(disciplinas, referencial=None, habs_iniciais_codigos="", action="/norteador/referencial-curricular/novo"):
+    """Monta o formulário de criar/editar bloco do Referencial Curricular. `referencial`
+    (sqlite3.Row) preenche os campos quando é edição; None quando é criação."""
+    disc_opts = "".join(
+        f'<option value="{d["id"]}"{" selected" if referencial and referencial["disciplina_id"]==d["id"] else ""}>{d["nome"]}</option>'
+        for d in disciplinas
+    )
+    ano_atual = referencial["ano_escolaridade"] if referencial else ""
+    ano_opts = '<option value="">— selecione —</option>' + "".join(
+        f'<option value="{a}"{" selected" if ano_atual==a else ""}>{a}</option>' for a in ANOS
+    )
+    tri_atual = referencial["trimestre"] if referencial else None
+    tri_opts = "".join(
+        f'<option value="{t}"{" selected" if tri_atual==t else ""}>{t}º Trimestre</option>' for t in (1, 2, 3)
+    )
+    unidade_val = (referencial["unidade_tematica"] if referencial else "").replace('"', "&quot;")
+    objetos_val = referencial["objetos_conhecimento"] if referencial else ""
+
+    return f"""
+        <form method="post" action="{action}">
+            <div style="display:grid; grid-template-columns: 2fr 1fr 1fr; gap:12px;">
+                <label>Disciplina<select name="disciplina_id" required>{disc_opts}</select></label>
+                <label>Ano de escolaridade<select name="ano_escolaridade" required>{ano_opts}</select></label>
+                <label>Trimestre<select name="trimestre" required>{tri_opts}</select></label>
+            </div>
+            <label>Unidade temática<input type="text" name="unidade_tematica" required value="{unidade_val}"
+                placeholder="Ex: Esporte, Leitura, Álgebra..."></label>
+            <div id="bncc-container" style="margin:10px 0;">
+                <label style="margin-bottom:6px;">Habilidades BNCC <span style="font-weight:400; color:var(--red); font-size:12px;">* obrigatório</span></label>
+                <input type="hidden" name="habilidades_codigos" id="bncc-hidden" value="{habs_iniciais_codigos}">
+                <div id="bncc-chips" style="display:flex; flex-wrap:wrap; gap:6px; min-height:24px; margin-bottom:8px;"></div>
+                <input type="search" id="bncc-search" placeholder="Digite o código (EF67EF03) ou palavra-chave (esporte, leitura...)" style="margin:0;">
+                <div id="bncc-results" style="margin-top:6px;"></div>
+            </div>
+            <label>Objetos de conhecimento
+                <button type="button" id="bncc-preencher-objetos" class="btn" style="padding:2px 8px; font-size:11px; margin-left:8px;">↓ Preencher com a descrição BNCC</button>
+                <textarea id="objetos-conhecimento-textarea" name="objetos_conhecimento" rows="6" required
+                    placeholder="Um tópico por linha — o que os alunos vão estudar nesse trimestre">{objetos_val}</textarea>
+            </label>
+            <div class="page-actions">
+                <button type="submit" class="btn btn-primary" onclick="var h=document.getElementById(&quot;bncc-hidden&quot;); if(!h||!h.value.trim()){{alert(&quot;Selecione pelo menos uma Habilidade BNCC.&quot;);return false;}}">Salvar</button>
+                <a href="/norteador/referencial-curricular" class="btn">Cancelar</a>
+            </div>
+        </form>
+        {_BNCC_WIDGET_JS}
+    """
+
+
+@app.get("/norteador/referencial-curricular", response_class=HTMLResponse)
+def listar_referencial_curricular(request: Request, disciplina_id: Optional[int] = None, ano_escolaridade: str = "", trimestre: Optional[int] = None):
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/", status_code=303)
+
+    conn = get_db()
+    disciplinas = conn.execute("SELECT * FROM disciplinas ORDER BY nome").fetchall()
+
+    sql = """SELECT rc.*, d.nome AS disciplina_nome FROM referencial_curricular rc
+              JOIN disciplinas d ON d.id = rc.disciplina_id WHERE 1=1"""
+    params = []
+    if disciplina_id:
+        sql += " AND rc.disciplina_id = ?"
+        params.append(disciplina_id)
+    if ano_escolaridade:
+        sql += " AND rc.ano_escolaridade = ?"
+        params.append(ano_escolaridade)
+    if trimestre:
+        sql += " AND rc.trimestre = ?"
+        params.append(trimestre)
+    sql += " ORDER BY d.nome, rc.ano_escolaridade, rc.trimestre, rc.unidade_tematica"
+    blocos = conn.execute(sql, params).fetchall()
+
+    linhas = ""
+    for b in blocos:
+        habs = conn.execute("""
+            SELECT h.codigo FROM referencial_curricular_habilidades rch
+            JOIN habilidades_bncc h ON h.id = rch.habilidade_id WHERE rch.referencial_id = ?
+            ORDER BY h.codigo
+        """, (b["id"],)).fetchall()
+        habs_str = ", ".join(h["codigo"] for h in habs) or "—"
+        objetos_preview = b["objetos_conhecimento"].replace("\n", " · ")
+        if len(objetos_preview) > 120:
+            objetos_preview = objetos_preview[:120] + "…"
+        linhas += f"""<tr>
+            <td style="padding:8px;">{b["disciplina_nome"]}</td>
+            <td style="padding:8px; text-align:center;">{b["ano_escolaridade"]}</td>
+            <td style="padding:8px; text-align:center;">{b["trimestre"]}º</td>
+            <td style="padding:8px;">{b["unidade_tematica"]}</td>
+            <td style="padding:8px; font-size:12px; color:var(--text-muted);">{objetos_preview}</td>
+            <td style="padding:8px; font-size:11px; color:var(--accent); font-weight:600;">{habs_str}</td>
+            <td style="padding:8px; white-space:nowrap;">
+                <a href="/norteador/referencial-curricular/{b["id"]}/editar" class="btn" style="padding:2px 8px; font-size:11px;">✏️</a>
+                <form method="post" action="/norteador/referencial-curricular/{b["id"]}/excluir" style="display:inline;" onsubmit="return confirm('Excluir esse bloco do Referencial Curricular?');">
+                    <button type="submit" class="btn" style="padding:2px 8px; font-size:11px; color:var(--red); border-color:var(--red);">🗑️</button>
+                </form>
+            </td>
+        </tr>"""
+    conn.close()
+
+    disc_filtro_opts = '<option value="">Todas</option>' + "".join(
+        f'<option value="{d["id"]}"{" selected" if disciplina_id==d["id"] else ""}>{d["nome"]}</option>' for d in disciplinas
+    )
+    ano_filtro_opts = '<option value="">Todos</option>' + "".join(
+        f'<option value="{a}"{" selected" if ano_escolaridade==a else ""}>{a}</option>' for a in ANOS
+    )
+    tri_filtro_opts = '<option value="">Todos</option>' + "".join(
+        f'<option value="{t}"{" selected" if trimestre==t else ""}>{t}º</option>' for t in (1, 2, 3)
+    )
+
+    content = f"""
+        <div class="page-header">
+            <h1>📚 Referencial Curricular</h1>
+            <p class="subtitle">Base de sugestões usada no preenchimento do Documento Norteador. {len(blocos)} bloco(s) encontrados.</p>
+        </div>
+        <div class="page-actions" style="margin-bottom:14px;">
+            <a href="/norteador/referencial-curricular/novo" class="btn btn-primary">+ Novo bloco</a>
+        </div>
+        <form method="get" style="display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end; background:var(--bg-subtle); padding:12px 14px; border-radius:8px; margin-bottom:16px;">
+            <label style="margin:0; flex:1 1 160px;">Disciplina<select name="disciplina_id" onchange="this.form.submit();">{disc_filtro_opts}</select></label>
+            <label style="margin:0; flex:1 1 120px;">Ano<select name="ano_escolaridade" onchange="this.form.submit();">{ano_filtro_opts}</select></label>
+            <label style="margin:0; flex:1 1 100px;">Trimestre<select name="trimestre" onchange="this.form.submit();">{tri_filtro_opts}</select></label>
+            <a href="/norteador/referencial-curricular" class="btn" style="margin:0;">Limpar</a>
+        </form>
+        <table style="width:100%; border-collapse:collapse; font-size:13px;">
+            <thead><tr style="background:var(--bg-subtle);">
+                <th style="padding:8px; text-align:left;">Disciplina</th>
+                <th style="padding:8px;">Ano</th>
+                <th style="padding:8px;">Trim.</th>
+                <th style="padding:8px; text-align:left;">Unidade temática</th>
+                <th style="padding:8px; text-align:left;">Objetos de conhecimento</th>
+                <th style="padding:8px; text-align:left;">Habilidades</th>
+                <th style="padding:8px;"></th>
+            </tr></thead>
+            <tbody>{linhas if linhas else '<tr><td colspan="7" style="padding:16px; text-align:center; color:var(--text-muted);">Nenhum bloco encontrado com os filtros selecionados.</td></tr>'}</tbody>
+        </table>
+    """
+    return HTMLResponse(render_page("Referencial Curricular", content, active="norteador-referencial"))
+
+
+@app.get("/norteador/referencial-curricular/novo", response_class=HTMLResponse)
+def form_novo_referencial_curricular(request: Request):
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/", status_code=303)
+    conn = get_db()
+    disciplinas = conn.execute("SELECT * FROM disciplinas ORDER BY nome").fetchall()
+    conn.close()
+    content = f"""
+        <div class="page-header">
+            <h1>+ Novo bloco do Referencial Curricular</h1>
+            <p class="subtitle">Digite/busque a habilidade BNCC e preencha os campos — tudo pode ser reescrito depois.</p>
+        </div>
+        {_referencial_form_html(disciplinas)}
+    """
+    return HTMLResponse(render_page("Novo bloco · Referencial Curricular", content, active="norteador-referencial"))
+
+
+@app.post("/norteador/referencial-curricular/novo")
+def criar_referencial_curricular(
+    request: Request,
+    disciplina_id: int = Form(...),
+    ano_escolaridade: str = Form(...),
+    trimestre: int = Form(...),
+    unidade_tematica: str = Form(...),
+    objetos_conhecimento: str = Form(...),
+    habilidades_codigos: str = Form(""),
+):
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/", status_code=303)
+    codigos = [c.strip().upper() for c in habilidades_codigos.replace("\n", ",").split(",") if c.strip()]
+    conn = get_db()
+    cur = conn.execute(
+        "INSERT INTO referencial_curricular (disciplina_id, ano_escolaridade, trimestre, unidade_tematica, objetos_conhecimento, ordem) VALUES (?, ?, ?, ?, ?, ?)",
+        (disciplina_id, ano_escolaridade, trimestre, unidade_tematica.strip(), objetos_conhecimento.strip(), trimestre)
+    )
+    referencial_id = cur.lastrowid
+    for codigo in codigos:
+        hab = conn.execute("SELECT id FROM habilidades_bncc WHERE codigo = ?", (codigo,)).fetchone()
+        if not hab:
+            cur2 = conn.execute("INSERT INTO habilidades_bncc (codigo, descricao) VALUES (?, ?)", (codigo, None))
+            habilidade_id = cur2.lastrowid
+        else:
+            habilidade_id = hab["id"]
+        conn.execute(
+            "INSERT INTO referencial_curricular_habilidades (referencial_id, habilidade_id) VALUES (?, ?)",
+            (referencial_id, habilidade_id)
+        )
+    conn.commit()
+    conn.close()
+    return RedirectResponse(f"/norteador/referencial-curricular?disciplina_id={disciplina_id}&ano_escolaridade={ano_escolaridade}&trimestre={trimestre}", status_code=303)
+
+
+@app.get("/norteador/referencial-curricular/{referencial_id}/editar", response_class=HTMLResponse)
+def form_editar_referencial_curricular(request: Request, referencial_id: int):
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/", status_code=303)
+    conn = get_db()
+    referencial = conn.execute("SELECT * FROM referencial_curricular WHERE id = ?", (referencial_id,)).fetchone()
+    if not referencial:
+        conn.close()
+        return HTMLResponse(render_page("Erro", '<div class="empty">Bloco não encontrado.</div>', active="norteador-referencial"))
+    disciplinas = conn.execute("SELECT * FROM disciplinas ORDER BY nome").fetchall()
+    habs = conn.execute("""
+        SELECT h.codigo FROM referencial_curricular_habilidades rch
+        JOIN habilidades_bncc h ON h.id = rch.habilidade_id WHERE rch.referencial_id = ?
+        ORDER BY h.codigo
+    """, (referencial_id,)).fetchall()
+    conn.close()
+    habs_codigos = ", ".join(h["codigo"] for h in habs)
+    content = f"""
+        <div class="page-header">
+            <h1>✏️ Editar bloco do Referencial Curricular</h1>
+        </div>
+        {_referencial_form_html(disciplinas, referencial=referencial, habs_iniciais_codigos=habs_codigos, action=f"/norteador/referencial-curricular/{referencial_id}/editar")}
+    """
+    return HTMLResponse(render_page("Editar bloco · Referencial Curricular", content, active="norteador-referencial"))
+
+
+@app.post("/norteador/referencial-curricular/{referencial_id}/editar")
+def salvar_referencial_curricular(
+    request: Request,
+    referencial_id: int,
+    disciplina_id: int = Form(...),
+    ano_escolaridade: str = Form(...),
+    trimestre: int = Form(...),
+    unidade_tematica: str = Form(...),
+    objetos_conhecimento: str = Form(...),
+    habilidades_codigos: str = Form(""),
+):
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/", status_code=303)
+    codigos = [c.strip().upper() for c in habilidades_codigos.replace("\n", ",").split(",") if c.strip()]
+    conn = get_db()
+    conn.execute(
+        "UPDATE referencial_curricular SET disciplina_id=?, ano_escolaridade=?, trimestre=?, unidade_tematica=?, objetos_conhecimento=?, ordem=? WHERE id=?",
+        (disciplina_id, ano_escolaridade, trimestre, unidade_tematica.strip(), objetos_conhecimento.strip(), trimestre, referencial_id)
+    )
+    conn.execute("DELETE FROM referencial_curricular_habilidades WHERE referencial_id = ?", (referencial_id,))
+    for codigo in codigos:
+        hab = conn.execute("SELECT id FROM habilidades_bncc WHERE codigo = ?", (codigo,)).fetchone()
+        if not hab:
+            cur2 = conn.execute("INSERT INTO habilidades_bncc (codigo, descricao) VALUES (?, ?)", (codigo, None))
+            habilidade_id = cur2.lastrowid
+        else:
+            habilidade_id = hab["id"]
+        conn.execute(
+            "INSERT INTO referencial_curricular_habilidades (referencial_id, habilidade_id) VALUES (?, ?)",
+            (referencial_id, habilidade_id)
+        )
+    conn.commit()
+    conn.close()
+    return RedirectResponse(f"/norteador/referencial-curricular?disciplina_id={disciplina_id}&ano_escolaridade={ano_escolaridade}&trimestre={trimestre}", status_code=303)
+
+
+@app.post("/norteador/referencial-curricular/{referencial_id}/excluir")
+def excluir_referencial_curricular(request: Request, referencial_id: int):
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/", status_code=303)
+    conn = get_db()
+    r = conn.execute("SELECT disciplina_id, ano_escolaridade, trimestre FROM referencial_curricular WHERE id=?", (referencial_id,)).fetchone()
+    conn.execute("DELETE FROM referencial_curricular_habilidades WHERE referencial_id = ?", (referencial_id,))
+    conn.execute("DELETE FROM referencial_curricular WHERE id = ?", (referencial_id,))
+    conn.commit()
+    conn.close()
+    if r:
+        return RedirectResponse(f"/norteador/referencial-curricular?disciplina_id={r['disciplina_id']}&ano_escolaridade={r['ano_escolaridade']}&trimestre={r['trimestre']}", status_code=303)
+    return RedirectResponse("/norteador/referencial-curricular", status_code=303)
+
+
+# ============ DOCUMENTO NORTEADOR — 04/09/2026 ============
+
+def _docentes_vinculados_com_turmas(conn, documento_id: int, ano_escolaridade: str, disciplina_id: int):
+    """Lista os docentes vinculados a esse ano+documento, com as turmas que cada um
+    leciona nessa disciplina — puxado de boletim_professor_turma, preenchido no
+    onboarding do professor (login inicial), então não precisa cadastrar nada novo, é só
+    citação informativa (06/09/2026, a pedido de Felipe). Turma é considerada "desse
+    ano" quando o nome começa com o dígito do ano de escolaridade (ex: "801" → 8º ano),
+    mesma convenção já usada em _turmas_do_ano."""
+    ano_digito = ano_escolaridade[0] if ano_escolaridade else ""
+    docentes = conn.execute("""
+        SELECT dnd.id AS vinculo_id, dnd.professor_id, dnd.nome_livre, p.nome AS professor_nome
+        FROM documento_norteador_docentes dnd
+        LEFT JOIN professores p ON p.id = dnd.professor_id
+        WHERE dnd.documento_id = ? AND dnd.ano_escolaridade = ?
+        ORDER BY COALESCE(p.nome, dnd.nome_livre)
+    """, (documento_id, ano_escolaridade)).fetchall()
+    resultado = []
+    for d in docentes:
+        nome = d["professor_nome"] or d["nome_livre"] or "Docente sem nome"
+        turmas = []
+        if d["professor_id"]:
+            turmas_rows = conn.execute("""
+                SELECT DISTINCT t.nome FROM boletim_professor_turma bpt
+                JOIN turmas t ON t.id = bpt.turma_id
+                WHERE bpt.professor_id = ? AND bpt.disciplina_id = ?
+                ORDER BY t.nome
+            """, (d["professor_id"], disciplina_id)).fetchall()
+            turmas = [t["nome"] for t in turmas_rows if str(t["nome"]).startswith(ano_digito)]
+        resultado.append({
+            "vinculo_id": d["vinculo_id"],
+            "professor_id": d["professor_id"],
+            "nome": nome,
+            "turmas": turmas,
+        })
+    return resultado
+
+
+def _pode_editar_norteador(prof, conn, documento_id: int, ano_escolaridade: str) -> bool:
+    """Admin/gestão sempre pode. Docente só pode editar o ano de escolaridade em que
+    está listado como responsável naquele Documento Norteador (04/09/2026)."""
+    if prof.get("is_admin") or prof.get("is_gestor"):
+        return True
+    vinculo = conn.execute(
+        "SELECT 1 FROM documento_norteador_docentes WHERE documento_id=? AND ano_escolaridade=? AND professor_id=?",
+        (documento_id, ano_escolaridade, prof["id"])
+    ).fetchone()
+    return bool(vinculo)
+
+
+@app.get("/norteador", response_class=HTMLResponse)
+def listar_norteadores(request: Request):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+
+    conn = get_db()
+    if prof.get("is_admin") or prof.get("is_gestor"):
+        docs = conn.execute("""
+            SELECT dn.*, d.nome AS disciplina_nome FROM documentos_norteadores dn
+            JOIN disciplinas d ON d.id = dn.disciplina_id
+            ORDER BY dn.ano_letivo DESC, dn.trimestre DESC, d.nome
+        """).fetchall()
+    else:
+        docs = conn.execute("""
+            SELECT DISTINCT dn.*, d.nome AS disciplina_nome FROM documentos_norteadores dn
+            JOIN disciplinas d ON d.id = dn.disciplina_id
+            JOIN documento_norteador_docentes dnd ON dnd.documento_id = dn.id
+            WHERE dnd.professor_id = ?
+            ORDER BY dn.ano_letivo DESC, dn.trimestre DESC, d.nome
+        """, (prof["id"],)).fetchall()
+    conn.close()
+
+    if not docs:
+        linhas = '<tr><td colspan="4" style="padding:16px; text-align:center; color:var(--text-muted);">Nenhum Documento Norteador ainda.</td></tr>'
+    else:
+        is_gestao_listagem = bool(prof.get("is_admin") or prof.get("is_gestor"))
+        botoes_gestao = (lambda d: f"""
+            <a href="/norteador/{d["id"]}/editar" class="btn" style="padding:2px 8px; font-size:11px;">✏️</a>
+            <form method="post" action="/norteador/{d["id"]}/excluir" style="display:inline;" onsubmit="return confirm('Excluir esse Documento Norteador inteiro? Isso apaga TODO o planejamento semanal já preenchido nele, em todos os anos. Essa ação não pode ser desfeita.');"><button type="submit" class="btn" style="padding:2px 8px; font-size:11px; color:var(--red); border-color:var(--red);">🗑️</button></form>
+        """) if is_gestao_listagem else (lambda d: "")
+        linhas = "".join(f"""<tr>
+            <td style="padding:8px;">{d["disciplina_nome"]}</td>
+            <td style="padding:8px; text-align:center;">{d["trimestre"]}º Trimestre {d["ano_letivo"]}</td>
+            <td style="padding:8px; white-space:nowrap;"><a href="/norteador/{d["id"]}" class="btn" style="padding:4px 10px; font-size:12px;">Abrir</a> {botoes_gestao(d)}</td>
+        </tr>""" for d in docs)
+
+    novo_btn = '<a href="/norteador/novo" class="btn btn-primary">+ Novo Documento Norteador</a>' if (prof.get("is_admin") or prof.get("is_gestor")) else ""
+    content = f"""
+        <div class="page-header">
+            <h1>🧭 Documentos Norteadores</h1>
+            <p class="subtitle">Planejamento bimestral/trimestral de atividades, conectado à BNCC e ao Referencial Curricular.</p>
+        </div>
+        <div class="page-actions" style="margin-bottom:14px;">
+            {novo_btn}
+            {'<a href="/norteador/calendario" class="btn">📅 Calendário do Trimestre</a>' if (prof.get("is_admin") or prof.get("is_gestor")) else ""}
+            {'<a href="/norteador/referencial-curricular" class="btn">📚 Referencial Curricular</a>' if (prof.get("is_admin") or prof.get("is_gestor")) else ""}
+        </div>
+        <table style="width:100%; border-collapse:collapse; font-size:13px;">
+            <thead><tr style="background:var(--bg-subtle);">
+                <th style="padding:8px; text-align:left;">Disciplina</th>
+                <th style="padding:8px;">Período</th>
+                <th style="padding:8px;"></th>
+            </tr></thead>
+            <tbody>{linhas}</tbody>
+        </table>
+    """
+    return HTMLResponse(render_page("Documentos Norteadores", content, active="norteador"))
+
+
+@app.get("/norteador/novo", response_class=HTMLResponse)
+def form_novo_norteador(request: Request):
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/", status_code=303)
+
+    conn = get_db()
+    disciplinas = conn.execute("SELECT id, nome FROM disciplinas WHERE nome != 'Geral' ORDER BY nome").fetchall()
+    professores = conn.execute("SELECT id, nome FROM professores WHERE status='ativo' ORDER BY nome").fetchall()
+    conn.close()
+    opts_disc = "".join(f'<option value="{d["id"]}">{d["nome"]}</option>' for d in disciplinas)
+    opts_prof = "".join(f'<option value="{p["id"]}">{p["nome"]}</option>' for p in professores)
+
+    blocos_ano = ""
+    for a in ANOS:
+        blocos_ano += f"""
+        <div style="margin-bottom:10px;">
+            <label style="margin:0;">Docente(s) responsável(is) — {a}
+                <select name="docentes_{a}" multiple size="4">{opts_prof}</select>
+            </label>
+        </div>"""
+
+    content = f"""
+        <div class="page-header">
+            <h1>🧭 Novo Documento Norteador</h1>
+            <p class="subtitle">Segure Ctrl (ou Cmd no Mac) pra marcar mais de um docente por ano.</p>
+        </div>
+        <form action="/norteador/novo" method="post">
+            <div style="display:flex; flex-wrap:wrap; gap:14px;">
+                <label style="flex:1 1 220px;">Disciplina
+                    <select name="disciplina_id" required>
+                        <option value="">— selecione —</option>
+                        {opts_disc}
+                    </select>
+                </label>
+                <label style="flex:1 1 140px;">Trimestre
+                    <select name="trimestre" required>
+                        <option value="1">1º</option><option value="2">2º</option><option value="3">3º</option>
+                    </select>
+                </label>
+                <label style="flex:1 1 140px;">Ano letivo
+                    <input type="number" name="ano_letivo" value="2026" required>
+                </label>
+                <label style="flex:1 1 140px;">Aulas semanais
+                    <input type="number" name="aulas_semanais" min="1" value="2">
+                </label>
+            </div>
+            <label>Planejamento (nota geral)
+                <textarea name="planejamento_nota" rows="2" placeholder='Ex: "Planejamento unificado por área/ano de escolaridade"'></textarea>
+            </label>
+            <h3 style="font-size:13px; text-transform:uppercase; color:var(--text-muted); margin-top:18px;">Docentes por ano de escolaridade</h3>
+            {blocos_ano}
+            <div class="page-actions">
+                <button type="submit" class="btn btn-primary">Criar Documento Norteador</button>
+                <a href="/norteador" class="btn">Cancelar</a>
+            </div>
+        </form>
+    """
+    return HTMLResponse(render_page("Novo Documento Norteador", content, active="norteador"))
+
+
+@app.post("/norteador/novo")
+async def criar_norteador(request: Request, disciplina_id: int = Form(...), trimestre: int = Form(...),
+                           ano_letivo: int = Form(...), aulas_semanais: Optional[int] = Form(None),
+                           planejamento_nota: str = Form("")):
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/", status_code=303)
+
+    form = await request.form()
+    conn = get_db()
+    try:
+        cursor = conn.execute("""
+            INSERT INTO documentos_norteadores (disciplina_id, trimestre, ano_letivo, aulas_semanais, planejamento_nota)
+            VALUES (?, ?, ?, ?, ?)
+        """, (disciplina_id, trimestre, ano_letivo, aulas_semanais, planejamento_nota.strip() or None))
+    except sqlite3.IntegrityError:
+        conn.close()
+        return HTMLResponse(render_page("Erro", '<div class="page-header"><h1>Erro</h1></div><p>Já existe um Documento Norteador pra essa disciplina, trimestre e ano.</p><a href="/norteador" class="btn">Voltar</a>', active="norteador"))
+    documento_id = cursor.lastrowid
+
+    for a in ANOS:
+        ids_selecionados = form.getlist(f"docentes_{a}")
+        for pid in ids_selecionados:
+            if pid.strip().isdigit():
+                conn.execute("INSERT INTO documento_norteador_docentes (documento_id, ano_escolaridade, professor_id) VALUES (?, ?, ?)",
+                             (documento_id, a, int(pid)))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(f"/norteador/{documento_id}", status_code=303)
+
+
+@app.get("/norteador/{documento_id}", response_class=HTMLResponse)
+def ver_norteador(request: Request, documento_id: int):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    is_gestao = bool(prof.get("is_admin") or prof.get("is_gestor"))
+
+    conn = get_db()
+    doc = conn.execute("""
+        SELECT dn.*, d.nome AS disciplina_nome FROM documentos_norteadores dn
+        JOIN disciplinas d ON d.id = dn.disciplina_id WHERE dn.id = ?
+    """, (documento_id,)).fetchone()
+    if not doc:
+        conn.close()
+        return HTMLResponse(render_page("Erro", '<div class="empty">Documento Norteador não encontrado.</div>', active="norteador"))
+
+    docentes = conn.execute("""
+        SELECT dnd.ano_escolaridade, p.nome FROM documento_norteador_docentes dnd
+        LEFT JOIN professores p ON p.id = dnd.professor_id WHERE dnd.documento_id = ? ORDER BY dnd.ano_escolaridade
+    """, (documento_id,)).fetchall()
+
+    # Acesso (05/09/2026): gestão/admin abre qualquer documento. Professor só abre os
+    # documentos em que foi designado (em pelo menos um ano de escolaridade) na criação
+    # ou edição do Documento Norteador.
+    if not is_gestao:
+        meu_vinculo = conn.execute(
+            "SELECT DISTINCT ano_escolaridade FROM documento_norteador_docentes WHERE documento_id=? AND professor_id=?",
+            (documento_id, prof["id"])
+        ).fetchall()
+        conn.close()
+        anos_designados_professor = {r["ano_escolaridade"] for r in meu_vinculo}
+        if not anos_designados_professor:
+            return HTMLResponse(render_page(
+                "Sem acesso",
+                '<div class="empty">Você não foi designado como docente responsável em nenhum ano desse Documento Norteador. '
+                'Fale com a gestão se acha que isso é um engano.</div><a href="/norteador" class="btn">Voltar</a>',
+                active="norteador"
+            ))
+    else:
+        conn.close()
+
+    docentes_por_ano = {}
+    for d in docentes:
+        docentes_por_ano.setdefault(d["ano_escolaridade"], []).append(d["nome"])
+
+    blocos_ano_html = ""
+    for a in ANOS:
+        if not is_gestao and a not in anos_designados_professor:
+            continue  # professor não vê anos em que não foi designado
+        nomes = ", ".join(docentes_por_ano.get(a, [])) or "— ninguém atribuído ainda —"
+        blocos_ano_html += f"""
+        <div style="display:flex; justify-content:space-between; align-items:center; padding:12px; border:1px solid var(--border); border-radius:8px; margin-bottom:8px;">
+            <div><strong>{a}</strong><div style="font-size:12px; color:var(--text-muted);">{nomes}</div></div>
+            <a href="/norteador/{documento_id}/{a}" class="btn btn-primary">Abrir planejamento</a>
+        </div>"""
+
+    editar_btn = f'<a href="/norteador/{documento_id}/editar" class="btn">✏️ Editar documento (docentes/orientações)</a>' if is_gestao else ""
+    excluir_btn = (
+        f'''<form method="post" action="/norteador/{documento_id}/excluir" style="display:inline;" onsubmit="return confirm('Excluir esse Documento Norteador inteiro? Isso apaga TODO o planejamento semanal já preenchido nele, em todos os anos. Essa ação não pode ser desfeita.');">
+            <button type="submit" class="btn" style="color:var(--red); border-color:var(--red);">🗑️ Excluir documento</button>
+        </form>'''
+        if is_gestao else ""
+    )
+    content = f"""
+        <div class="page-header">
+            <h1>🧭 {doc["disciplina_nome"]} — {doc["trimestre"]}º Trimestre {doc["ano_letivo"]}</h1>
+            <p class="subtitle">{doc["aulas_semanais"] or "—"} aula(s) semanal(is) · {doc["planejamento_nota"] or ""}</p>
+        </div>
+        <div class="page-actions" style="margin-bottom:16px;">
+            <a href="/norteador/{documento_id}/documento" class="btn" target="_blank">🖨️ Ver documento formatado</a>
+            {editar_btn}
+            {excluir_btn}
+        </div>
+        {blocos_ano_html}
+    """
+    return HTMLResponse(render_page("Documento Norteador", content, active="norteador"))
+
+
+@app.get("/norteador/{documento_id}/editar", response_class=HTMLResponse)
+def form_editar_norteador(request: Request, documento_id: int):
+    """Edição do Documento Norteador: adicionar/remover docentes por ano e mudar
+    orientações (aulas semanais, planejamento). Disciplina/trimestre/ano letivo não são
+    editáveis aqui pra não desalinhar o planejamento semanal já preenchido, que é
+    referenciado pelo calendário daquele trimestre (05/09/2026)."""
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/", status_code=303)
+
+    conn = get_db()
+    doc = conn.execute("""
+        SELECT dn.*, d.nome AS disciplina_nome FROM documentos_norteadores dn
+        JOIN disciplinas d ON d.id = dn.disciplina_id WHERE dn.id = ?
+    """, (documento_id,)).fetchone()
+    if not doc:
+        conn.close()
+        return HTMLResponse(render_page("Erro", '<div class="empty">Documento Norteador não encontrado.</div>', active="norteador"))
+
+    docentes_atuais = conn.execute(
+        "SELECT ano_escolaridade, professor_id FROM documento_norteador_docentes WHERE documento_id = ?",
+        (documento_id,)
+    ).fetchall()
+    professores = conn.execute("SELECT id, nome FROM professores WHERE status='ativo' ORDER BY nome").fetchall()
+    conn.close()
+
+    ids_por_ano = {}
+    for d in docentes_atuais:
+        ids_por_ano.setdefault(d["ano_escolaridade"], set()).add(d["professor_id"])
+
+    blocos_ano = ""
+    for a in ANOS:
+        selecionados = ids_por_ano.get(a, set())
+        opts_prof = "".join(
+            f'<option value="{p["id"]}"{" selected" if p["id"] in selecionados else ""}>{p["nome"]}</option>'
+            for p in professores
+        )
+        blocos_ano += f"""
+        <div style="margin-bottom:10px;">
+            <label style="margin:0;">Docente(s) responsável(is) — {a}
+                <select name="docentes_{a}" multiple size="4">{opts_prof}</select>
+            </label>
+        </div>"""
+
+    content = f"""
+        <div class="page-header">
+            <h1>✏️ Editar Documento Norteador</h1>
+            <p class="subtitle">{doc["disciplina_nome"]} — {doc["trimestre"]}º Trimestre {doc["ano_letivo"]}. Segure Ctrl (ou Cmd no Mac) pra marcar mais de um docente por ano.</p>
+        </div>
+        <form action="/norteador/{documento_id}/editar" method="post">
+            <label>Aulas semanais
+                <input type="number" name="aulas_semanais" min="1" value="{doc["aulas_semanais"] or ""}">
+            </label>
+            <label>Planejamento (nota geral)
+                <textarea name="planejamento_nota" rows="2">{doc["planejamento_nota"] or ""}</textarea>
+            </label>
+            <h3 style="font-size:13px; text-transform:uppercase; color:var(--text-muted); margin-top:18px;">Docentes por ano de escolaridade</h3>
+            {blocos_ano}
+            <div class="page-actions">
+                <button type="submit" class="btn btn-primary">Salvar alterações</button>
+                <a href="/norteador/{documento_id}" class="btn">Cancelar</a>
+            </div>
+        </form>
+    """
+    return HTMLResponse(render_page("Editar Documento Norteador", content, active="norteador"))
+
+
+@app.post("/norteador/{documento_id}/editar")
+async def salvar_edicao_norteador(request: Request, documento_id: int,
+                                   aulas_semanais: Optional[int] = Form(None),
+                                   planejamento_nota: str = Form("")):
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/", status_code=303)
+
+    form = await request.form()
+    conn = get_db()
+    conn.execute(
+        "UPDATE documentos_norteadores SET aulas_semanais=?, planejamento_nota=? WHERE id=?",
+        (aulas_semanais, planejamento_nota.strip() or None, documento_id)
+    )
+    conn.execute("DELETE FROM documento_norteador_docentes WHERE documento_id = ?", (documento_id,))
+    for a in ANOS:
+        ids_selecionados = form.getlist(f"docentes_{a}")
+        for pid in ids_selecionados:
+            if pid.strip().isdigit():
+                conn.execute("INSERT INTO documento_norteador_docentes (documento_id, ano_escolaridade, professor_id) VALUES (?, ?, ?)",
+                             (documento_id, a, int(pid)))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(f"/norteador/{documento_id}", status_code=303)
+
+
+@app.post("/norteador/{documento_id}/excluir")
+def excluir_documento_norteador(request: Request, documento_id: int):
+    """Exclui o Documento Norteador inteiro e todo o planejamento semanal ligado a ele.
+    SQLite não está com foreign_keys=ON nesta app, então o CASCADE do schema não roda
+    sozinho — limpa manualmente na ordem certa (05/09/2026)."""
+    prof = get_current_professor(request)
+    if not prof or not (prof.get("is_admin") or prof.get("is_gestor")):
+        return RedirectResponse("/", status_code=303)
+    conn = get_db()
+    semana_ids = [r["id"] for r in conn.execute(
+        "SELECT id FROM documento_norteador_semanas WHERE documento_id = ?", (documento_id,)
+    ).fetchall()]
+    if semana_ids:
+        placeholders = ",".join("?" * len(semana_ids))
+        conn.execute(f"DELETE FROM documento_norteador_semana_habilidades WHERE semana_id IN ({placeholders})", semana_ids)
+    conn.execute("DELETE FROM documento_norteador_semanas WHERE documento_id = ?", (documento_id,))
+    conn.execute("DELETE FROM documento_norteador_docentes WHERE documento_id = ?", (documento_id,))
+    conn.execute("DELETE FROM documentos_norteadores WHERE id = ?", (documento_id,))
+    conn.commit()
+    conn.close()
+    return RedirectResponse("/norteador", status_code=303)
+
+
+@app.get("/norteador/{documento_id}/documento", response_class=HTMLResponse)
+def documento_norteador_formatado(request: Request, documento_id: int):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+
+    conn = get_db()
+    doc = conn.execute("""
+        SELECT dn.*, d.nome AS disciplina_nome FROM documentos_norteadores dn
+        JOIN disciplinas d ON d.id = dn.disciplina_id WHERE dn.id = ?
+    """, (documento_id,)).fetchone()
+    if not doc:
+        conn.close()
+        return HTMLResponse(render_page("Erro", '<div class="empty">Documento Norteador não encontrado.</div>', active="norteador"))
+
+    docentes = conn.execute("""
+        SELECT dnd.id AS vinculo_id, dnd.ano_escolaridade, dnd.professor_id, COALESCE(p.nome, dnd.nome_livre) AS nome
+        FROM documento_norteador_docentes dnd
+        LEFT JOIN professores p ON p.id = dnd.professor_id WHERE dnd.documento_id = ? ORDER BY dnd.ano_escolaridade
+    """, (documento_id,)).fetchall()
+    docentes_por_ano = {}
+    for d in docentes:
+        docentes_por_ano.setdefault(d["ano_escolaridade"], []).append({"vinculo_id": d["vinculo_id"], "nome": d["nome"]})
+
+    semanas = conn.execute(
+        "SELECT * FROM calendario_semanas WHERE trimestre=? AND ano_letivo=? ORDER BY ordem", (doc["trimestre"], doc["ano_letivo"])
+    ).fetchall()
+    alertas = conn.execute(
+        "SELECT * FROM calendario_alertas WHERE trimestre=? AND ano_letivo=? ORDER BY id", (doc["trimestre"], doc["ano_letivo"])
+    ).fetchall()
+    alertas_por_semana = {}
+    for al in alertas:
+        alertas_por_semana.setdefault(al["ordem_apos_semana_id"], []).append(al["texto"])
+
+    tabelas_por_ano_html = ""
+    for a in ANOS:
+        docentes_deste_ano = docentes_por_ano.get(a, [])
+        preenchidas = {r["calendario_semana_id"]: r for r in conn.execute(
+            "SELECT * FROM documento_norteador_semanas WHERE documento_id=? AND ano_escolaridade=?", (documento_id, a)
+        ).fetchall()}
+        linhas = ""
+        for al_texto in alertas_por_semana.get(None, []):
+            linhas += f'<tr><td colspan="5" style="background:#fef3c7; padding:4px 8px; font-size:11px;">{html.escape(al_texto)}</td></tr>'
+        for s in semanas:
+            r = preenchidas.get(s["id"])
+            habs_str = "—"
+            atividade_str = "—"
+            if r:
+                habs = conn.execute("""SELECT h.codigo FROM documento_norteador_semana_habilidades dsh
+                    JOIN habilidades_bncc h ON h.id=dsh.habilidade_id WHERE dsh.semana_id=?""", (r["id"],)).fetchall()
+                habs_str = ", ".join(h["codigo"] for h in habs) or "—"
+                ativ_rows = conn.execute(
+                    "SELECT docente_vinculo_id, atividade FROM documento_norteador_semana_atividades WHERE semana_id=?",
+                    (r["id"],)
+                ).fetchall()
+                ativ_por_vinculo = {ar["docente_vinculo_id"]: ar["atividade"] for ar in ativ_rows if ar["atividade"]}
+                if len(docentes_deste_ano) > 1:
+                    partes = [f"<strong>{d['nome']}:</strong> {ativ_por_vinculo[d['vinculo_id']]}"
+                              for d in docentes_deste_ano if d["vinculo_id"] in ativ_por_vinculo]
+                    atividade_str = "<br>".join(partes) if partes else "—"
+                elif docentes_deste_ano:
+                    atividade_str = ativ_por_vinculo.get(docentes_deste_ano[0]["vinculo_id"]) or "—"
+            linhas += f"""<tr>
+                <td style="padding:4px 8px; font-size:11px; font-weight:600;">{s["label"]}{f'<div style="font-weight:400; color:#666;">{s["nota"]}</div>' if s["nota"] else ""}</td>
+                <td style="padding:4px 8px; font-size:11px;">{habs_str}</td>
+                <td style="padding:4px 8px; font-size:11px;">{(r["objeto_conhecimento"] if r and r["objeto_conhecimento"] else "—")}</td>
+                <td style="padding:4px 8px; font-size:11px;">{(r["objetivo_aprendizagem"] if r and r["objetivo_aprendizagem"] else "—")}</td>
+                <td style="padding:4px 8px; font-size:11px;">{atividade_str}</td>
+            </tr>"""
+            for al_texto in alertas_por_semana.get(s["id"], []):
+                linhas += f'<tr><td colspan="5" style="background:#fef3c7; padding:4px 8px; font-size:11px;">{html.escape(al_texto)}</td></tr>'
+
+        nomes_ano = ", ".join(d["nome"] for d in docentes_deste_ano) or "—"
+        tabelas_por_ano_html += f"""
+        <h3 style="font-size:13px; margin:20px 0 4px 0; page-break-before:always;">{a} de escolaridade — {nomes_ano}</h3>
+        <table style="width:100%; border-collapse:collapse; font-size:11px; margin-bottom:10px;">
+            <thead><tr style="background:#f0f0f0;">
+                <th style="padding:4px 8px; text-align:left;">Semana</th>
+                <th style="padding:4px 8px; text-align:left;">Habilidade</th>
+                <th style="padding:4px 8px; text-align:left;">Objeto do conhecimento</th>
+                <th style="padding:4px 8px; text-align:left;">Objetivo de aprendizagem</th>
+                <th style="padding:4px 8px; text-align:left;">Atividade</th>
+            </tr></thead>
+            <tbody>{linhas if linhas else '<tr><td colspan="5" style="padding:8px; text-align:center; color:#888;">Nenhuma semana cadastrada.</td></tr>'}</tbody>
+        </table>"""
+
+    grade_docentes = "".join(f"""
+        <td style="padding:6px 10px; text-align:center; vertical-align:top; border:1px solid #ccc;">
+            <div style="font-weight:700; font-size:11px;">{a}</div>
+            <div style="font-size:11px;">{", ".join(d["nome"] for d in docentes_por_ano.get(a, [])) or "—"}</div>
+        </td>""" for a in ANOS)
+    conn.close()
+
+    html_completo = f"""<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8">
+<title>Documento Norteador · {doc["disciplina_nome"]}</title>
+<style>
+    @media print {{ @page {{ size: A4 landscape; margin: 12mm; }} body {{ -webkit-print-color-adjust: exact; print-color-adjust: exact; }} }}
+    body {{ margin:0; background:#fff; font-family: Helvetica, Arial, sans-serif; }}
+</style>
+</head><body>
+<div style="padding:14px 20px; max-width:1100px; margin:0 auto; font-size:13px;">
+    <div style="display:flex; align-items:center; justify-content:center; gap:12px; margin-bottom:10px;">
+        <img src="/static/imagens/logo_walmir.png" alt="" style="height:44px; width:auto;">
+        <div style="text-align:center;">
+            <div style="font-weight:700; font-size:15px;">E.M Walmir de Freitas Monteiro</div>
+            <div style="font-size:12px; color:#555;">Volta Redonda — RJ</div>
+        </div>
+    </div>
+    <h2 style="text-align:center; margin:10px 0; font-size:16px; border:1px solid #333; padding:6px;">DOCUMENTO NORTEADOR - {doc["trimestre"]}º trimestre / {doc["ano_letivo"]}</h2>
+    <h3 style="text-align:center; margin:6px 0 14px 0; font-size:13px; border:1px solid #333; padding:5px;">Componente Curricular: {doc["disciplina_nome"].upper()}</h3>
+
+    <table style="width:100%; border-collapse:collapse; margin-bottom:14px;">
+        <tr>{grade_docentes}</tr>
+    </table>
+
+    <div style="font-size:12px; margin-bottom:14px;">
+        <strong>ORIENTAÇÕES GERAIS</strong><br>
+        <strong>AULAS SEMANAIS:</strong> {doc["aulas_semanais"] or "—"} aula(s) semanal(is)<br>
+        <strong>PLANEJAMENTO:</strong> {doc["planejamento_nota"] or "—"}
+    </div>
+
+    {tabelas_por_ano_html}
+
+    <div style="font-size:9px; color:#888; border-top:1px solid #ddd; padding-top:5px; margin-top:20px; text-align:center;">
+        Gerado automaticamente — E.M Walmir de Freitas Monteiro · {datetime.now().strftime("%d de %B de %Y")}
+    </div>
+</div>
+</body></html>"""
+    return HTMLResponse(html_completo)
+
+
+def _calcular_resumo_norteador(documento_id: int, ano_escolaridade: str):
+    """Calcula as sugestões do Referencial Curricular, o índice de cobertura e o resumo
+    de classificação de habilidades pra uma disciplina/ano/trimestre. Extraído numa
+    função à parte (05/09/2026) pra poder ser chamado tanto no carregamento da página
+    quanto no endpoint de atualização ao vivo via AJAX (pedido de Felipe: ele quer ver
+    esses números indo ao longo do preenchimento, não só recarregando a página)."""
+    conn = get_db()
+    doc = conn.execute("SELECT * FROM documentos_norteadores WHERE id = ?", (documento_id,)).fetchone()
+    if not doc:
+        conn.close()
+        return "", "", "", {}
+
+    preenchidas = {r["calendario_semana_id"]: r for r in conn.execute(
+        "SELECT * FROM documento_norteador_semanas WHERE documento_id=? AND ano_escolaridade=?",
+        (documento_id, ano_escolaridade)
+    ).fetchall()}
+    habilidades_por_semana = {}
+    for semana_id, row in preenchidas.items():
+        habs = conn.execute("""
+            SELECT h.codigo FROM documento_norteador_semana_habilidades dsh
+            JOIN habilidades_bncc h ON h.id = dsh.habilidade_id WHERE dsh.semana_id = ?
+        """, (row["id"],)).fetchall()
+        habilidades_por_semana[semana_id] = [h["codigo"] for h in habs]
+
+    referencial = conn.execute(
+        "SELECT * FROM referencial_curricular WHERE disciplina_id=? AND ano_escolaridade=? AND trimestre=?",
+        (doc["disciplina_id"], ano_escolaridade, doc["trimestre"])
+    ).fetchall()
+
+    habilidades_cobertas_geral = set()
+    for lst in habilidades_por_semana.values():
+        habilidades_cobertas_geral.update(lst)
+
+    referencial_com_habs = []
+    habilidades_referencial_geral = set()
+    for ref in referencial:
+        habs_ref = conn.execute("""
+            SELECT h.codigo, h.descricao FROM referencial_curricular_habilidades rch
+            JOIN habilidades_bncc h ON h.id = rch.habilidade_id WHERE rch.referencial_id = ?
+        """, (ref["id"],)).fetchall()
+        codigos_ref = [h["codigo"] for h in habs_ref]
+        habilidades_referencial_geral.update(codigos_ref)
+        referencial_com_habs.append((ref, habs_ref, codigos_ref))
+
+    outros_blocos_raw = conn.execute(
+        "SELECT id, ano_escolaridade, trimestre FROM referencial_curricular WHERE disciplina_id=? AND NOT (ano_escolaridade=? AND trimestre=?)",
+        (doc["disciplina_id"], ano_escolaridade, doc["trimestre"])
+    ).fetchall()
+    localizacao_codigo = {}
+    for b in outros_blocos_raw:
+        habs_b = conn.execute("""
+            SELECT h.codigo FROM referencial_curricular_habilidades rch
+            JOIN habilidades_bncc h ON h.id = rch.habilidade_id WHERE rch.referencial_id = ?
+        """, (b["id"],)).fetchall()
+        for h in habs_b:
+            localizacao_codigo.setdefault(h["codigo"], set()).add((b["ano_escolaridade"], b["trimestre"]))
+    conn.close()
+
+    sugestoes_html = ""
+    linhas_cobertura = ""
+    for ref, habs_ref, codigos_ref in referencial_com_habs:
+        habs_str = ", ".join(h["codigo"] for h in habs_ref)
+        objetos_html = "<br>".join(f"• {linha}" for linha in ref["objetos_conhecimento"].split("\n"))
+        sugestoes_html += f"""
+        <div style="margin-bottom:10px; padding:10px; background:var(--bg-subtle); border-radius:6px; font-size:12px;">
+            <strong>{ref["unidade_tematica"]}</strong><br>
+            <span style="color:var(--text-muted);">{objetos_html}</span><br>
+            <span style="color:var(--accent); font-weight:600;">{habs_str}</span>
+        </div>"""
+
+        cobertas_dessa_unidade = [c for c in codigos_ref if c in habilidades_cobertas_geral]
+        pendentes_dessa_unidade = [c for c in codigos_ref if c not in habilidades_cobertas_geral]
+        if not codigos_ref:
+            status_label, status_cor = "— sem habilidades —", "var(--text-muted)"
+        elif not cobertas_dessa_unidade:
+            status_label, status_cor = "não iniciado", "var(--red)"
+        elif not pendentes_dessa_unidade:
+            status_label, status_cor = "completo", "var(--green)"
+        else:
+            status_label, status_cor = "parcial", "var(--orange)"
+        pendentes_str = ", ".join(pendentes_dessa_unidade) if pendentes_dessa_unidade else "—"
+        linhas_cobertura += f"""<tr>
+            <td style="padding:6px;">{ref["unidade_tematica"]}</td>
+            <td style="padding:6px; text-align:center;">{len(cobertas_dessa_unidade)}/{len(codigos_ref)}</td>
+            <td style="padding:6px; color:{status_cor}; font-weight:600;">{status_label}</td>
+            <td style="padding:6px; font-size:11px; color:var(--text-muted);">{pendentes_str}</td>
+        </tr>"""
+
+    if not sugestoes_html:
+        sugestoes_html = '<p style="font-size:12px; color:var(--text-muted);">Nenhum Referencial Curricular cadastrado ainda pra essa disciplina/ano/trimestre.</p>'
+
+    objeto_por_habilidade = {}
+    for ref, habs_ref, codigos_ref in referencial_com_habs:
+        for c in codigos_ref:
+            if c not in objeto_por_habilidade:
+                objeto_por_habilidade[c] = ref["objetos_conhecimento"]
+
+    total_referencial = len(habilidades_referencial_geral)
+    cobertas_do_referencial = len(habilidades_cobertas_geral & habilidades_referencial_geral)
+    extras_fora_referencial = habilidades_cobertas_geral - habilidades_referencial_geral
+
+    outro_trimestre_mesmo_ano = []
+    outro_ano_escolaridade = []
+    sem_correspondencia_alguma = []
+    for codigo in sorted(extras_fora_referencial):
+        locais = localizacao_codigo.get(codigo, set())
+        if any(a == ano_escolaridade for a, t in locais):
+            outro_trimestre_mesmo_ano.append(codigo)
+        elif locais:
+            outro_ano_escolaridade.append(codigo)
+        else:
+            sem_correspondencia_alguma.append(codigo)
+
+    def _linha_resumo(rotulo, codigos_lista, cor=None):
+        if not codigos_lista and cor is None:
+            return ""
+        estilo_num = f' style="color:{cor};"' if cor else ""
+        linha = f"""<tr><td style="padding:6px; font-weight:600;">{rotulo}</td>
+            <td style="padding:6px; text-align:right; font-weight:600;"{estilo_num}>{len(codigos_lista)}</td></tr>"""
+        if codigos_lista:
+            linha += f'<tr><td colspan="2" style="padding:0 6px 8px; font-size:11px; color:var(--text-muted);">{", ".join(codigos_lista)}</td></tr>'
+        return linha
+
+    resumo_final_habilidades_html = f"""
+    <div class="card" style="padding:16px; margin:18px 0;">
+        <h3 style="margin-top:0; font-size:14px;">📌 Resumo das habilidades usadas neste planejamento</h3>
+        <table style="width:100%; border-collapse:collapse; font-size:12px;">
+            <tbody>
+                {_linha_resumo(f"Previstas para este {doc['trimestre']}º trimestre", list(habilidades_cobertas_geral & habilidades_referencial_geral), "var(--green)")}
+                {_linha_resumo(f"De outro trimestre do mesmo ano ({ano_escolaridade})", outro_trimestre_mesmo_ano, "var(--orange)")}
+                {_linha_resumo("De outro ano de escolaridade", outro_ano_escolaridade, "var(--orange)")}
+                {_linha_resumo("Sem correspondência no Referencial Curricular dessa disciplina", sem_correspondencia_alguma, "var(--red)")}
+            </tbody>
+        </table>
+        <p style="font-size:11px; color:var(--text-muted); margin:8px 0 0;">Não tem problema usar habilidades de outro trimestre/ano (revisão, antecipação, turma com defasagem etc.) — isso aqui é só um raio-x pra você conferir se foi intencional. Esse resumo se atualiza sozinho conforme você vai salvando, não precisa terminar tudo de uma vez.</p>
+    </div>""" if habilidades_cobertas_geral else '<div id="resumo-vazio" style="font-size:12px; color:var(--text-muted); margin:18px 0;">Nenhuma habilidade cadastrada ainda neste planejamento.</div>'
+
+    if total_referencial > 0:
+        percentual_cobertura = round(100 * cobertas_do_referencial / total_referencial)
+        cor_barra = "var(--red)" if percentual_cobertura < 34 else ("var(--orange)" if percentual_cobertura < 75 else "var(--green)")
+        aviso_extras = (
+            f'<p style="font-size:11px; color:var(--text-muted); margin:6px 0 0;">+ {len(extras_fora_referencial)} habilidade(s) planejada(s) que não estão no Referencial deste trimestre (veja o resumo detalhado ao final da página).</p>'
+            if extras_fora_referencial else ""
+        )
+        indice_cobertura_html = f"""
+        <div class="card" style="padding:16px; margin-bottom:16px;">
+            <h3 style="margin-top:0; font-size:14px;">📊 Cobertura do conteúdo estimado do trimestre</h3>
+            <div style="display:flex; align-items:center; gap:12px; margin-bottom:6px;">
+                <div style="flex:1; background:var(--bg-subtle); border-radius:6px; height:16px; overflow:hidden;">
+                    <div style="width:{percentual_cobertura}%; background:{cor_barra}; height:100%;"></div>
+                </div>
+                <strong style="white-space:nowrap;">{percentual_cobertura}%</strong>
+            </div>
+            <p style="font-size:12px; color:var(--text-muted); margin:0;">{cobertas_do_referencial} de {total_referencial} habilidade(s) do Referencial Curricular já aparecem no planejamento semanal.</p>
+            {aviso_extras}
+            <details style="margin-top:10px;">
+                <summary style="cursor:pointer; font-size:12px; font-weight:600;">Ver cobertura por unidade temática</summary>
+                <table style="width:100%; border-collapse:collapse; font-size:12px; margin-top:8px;">
+                    <thead><tr style="background:var(--bg-subtle);">
+                        <th style="padding:6px; text-align:left;">Unidade temática</th>
+                        <th style="padding:6px;">Habilidades</th>
+                        <th style="padding:6px; text-align:left;">Status</th>
+                        <th style="padding:6px; text-align:left;">Pendentes</th>
+                    </tr></thead>
+                    <tbody>{linhas_cobertura}</tbody>
+                </table>
+            </details>
+        </div>"""
+    else:
+        indice_cobertura_html = ""
+
+    return sugestoes_html, indice_cobertura_html, resumo_final_habilidades_html, objeto_por_habilidade
+
+
+@app.get("/norteador/{documento_id}/{ano_escolaridade}", response_class=HTMLResponse)
+def preencher_norteador_ano(request: Request, documento_id: int, ano_escolaridade: str):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+
+    conn = get_db()
+    doc = conn.execute("SELECT * FROM documentos_norteadores WHERE id = ?", (documento_id,)).fetchone()
+    if not doc:
+        conn.close()
+        return HTMLResponse(render_page("Erro", '<div class="empty">Documento Norteador não encontrado.</div>', active="norteador"))
+    pode_editar = _pode_editar_norteador(prof, conn, documento_id, ano_escolaridade)
+    if not pode_editar:
+        # 05/09/2026: professor sem vínculo nesse ano não pode nem visualizar, só quem
+        # foi designado (ou gestão/admin, que _pode_editar_norteador já libera).
+        conn.close()
+        return HTMLResponse(render_page(
+            "Sem acesso",
+            f'<div class="empty">Você não foi designado como docente responsável do {ano_escolaridade} nesse Documento Norteador. '
+            f'Fale com a gestão se acha que isso é um engano.</div><a href="/norteador/{documento_id}" class="btn">Voltar</a>',
+            active="norteador"
+        ))
+
+    semanas = conn.execute(
+        "SELECT * FROM calendario_semanas WHERE trimestre=? AND ano_letivo=? ORDER BY ordem",
+        (doc["trimestre"], doc["ano_letivo"])
+    ).fetchall()
+    alertas = conn.execute(
+        "SELECT * FROM calendario_alertas WHERE trimestre=? AND ano_letivo=? ORDER BY id",
+        (doc["trimestre"], doc["ano_letivo"])
+    ).fetchall()
+    alertas_por_semana = {}
+    for al in alertas:
+        alertas_por_semana.setdefault(al["ordem_apos_semana_id"], []).append(al["texto"])
+    preenchidas = {r["calendario_semana_id"]: r for r in conn.execute(
+        "SELECT * FROM documento_norteador_semanas WHERE documento_id=? AND ano_escolaridade=?",
+        (documento_id, ano_escolaridade)
+    ).fetchall()}
+    habilidades_por_semana = {}
+    atividades_por_semana = {}  # semana_id (calendario) -> {docente_vinculo_id: texto}
+    for semana_id, row in preenchidas.items():
+        habs = conn.execute("""
+            SELECT h.codigo FROM documento_norteador_semana_habilidades dsh
+            JOIN habilidades_bncc h ON h.id = dsh.habilidade_id WHERE dsh.semana_id = ?
+        """, (row["id"],)).fetchall()
+        habilidades_por_semana[semana_id] = [h["codigo"] for h in habs]
+        ativ_rows = conn.execute(
+            "SELECT docente_vinculo_id, atividade FROM documento_norteador_semana_atividades WHERE semana_id = ?",
+            (row["id"],)
+        ).fetchall()
+        atividades_por_semana[semana_id] = {a["docente_vinculo_id"]: (a["atividade"] or "") for a in ativ_rows}
+
+    docentes_do_ano = _docentes_vinculados_com_turmas(conn, documento_id, ano_escolaridade, doc["disciplina_id"])
+    meu_vinculo_id = next((d["vinculo_id"] for d in docentes_do_ano if d["professor_id"] == prof["id"]), None)
+    sou_gestao = bool(prof.get("is_admin") or prof.get("is_gestor"))
+    conn.close()
+
+    sugestoes_html, indice_cobertura_html, resumo_final_habilidades_html, objeto_por_habilidade = \
+        _calcular_resumo_norteador(documento_id, ano_escolaridade)
+
+    cards_form = ""
+    for al_texto in alertas_por_semana.get(None, []):
+        cards_form += f'<div class="norteador-alerta">⚠ {html.escape(al_texto)}</div>'
+    for s in semanas:
+        r = preenchidas.get(s["id"])
+        habs_atual = ", ".join(habilidades_por_semana.get(s["id"], []))
+        objeto_atual = (r["objeto_conhecimento"] or "") if r else ""
+        objetivo_atual = (r["objetivo_aprendizagem"] or "") if r else ""
+        disabled = "" if pode_editar else "disabled"
+        busca_html = (
+            '<input type="search" class="bncc-row-search" autocomplete="off" placeholder="Digite o código (EF69EF03) ou uma palavra-chave (esporte, leitura...)">'
+            if pode_editar else ""
+        )
+        habilidade_widget = f"""
+            <div class="bncc-row-widget" data-semana="{s["id"]}">
+                <input type="hidden" name="hab_{s["id"]}" class="bncc-row-hidden" value="{habs_atual}">
+                <div class="bncc-row-chips" style="display:flex; flex-wrap:wrap; gap:6px; min-height:24px; margin-bottom:6px;"></div>
+                {busca_html}
+                <div class="bncc-row-results" style="margin-top:6px;"></div>
+            </div>"""
+
+        # Atividade por docente (06/09/2026): quando só tem 1 docente vinculado (ou
+        # nenhum), a tela fica igual a antes — uma caixa só, chamada "Atividade". Quando
+        # tem mais de 1, vira uma caixa por docente, com o nome dele e as turmas que
+        # leciona (só informativo) — cada um só edita a própria; gestão/admin edita
+        # todas.
+        ativs_desta_semana = atividades_por_semana.get(s["id"], {})
+        if len(docentes_do_ano) <= 1:
+            vinculo_id = docentes_do_ano[0]["vinculo_id"] if docentes_do_ano else ""
+            valor = ativs_desta_semana.get(vinculo_id, "") if vinculo_id else ""
+            bloco_atividade = f"""
+            <label>Atividade
+                <textarea name="ativ_{s["id"]}_{vinculo_id}" rows="3" style="width:100%; margin:0;" {disabled}>{valor}</textarea>
+            </label>""" if vinculo_id else f"""
+            <div class="tip" style="font-size:11px;">Nenhum docente vinculado a esse ano ainda — cadastre em "Editar documento" pra poder registrar a atividade.</div>"""
+        else:
+            blocos_docentes = ""
+            for docv in docentes_do_ano:
+                valor = ativs_desta_semana.get(docv["vinculo_id"], "")
+                pode_editar_esta = pode_editar and (sou_gestao or docv["vinculo_id"] == meu_vinculo_id)
+                d_disabled = "" if pode_editar_esta else "disabled"
+                turmas_str = f' <span style="font-weight:400; color:var(--text-muted);">(turmas {", ".join(docv["turmas"])})</span>' if docv["turmas"] else ""
+                blocos_docentes += f"""
+                <label>Atividade — {docv["nome"]}{turmas_str}
+                    <textarea name="ativ_{s["id"]}_{docv["vinculo_id"]}" rows="3" style="width:100%; margin:0;" {d_disabled}>{valor}</textarea>
+                </label>"""
+            bloco_atividade = blocos_docentes
+
+        cards_form += f"""
+        <div class="norteador-semana-card" data-semana-card="{s["id"]}">
+            <div style="display:flex; justify-content:space-between; align-items:baseline; gap:10px; margin-bottom:12px;">
+                <h3 style="margin:0; font-size:15px;">{s["label"]}{f' <span style="font-size:11px; color:var(--text-muted); font-weight:400;">— {s["nota"]}</span>' if s["nota"] else ""}</h3>
+            </div>
+            <div style="margin-bottom:12px;">
+                <div style="font-weight:600; margin-bottom:4px;">Habilidade(s) BNCC</div>
+                {habilidade_widget}
+            </div>
+            <div style="display:grid; grid-template-columns: 1fr 1fr; gap:16px;">
+                <label>Objeto do conhecimento
+                    <textarea name="obj_{s["id"]}" rows="5" style="width:100%; margin:0;" {disabled}>{objeto_atual}</textarea>
+                </label>
+                <label>Objetivo de aprendizagem
+                    <textarea name="objetivo_{s["id"]}" rows="5" style="width:100%; margin:0;" {disabled}>{objetivo_atual}</textarea>
+                </label>
+            </div>
+            {bloco_atividade}
+        </div>"""
+        for al_texto in alertas_por_semana.get(s["id"], []):
+            cards_form += f'<div class="norteador-alerta">⚠ {html.escape(al_texto)}</div>'
+
+    # JS compartilhado: um widget de busca/autocomplete de habilidades BNCC por linha
+    # (mesma dinâmica do cadastro de questões), que ao escolher a habilidade também
+    # preenche a coluna "Objeto do conhecimento" com o que está cadastrado no
+    # Referencial Curricular pra essa habilidade — sem travar o campo, o docente pode
+    # reescrever livremente (05/09/2026, a pedido de Felipe).
+    objeto_por_habilidade_json = json.dumps(objeto_por_habilidade, ensure_ascii=False)
+    js_multi_bncc = (
+        "\n<script>\n(function() {\n"
+        "    var OBJETO_POR_HABILIDADE = " + objeto_por_habilidade_json + ";\n"
+        "    var DISC_ID = " + str(doc["disciplina_id"]) + ";\n"
+        "\n"
+        "    // Sem autosave (removido em 05/09/2026 a pedido de Felipe, depois de bugs\n"
+        "    // recorrentes de habilidade não persistindo). Este widget só monta a lista\n"
+        "    // de habilidades escolhidas no campo escondido e preenche o Objeto do\n"
+        "    // Conhecimento como sugestão -- o que realmente vai pro banco é decidido no\n"
+        "    // clique em \'Salvar tudo agora\', que envia o formulário inteiro de uma vez\n"
+        "    // (comportamento simples e testado, sem chamadas de rede paralelas).\n"
+        "    //\n"
+        "    // 10/09/2026, a pedido de Felipe: a habilidade escolhida agora fica FIXADA\n"
+        "    // na tela junto com a descrição completa (não só o código) -- reduz a chance\n"
+        "    // de o professor achar que ela \'sumiu\' e reforça visualmente o que foi\n"
+        "    // selecionado. A descrição vem do próprio resultado da busca; pras\n"
+        "    // habilidades que a semana já tinha salvas (ao carregar a página), busca as\n"
+        "    // descrições de uma vez só, num único pedido por semana.\n"
+        "    document.querySelectorAll(\'.bncc-row-widget\').forEach(function(container) {\n"
+        "        var hiddenInput = container.querySelector(\'.bncc-row-hidden\');\n"
+        "        var chipsDiv = container.querySelector(\'.bncc-row-chips\');\n"
+        "        var searchInput = container.querySelector(\'.bncc-row-search\');\n"
+        "        var resultsDiv = container.querySelector(\'.bncc-row-results\');\n"
+        "        var sid = container.getAttribute(\'data-semana\');\n"
+        "        var objetoArea = document.querySelector(\'textarea[name=\"obj_\' + sid + \'\"]\');\n"
+        "        var selecionados = [];\n"
+        "        var descricoes = {};\n"
+        "        function descricaoDe(cod) {\n"
+        "            if (descricoes[cod]) return descricoes[cod];\n"
+        "            if (OBJETO_POR_HABILIDADE[cod]) return OBJETO_POR_HABILIDADE[cod];\n"
+        "            return \'(descrição não cadastrada pra essa habilidade)\';\n"
+        "        }\n"
+        "        function renderChips() {\n"
+        "            chipsDiv.innerHTML = \'\';\n"
+        "            selecionados.forEach(function(cod) {\n"
+        "                var card = document.createElement(\'div\');\n"
+        "                card.style.cssText = \'display:flex;justify-content:space-between;align-items:flex-start;gap:10px;background:var(--accent-bg);border:1px solid var(--accent-border);border-radius:6px;padding:8px 10px;margin-bottom:6px;\';\n"
+        "                var desc = (descricaoDe(cod) || \'\').replace(/</g,\'&lt;\');\n"
+        "                card.innerHTML = \'<div style=\"min-width:0;\"><strong style=\"color:var(--accent);\">\' + cod + \'</strong><div style=\"font-size:12px;color:var(--text);margin-top:3px;white-space:pre-line;\">\' + desc + \'</div></div>\'\n"
+        "                    + \'<button type=\"button\" style=\"background:none;border:none;cursor:pointer;color:var(--accent);font-size:16px;padding:0;line-height:1;flex-shrink:0;\" title=\"Remover\">\\xd7</button>\';\n"
+        "                card.querySelector(\'button\').addEventListener(\'click\', function() {\n"
+        "                    selecionados = selecionados.filter(function(c){return c!==cod;});\n"
+        "                    renderChips();\n"
+        "                });\n"
+        "                chipsDiv.appendChild(card);\n"
+        "            });\n"
+        "            hiddenInput.value = selecionados.join(\', \');\n"
+        "        }\n"
+        "        function preencherObjeto(cod) {\n"
+        "            if (!objetoArea) return;\n"
+        "            var texto = OBJETO_POR_HABILIDADE[cod];\n"
+        "            if (!texto) return;\n"
+        "            var atual = objetoArea.value;\n"
+        "            var linhasAtuais = atual.split(\'\\n\');\n"
+        "            texto.split(\'\\n\').forEach(function(l) {\n"
+        "                if (l && linhasAtuais.indexOf(l) < 0) { atual = atual ? (atual + \'\\n\' + l) : l; linhasAtuais.push(l); }\n"
+        "            });\n"
+        "            objetoArea.value = atual;\n"
+        "        }\n"
+        "        function adicionar(cod, descricao) {\n"
+        "            cod = cod.trim().toUpperCase();\n"
+        "            if (!cod || selecionados.indexOf(cod) >= 0) return;\n"
+        "            if (descricao) descricoes[cod] = descricao;\n"
+        "            selecionados.push(cod); renderChips(); resultsDiv.innerHTML = \'\'; if (searchInput) searchInput.value = \'\';\n"
+        "            preencherObjeto(cod);\n"
+        "        }\n"
+        "        function buscar() {\n"
+        "            if (!searchInput) return;\n"
+        "            var q = searchInput.value.trim();\n"
+        "            if (q.length < 2) { resultsDiv.innerHTML = \'\'; return; }\n"
+        "            var pareceCode = /^[A-Za-z]{2}\\d{2}[A-Za-z]{2}\\d{2}/.test(q);\n"
+        "            var url = pareceCode ? \'/habilidades/buscar?codigos=\' + encodeURIComponent(q.toUpperCase())\n"
+        "                : \'/habilidades/buscar?q=\' + encodeURIComponent(q) + (DISC_ID ? \'&disciplina_id=\' + DISC_ID : \'\');\n"
+        "            fetch(url).then(function(r){return r.json();}).then(function(data) {\n"
+        "                var results = [];\n"
+        "                if (pareceCode) { Object.keys(data).forEach(function(k){if(k!==\'results\') results.push({codigo:k,descricao:data[k]});}); }\n"
+        "                else { results = data.results || []; }\n"
+        "                var _resultadosPorCodigo = {};\n"
+        "                results.forEach(function(r){ _resultadosPorCodigo[r.codigo] = r.descricao; });\n"
+        "                if (results.length === 0) {\n"
+        "                    if (pareceCode) {\n"
+        "                        resultsDiv.innerHTML = \'<div style=\"padding:6px 8px;font-size:12px;color:var(--text-muted);\">Código não encontrado. <button type=\"button\" style=\"background:none;border:none;color:var(--accent);cursor:pointer;font-size:12px;padding:0;text-decoration:underline;\">Adicionar mesmo assim</button></div>\';\n"
+        "                        resultsDiv.querySelector(\'button\').addEventListener(\'click\', function(){adicionar(q, \'\');});\n"
+        "                    } else {\n"
+        "                        resultsDiv.innerHTML = \'<div style=\"padding:6px 8px;font-size:12px;color:var(--text-muted);\">Nenhum resultado.</div>\';\n"
+        "                    }\n"
+        "                    return;\n"
+        "                }\n"
+        "                var htmlOut = \'<div style=\"color:var(--text-muted);font-size:11px;padding:2px 2px 4px;\">\' + results.length + \' habilidade(s) \\u2014 clique para adicionar:</div>\';\n"
+        "                results.forEach(function(r) {\n"
+        "                    htmlOut += \'<div data-cod=\"\' + r.codigo + \'\" style=\"padding:7px 9px;border:1px solid var(--border);border-radius:5px;margin-bottom:4px;cursor:pointer;background:var(--card);font-size:12px;line-height:1.4;\" onmouseover=\"this.style.background=\\\'var(--accent-bg)\\\'\" onmouseout=\"this.style.background=\\\'var(--card)\\\'\"><strong style=\"color:var(--accent);\">\' + r.codigo + \'</strong> \\xb7 \' + (r.descricao||\'\').replace(/</g,\'&lt;\') + \'</div>\';\n"
+        "                });\n"
+        "                resultsDiv.innerHTML = htmlOut;\n"
+        "                resultsDiv._ultimaBusca = _resultadosPorCodigo;\n"
+        "            }).catch(function(){resultsDiv.innerHTML=\'\';});\n"
+        "        }\n"
+        "        if (searchInput) {\n"
+        "            var _t;\n"
+        "            searchInput.addEventListener(\'input\', function(){clearTimeout(_t); _t=setTimeout(buscar,350);});\n"
+        "            searchInput.addEventListener(\'keydown\', function(e){if(e.key===\'Enter\'){e.preventDefault();buscar();}});\n"
+        "        }\n"
+        "        resultsDiv.addEventListener(\'click\', function(e){\n"
+        "            var item = e.target.closest(\'[data-cod]\');\n"
+        "            if (item) {\n"
+        "                var cod = item.dataset.cod;\n"
+        "                var desc = (resultsDiv._ultimaBusca && resultsDiv._ultimaBusca[cod]) || \'\';\n"
+        "                adicionar(cod, desc);\n"
+        "            }\n"
+        "        });\n"
+        "        var init = hiddenInput.value.trim();\n"
+        "        if (init) {\n"
+        "            var codigosIniciais = [];\n"
+        "            init.split(/[,\\n]/).map(function(x){return x.trim().toUpperCase();}).filter(Boolean).forEach(function(c){\n"
+        "                if (selecionados.indexOf(c) < 0) { selecionados.push(c); codigosIniciais.push(c); }\n"
+        "            });\n"
+        "            renderChips();\n"
+        "            if (codigosIniciais.length) {\n"
+        "                fetch(\'/habilidades/buscar?codigos=\' + encodeURIComponent(codigosIniciais.join(\',\'))).then(function(r){return r.json();}).then(function(data) {\n"
+        "                    var mudou = false;\n"
+        "                    Object.keys(data).forEach(function(cod) { if (data[cod]) { descricoes[cod] = data[cod]; mudou = true; } });\n"
+        "                    if (mudou) renderChips();\n"
+        "                }).catch(function(){});\n"
+        "            }\n"
+        "        }\n"
+        "    });\n"
+        "})();\n</script>\n"
+    )
+
+    aviso_sem_permissao = "" if pode_editar else '<div class="tip" style="background:var(--orange-bg); border-color:var(--orange); margin-bottom:14px;">Você está vendo esse planejamento, mas só quem está atribuído como docente responsável desse ano (ou admin/gestão) pode editar.</div>'
+    botao_salvar = '<button type="submit" class="btn btn-primary">💾 Salvar planejamento</button>' if pode_editar else ""
+    aviso_salvar_manual = (
+        '<div class="tip" style="background:var(--orange-bg); border-color:var(--orange); margin-bottom:14px; font-weight:600;">'
+        '⚠️ Nada é salvo automaticamente. Preencha as semanas que quiser e clique em "💾 Salvar planejamento" no final da página antes de sair — '
+        'senão o que você digitou aqui se perde.</div>'
+        if pode_editar else ""
+    )
+
+    content = f"""
+        <div class="page-header">
+            <h1>🧭 Planejamento — {ano_escolaridade}</h1>
+        </div>
+        {aviso_sem_permissao}
+        {aviso_salvar_manual}
+        <div id="bloco-cobertura">{indice_cobertura_html}</div>
+        <details style="margin-bottom:16px;">
+            <summary style="cursor:pointer; font-weight:600; font-size:13px;">📚 Sugestões do Referencial Curricular (clique pra ver)</summary>
+            <div style="margin-top:10px;">{sugestoes_html}</div>
+        </details>
+        <style>
+            .norteador-semana-card {{ border:1px solid var(--border); border-radius:10px; padding:16px 18px; margin-bottom:16px; background:var(--card); }}
+            .norteador-alerta {{ background:var(--orange-bg); border:1px solid var(--orange); border-radius:8px; padding:8px 14px; margin-bottom:14px; font-size:12px; }}
+            .bncc-row-widget input[type="search"] {{ width:100%; }}
+            .bncc-row-results {{ max-height:220px; overflow-y:auto; }}
+        </style>
+        <form method="post" action="/norteador/{documento_id}/{ano_escolaridade}" id="form-norteador">
+            <div class="page-actions" style="margin-bottom:14px;">
+                {botao_salvar}
+                <a href="/norteador/{documento_id}" class="btn">Voltar</a>
+            </div>
+            {cards_form if cards_form else '<div class="empty">Nenhuma semana cadastrada no calendário desse trimestre ainda.</div>'}
+            <div id="bloco-resumo-habilidades">{resumo_final_habilidades_html}</div>
+            <div class="page-actions" style="margin-top:14px;">
+                {botao_salvar}
+                <a href="/norteador/{documento_id}" class="btn">Voltar</a>
+            </div>
+        </form>
+        {js_multi_bncc}
+    """
+    return HTMLResponse(render_page("Planejamento", content, active="norteador"))
+
+
+@app.post("/norteador/{documento_id}/{ano_escolaridade}")
+async def salvar_norteador_ano(request: Request, documento_id: int, ano_escolaridade: str):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+
+    conn = get_db()
+    if not _pode_editar_norteador(prof, conn, documento_id, ano_escolaridade):
+        conn.close()
+        return RedirectResponse(f"/norteador/{documento_id}/{ano_escolaridade}", status_code=303)
+
+    doc = conn.execute("SELECT * FROM documentos_norteadores WHERE id = ?", (documento_id,)).fetchone()
+    semanas = conn.execute(
+        "SELECT id FROM calendario_semanas WHERE trimestre=? AND ano_letivo=?", (doc["trimestre"], doc["ano_letivo"])
+    ).fetchall()
+    sou_gestao = bool(prof.get("is_admin") or prof.get("is_gestor"))
+
+    form = await request.form()
+    for s in semanas:
+        sid = s["id"]
+        objeto = (form.get(f"obj_{sid}") or "").strip()
+        objetivo = (form.get(f"objetivo_{sid}") or "").strip()
+        habs_texto = (form.get(f"hab_{sid}") or "").strip()
+
+        existente = conn.execute(
+            "SELECT id FROM documento_norteador_semanas WHERE documento_id=? AND ano_escolaridade=? AND calendario_semana_id=?",
+            (documento_id, ano_escolaridade, sid)
+        ).fetchone()
+        if existente:
+            semana_row_id = existente["id"]
+            conn.execute("""UPDATE documento_norteador_semanas SET objeto_conhecimento=?, objetivo_aprendizagem=?,
+                             atualizado_por_professor_id=?, atualizado_em=CURRENT_TIMESTAMP WHERE id=?""",
+                         (objeto or None, objetivo or None, prof["id"], semana_row_id))
+        else:
+            cur = conn.execute("""INSERT INTO documento_norteador_semanas
+                (documento_id, ano_escolaridade, calendario_semana_id, objeto_conhecimento, objetivo_aprendizagem, atualizado_por_professor_id, atualizado_em)
+                VALUES (?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)""",
+                (documento_id, ano_escolaridade, sid, objeto or None, objetivo or None, prof["id"]))
+            semana_row_id = cur.lastrowid
+
+        conn.execute("DELETE FROM documento_norteador_semana_habilidades WHERE semana_id = ?", (semana_row_id,))
+        codigos = [c.strip().upper() for c in habs_texto.split(",") if c.strip()]
+        for codigo in codigos:
+            conn.execute("INSERT OR IGNORE INTO habilidades_bncc (codigo, descricao) VALUES (?, NULL)", (codigo,))
+            hab_id = conn.execute("SELECT id FROM habilidades_bncc WHERE codigo = ?", (codigo,)).fetchone()["id"]
+            conn.execute("INSERT INTO documento_norteador_semana_habilidades (semana_id, habilidade_id) VALUES (?, ?)", (semana_row_id, hab_id))
+
+        # Atividade por docente (06/09/2026): o form manda um campo "ativ_{sid}_{vinculo_id}"
+        # pra cada docente vinculado que apareceu na tela. Campos desabilitados (docente
+        # que não é o usuário logado, e ele não é gestão/admin) não são enviados pelo
+        # navegador — mas checa de novo aqui do lado do servidor por segurança, pra
+        # ninguém escrever na caixa de um colega manipulando o HTML.
+        prefixo = f"ativ_{sid}_"
+        for chave in form.keys():
+            if not chave.startswith(prefixo):
+                continue
+            vinc_id_str = chave[len(prefixo):]
+            if not vinc_id_str.isdigit():
+                continue
+            vinc_id = int(vinc_id_str)
+            vinculo = conn.execute(
+                "SELECT professor_id FROM documento_norteador_docentes WHERE id=? AND documento_id=? AND ano_escolaridade=?",
+                (vinc_id, documento_id, ano_escolaridade)
+            ).fetchone()
+            if not vinculo or not (sou_gestao or vinculo["professor_id"] == prof["id"]):
+                continue
+            texto_atividade = (form.get(chave) or "").strip()
+            conn.execute("""
+                INSERT INTO documento_norteador_semana_atividades (semana_id, docente_vinculo_id, atividade, atualizado_em)
+                VALUES (?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(semana_id, docente_vinculo_id) DO UPDATE SET atividade=excluded.atividade, atualizado_em=CURRENT_TIMESTAMP
+            """, (semana_row_id, vinc_id, texto_atividade or None))
+
+        conn.commit()  # commit por semana (05/09/2026) — um problema numa semana não derruba as outras já processadas neste POST
+
+    conn.close()
+    return RedirectResponse(f"/norteador/{documento_id}/{ano_escolaridade}", status_code=303)
+
+
+
+@app.get("/login", response_class=HTMLResponse)
+def pagina_login(request: Request, next: str = "/", erro: str = ""):
+    prof = get_current_professor(request)
+    if prof:
+        return RedirectResponse(next or "/", status_code=303)
+
+    import html as _html
+    erro_html = f'<div style="background:var(--red-bg); color:var(--red); border:1px solid var(--red); padding:12px; border-radius:6px; margin-bottom:16px;">{_html.escape(erro)}</div>' if erro else ""
+
+    if DEV_MODE:
+        botao_login = f"""
+            <div style="background:var(--orange-bg); color:var(--orange); border:1px solid var(--orange); padding:12px; border-radius:6px; margin-bottom:16px; font-size:13px;">
+                ⚙ <strong>Modo de desenvolvimento</strong> ativo (sem credenciais OAuth Google).
+                Em produção, este botão será substituído por "Entrar com Google".
+            </div>
+            <form action="/auth/dev-login" method="post">
+                <input type="hidden" name="next" value="{_html.escape(next, quote=True)}">
+                <label>Email institucional<input type="email" name="email" required placeholder="seu.nome@{ALLOWED_EMAIL_DOMAIN}" autofocus></label>
+                <label>Nome<input type="text" name="nome" required placeholder="Seu nome"></label>
+                <button type="submit" class="btn btn-primary" style="width:100%; margin-top:10px;">Entrar (dev)</button>
+            </form>
+        """
+    else:
+        botao_login = f"""
+            <a href="/auth/google?next={urllib.parse.quote(next)}" class="btn btn-primary" style="display:flex; align-items:center; justify-content:center; gap:10px; width:100%; padding:12px; font-size:15px;">
+                <svg width="20" height="20" viewBox="0 0 24 24"><path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/><path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/><path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/><path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/></svg>
+                Entrar com Google
+            </a>
+            <p class="muted-line" style="font-size:12px; text-align:center; margin-top:14px;">Use sua conta institucional <strong>@{ALLOWED_EMAIL_DOMAIN}</strong>. Acesso de outros domínios será recusado.</p>
+        """
+
+    content = f"""
+    <div style="max-width:420px; margin:60px auto; padding:30px; background:var(--bg); border:1px solid var(--border); border-radius:8px;">
+        <div style="text-align:center; margin-bottom:18px;">
+            <img src="/static/imagens/logo_walmir.png" alt="E.M. Walmir de Freitas Monteiro" style="max-width:200px; height:auto; display:block; margin:0 auto;">
+        </div>
+        <h1 style="margin:0 0 6px 0; text-align:center; font-size:22px;">Sistema Pedagógico</h1>
+        <p class="muted-line" style="margin:0 0 24px 0; text-align:center;">E.M. Walmir de Freitas Monteiro</p>
+        {erro_html}
+
+        <div style="display:flex; border-bottom:1px solid var(--border); margin-bottom:18px;">
+            <button type="button" id="aba-google-btn" onclick="_trocarAbaLogin('google')" style="flex:1; padding:10px; border:none; background:none; cursor:pointer; font-weight:600; border-bottom:2px solid var(--accent); color:var(--accent);">Entrar com Google</button>
+            <button type="button" id="aba-local-btn" onclick="_trocarAbaLogin('local')" style="flex:1; padding:10px; border:none; background:none; cursor:pointer; font-weight:600; border-bottom:2px solid transparent; color:var(--text-muted);">Usuário e senha</button>
+        </div>
+
+        <div id="aba-google">
+            {botao_login}
+        </div>
+
+        <div id="aba-local" style="display:none;">
+            <form action="/login/local" method="post">
+                <input type="hidden" name="next" value="{_html.escape(next, quote=True)}">
+                <label>Usuário<input type="text" name="username" required placeholder="seu.usuario" autocomplete="username"></label>
+                <label>Senha<input type="password" name="senha" required placeholder="Sua senha" autocomplete="current-password"></label>
+                <button type="submit" class="btn btn-primary" style="width:100%; margin-top:10px;">Entrar</button>
+            </form>
+            <p class="muted-line" style="font-size:12px; text-align:center; margin-top:14px;">Pra funcionários sem e-mail institucional (usuário e senha fornecidos pela gestão da escola).</p>
+        </div>
+
+        <script>
+        function _trocarAbaLogin(aba) {{
+            document.getElementById('aba-google').style.display = aba === 'google' ? 'block' : 'none';
+            document.getElementById('aba-local').style.display = aba === 'local' ? 'block' : 'none';
+            document.getElementById('aba-google-btn').style.borderBottomColor = aba === 'google' ? 'var(--accent)' : 'transparent';
+            document.getElementById('aba-google-btn').style.color = aba === 'google' ? 'var(--accent)' : 'var(--text-muted)';
+            document.getElementById('aba-local-btn').style.borderBottomColor = aba === 'local' ? 'var(--accent)' : 'transparent';
+            document.getElementById('aba-local-btn').style.color = aba === 'local' ? 'var(--accent)' : 'var(--text-muted)';
+        }}
+        </script>
+    </div>
+    """
+    return render_page("Entrar", content, active="", standalone=True)
+
+
+@app.post("/login/local")
+async def login_local(request: Request, username: str = Form(...), senha: str = Form(...), next: str = Form("/")):
+    """Login por usuário/senha — pra funcionários sem e-mail institucional (cuidadores,
+    agentes escolares etc.). Conta criada pelo admin em /admin/usuarios/novo-local,
+    com senha provisória que precisa ser trocada no primeiro acesso (27/08/2026)."""
+    conn = get_db()
+    prof = conn.execute("SELECT * FROM professores WHERE username = ? AND tipo_login = 'local'", (username.strip(),)).fetchone()
+    conn.close()
+
+    erro_generico = "Usuário ou senha inválidos."
+    if not prof or not prof["senha_hash"] or not _verificar_senha(senha, prof["senha_hash"], prof["senha_salt"]):
+        return RedirectResponse(f"/login?erro={urllib.parse.quote(erro_generico)}", status_code=303)
+
+    status_prof = prof["status"] if "status" in prof.keys() else "ativo"
+    if status_prof == "bloqueado":
+        return RedirectResponse("/login?erro=" + urllib.parse.quote("Acesso bloqueado. Fale com a administração."), status_code=303)
+
+    token = _criar_sessao(prof["id"], prof["email"])
+    response = RedirectResponse(next or "/", status_code=303)
+    response.set_cookie(
+        key=SESSION_COOKIE, value=token,
+        max_age=SESSION_MAX_AGE, httponly=True, samesite="lax",
+    )
+    return response
+
+
+@app.get("/trocar-senha", response_class=HTMLResponse)
+def form_trocar_senha(request: Request):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    content = """
+        <div style="max-width:420px; margin:60px auto; padding:30px; background:var(--bg); border:1px solid var(--border); border-radius:8px;">
+            <h1 style="margin:0 0 6px 0; text-align:center; font-size:20px;">🔑 Trocar senha</h1>
+            <p class="muted-line" style="text-align:center; margin-bottom:20px;">Sua senha é provisória — defina uma nova senha antes de continuar.</p>
+            <form action="/trocar-senha" method="post">
+                <label>Nova senha<input type="password" name="senha" required minlength="6" autocomplete="new-password"></label>
+                <label>Confirmar nova senha<input type="password" name="senha_confirma" required minlength="6" autocomplete="new-password"></label>
+                <button type="submit" class="btn btn-primary" style="width:100%; margin-top:10px;">Salvar e continuar</button>
+            </form>
+        </div>
+    """
+    return HTMLResponse(render_page("Trocar senha", content, active="", standalone=True))
+
+
+@app.post("/trocar-senha")
+async def salvar_trocar_senha(request: Request, senha: str = Form(...), senha_confirma: str = Form(...)):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    if senha != senha_confirma or len(senha) < 6:
+        content = """
+            <div style="max-width:420px; margin:60px auto; padding:30px; background:var(--bg); border:1px solid var(--border); border-radius:8px;">
+                <div style="background:var(--red-bg); color:var(--red); border:1px solid var(--red); padding:12px; border-radius:6px; margin-bottom:16px;">As senhas não coincidem ou têm menos de 6 caracteres.</div>
+                <a href="/trocar-senha" class="btn btn-primary" style="width:100%;">Tentar de novo</a>
+            </div>
+        """
+        return HTMLResponse(render_page("Trocar senha", content, active="", standalone=True))
+
+    hash_novo, salt_novo = _hash_senha(senha)
+    conn = get_db()
+    conn.execute("UPDATE professores SET senha_hash = ?, senha_salt = ?, senha_temporaria = 0 WHERE id = ?",
+                 (hash_novo, salt_novo, prof["id"]))
+    conn.commit()
+    conn.close()
+    return RedirectResponse("/", status_code=303)
+
+
+@app.get("/auth/google")
+def auth_google_redirect(next: str = "/"):
+    if DEV_MODE:
+        return RedirectResponse(f"/login?next={urllib.parse.quote(next)}", status_code=303)
+    state = _session_serializer.dumps({"next": next})
+    params = {
+        "client_id": GOOGLE_CLIENT_ID,
+        "response_type": "code",
+        "scope": "openid email profile",
+        "redirect_uri": f"{BASE_URL}/auth/google/callback",
+        "state": state,
+        "hd": ALLOWED_EMAIL_DOMAIN,
+        "access_type": "online",
+    }
+    url = "https://accounts.google.com/o/oauth2/v2/auth?" + urllib.parse.urlencode(params)
+    return RedirectResponse(url, status_code=303)
+
+
+@app.get("/auth/google/callback")
+async def auth_google_callback(code: str = "", state: str = "", error: str = ""):
+    if error:
+        return RedirectResponse(f"/login?erro={urllib.parse.quote('Login cancelado: ' + error)}", status_code=303)
+    if not code:
+        return RedirectResponse("/login?erro=Código%20de%20autorização%20ausente", status_code=303)
+
+    try:
+        state_data = _session_serializer.loads(state, max_age=600)
+        next_url = state_data.get("next", "/")
+    except Exception:
+        next_url = "/"
+
+    import httpx
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        token_resp = await client.post("https://oauth2.googleapis.com/token", data={
+            "client_id": GOOGLE_CLIENT_ID,
+            "client_secret": GOOGLE_CLIENT_SECRET,
+            "code": code,
+            "grant_type": "authorization_code",
+            "redirect_uri": f"{BASE_URL}/auth/google/callback",
+        })
+        if token_resp.status_code != 200:
+            return RedirectResponse(f"/login?erro={urllib.parse.quote('Falha no token: ' + token_resp.text[:80])}", status_code=303)
+        tokens = token_resp.json()
+        userinfo_resp = await client.get(
+            "https://www.googleapis.com/oauth2/v3/userinfo",
+            headers={"Authorization": f"Bearer {tokens['access_token']}"}
+        )
+        if userinfo_resp.status_code != 200:
+            return RedirectResponse("/login?erro=Falha%20ao%20obter%20userinfo", status_code=303)
+        userinfo = userinfo_resp.json()
+
+    email = (userinfo.get("email") or "").lower().strip()
+    if not email:
+        return RedirectResponse("/login?erro=Email%20ausente", status_code=303)
+    if not email.endswith("@" + ALLOWED_EMAIL_DOMAIN):
+        return RedirectResponse(
+            f"/login?erro={urllib.parse.quote(f'Apenas contas @{ALLOWED_EMAIL_DOMAIN} são aceitas. Você entrou com {email}.')}",
+            status_code=303
+        )
+
+    nome = userinfo.get("name") or email.split("@")[0]
+    foto = userinfo.get("picture")
+    prof = _upsert_professor(email, nome, foto)
+
+    token = _criar_sessao(prof["id"], prof["email"])
+    response = RedirectResponse(next_url or "/", status_code=303)
+    response.set_cookie(
+        key=SESSION_COOKIE, value=token,
+        max_age=SESSION_MAX_AGE, httponly=True, samesite="lax",
+        secure=BASE_URL.startswith("https://"),
+    )
+    return response
+
+
+@app.post("/auth/dev-login")
+def auth_dev_login(email: str = Form(...), nome: str = Form(...), next: str = Form("/")):
+    if not DEV_MODE:
+        return RedirectResponse("/login?erro=Modo%20dev%20desabilitado", status_code=303)
+    email = email.lower().strip()
+    if not email.endswith("@" + ALLOWED_EMAIL_DOMAIN):
+        return RedirectResponse(
+            f"/login?erro={urllib.parse.quote(f'Apenas contas @{ALLOWED_EMAIL_DOMAIN}')}",
+            status_code=303
+        )
+    prof = _upsert_professor(email, nome.strip())
+    token = _criar_sessao(prof["id"], prof["email"])
+    response = RedirectResponse(next or "/", status_code=303)
+    response.set_cookie(
+        key=SESSION_COOKIE, value=token,
+        max_age=SESSION_MAX_AGE, httponly=True, samesite="lax", secure=False,
+    )
+    return response
+
+
+@app.post("/logout")
+@app.get("/logout")
+def logout():
+    response = RedirectResponse("/login", status_code=303)
+    response.delete_cookie(SESSION_COOKIE)
+    return response
+
+
+MATHJAX = """
+<script>
+window.MathJax = {
+  tex: { inlineMath: [['$', '$']], displayMath: [['$$', '$$']], processEscapes: true },
+  svg: { fontCache: 'global' },
+  options: {
+    skipHtmlTags: ['script','noscript','style','textarea','pre','code']
+  },
+  startup: {
+    ready: function() {
+      MathJax.startup.defaultReady();
+      // Após carregar, re-processa elementos visíveis (ignora display:none)
+      var visíveis = Array.from(document.querySelectorAll('.questao-card-preview'))
+                         .filter(function(el) { return el.offsetParent !== null; });
+      if (visíveis.length) MathJax.typesetPromise(visíveis);
+    }
+  }
+};
+</script>
+<script async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+"""
+
+# Versão para páginas de EDIÇÃO: não auto-renderiza nos campos editáveis,
+# mas processa os cards de questão da listagem (preview do banco)
+MATHJAX_EDIT = """
+<script>
+window.MathJax = {
+  tex: { inlineMath: [['$', '$']], displayMath: [['$$', '$$']], processEscapes: true },
+  svg: { fontCache: 'global' },
+  options: {
+    skipHtmlTags: ['script','noscript','style','textarea','pre','code'],
+    ignoreHtmlClass: 'ed-wrap'
+  },
+  startup: {
+    typeset: false,
+    ready: function() {
+      MathJax.startup.defaultReady();
+      // Renderiza cards de questão mas não os campos editáveis (.ed-wrap)
+      var targets = document.querySelectorAll('.questao-card-preview');
+      if (targets.length) MathJax.typesetPromise(Array.from(targets));
+    }
+  }
+};
+</script>
+<script defer src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+"""
+
+INTER_FONT = '<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Sora:wght@400;500;600;700;800&display=swap" rel="stylesheet">'
+
+def _css_version():
+    """Hash curto do app.css pra cache-busting automático. Muda sempre que o CSS muda."""
+    import hashlib
+    try:
+        with open(os.path.join("static", "css", "app.css"), "rb") as f:
+            return hashlib.md5(f.read()).hexdigest()[:8]
+    except Exception:
+        return "0"
+
+CSS_VERSION = _css_version()
+CSS_LINK = f'<link rel="stylesheet" href="/static/css/app.css?v={CSS_VERSION}">'
+
+# Tags de PWA (Progressive Web App) — permitem "Adicionar à tela inicial" no
+# celular, abrindo em tela cheia (sem barra do navegador), com ícone próprio.
+# Não faz o site funcionar offline de propósito (ver nota em static/sw.js) —
+# só melhora a experiência de abrir o sistema no dia a dia.
+PWA_HEAD_TAGS = """<link rel="manifest" href="/static/manifest.json">
+    <meta name="theme-color" content="#4C6EF5">
+    <link rel="apple-touch-icon" href="/static/icon-192.png">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="default">
+    <meta name="apple-mobile-web-app-title" content="Ped. Walmir">
+    <script>
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', function() {
+        navigator.serviceWorker.register('/static/sw.js').catch(function(){});
+      });
+    }
+    </script>"""
+
+# Script de tema (claro/escuro) — aplicado em todas as páginas via render_page.
+# Lê preferência do localStorage e aplica antes do render pra evitar flash.
+THEME_BOOT_SCRIPT = """<script>
+(function(){
+  try {
+    var saved = localStorage.getItem('walmir-theme') || 'light';
+    document.documentElement.setAttribute('data-theme', saved);
+    var sb = localStorage.getItem('walmir-sidebar') || 'expanded';
+    document.documentElement.setAttribute('data-sidebar', sb);
+  } catch(e) {
+    document.documentElement.setAttribute('data-theme', 'light');
+    document.documentElement.setAttribute('data-sidebar', 'expanded');
+  }
+})();
+function _walmirToggleTheme() {
+  var html = document.documentElement;
+  var cur = html.getAttribute('data-theme') || 'light';
+  var next = cur === 'light' ? 'dark' : 'light';
+  html.setAttribute('data-theme', next);
+  try { localStorage.setItem('walmir-theme', next); } catch(e) {}
+  document.querySelectorAll('[data-theme-toggle]').forEach(function(btn){
+    btn.innerHTML = next === 'dark' ? '☀️ Tema claro' : '🌙 Tema escuro';
+  });
+}
+function _walmirToggleSidebar() {
+  var html = document.documentElement;
+  var cur = html.getAttribute('data-sidebar') || 'expanded';
+  var next = cur === 'expanded' ? 'collapsed' : 'expanded';
+  html.setAttribute('data-sidebar', next);
+  try { localStorage.setItem('walmir-sidebar', next); } catch(e) {}
+}
+function _walmirToggleMobileMenu() {
+  var html = document.documentElement;
+  var cur = html.getAttribute('data-mobile-menu') || 'closed';
+  html.setAttribute('data-mobile-menu', cur === 'open' ? 'closed' : 'open');
+}
+</script>"""
+
+
+def render_page(title: str, content: str, active: str = "", head_extra: str = "", standalone: bool = False, professor: Optional[dict] = None) -> str:
+    """standalone=True omite sidebar (usado em /login).
+    professor: dict do usuário logado pra exibir no rodapé do sidebar. Se None,
+    o middleware pode ter colocado em request.state — mas como render_page não
+    recebe request, em rotas internas o caller passa explicitamente, OU usamos
+    o helper render_page_for(request, ...)."""
+    def nav_class(name):
+        return ' class="active"' if active == name else ''
+
+    if standalone:
+        return f"""<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title>{title} · Sistema Pedagógico do Walmir</title>
+    {INTER_FONT}
+    {THEME_BOOT_SCRIPT}
+    {CSS_LINK}
+    {PWA_HEAD_TAGS}
+    {head_extra}
+</head>
+<body>
+    {content}
+</body>
+</html>"""
+
+    # Rodapé do sidebar com info do prof + toggle de tema
+    if professor is None:
+        professor = _current_prof_ctx.get()
+    user_block = ""
+    if professor:
+        admin_badge = ' <span style="background:var(--purple); color:white; font-size:9px; padding:1px 5px; border-radius:3px; vertical-align:middle;">ADMIN</span>' if professor.get("is_admin") else ""
+        user_block = f"""
+            <div class="sidebar-user-footer" style="margin-top:auto; padding:12px; border-top:1px solid var(--border); font-size:12px;">
+                <div class="sidebar-user-info">
+                    <div style="font-weight:600;">{professor.get("nome", "")}{admin_badge}</div>
+                    <div style="color:var(--text-muted); font-size:11px; margin-top:2px; word-break:break-all;">{professor.get("email", "")}</div>
+                </div>
+                <button data-theme-toggle data-icon="🌙" class="theme-toggle" onclick="_walmirToggleTheme()">🌙 Tema escuro</button>
+                <a href="/logout" style="display:inline-block; margin-top:8px; font-size:11px; color:var(--text-muted);">Sair</a>
+            </div>
+        """
+
+    # Sidebar dinâmico: itens de admin escondidos para professores comuns
+    is_admin_view = bool(professor and professor.get("is_admin"))
+    # Helper pra montar item da nav: ícone emoji + label (escondida quando collapsed) + data-name (tooltip)
+    def nav_item(href, key, icon, label):
+        return (
+            f'<a href="{href}" data-name="{label}"{nav_class(key)}>'
+            f'<span class="nav-icon">{icon}</span>'
+            f'<span class="nav-label">{label}</span>'
+            f'</a>'
+        )
+
+    link_disciplinas = nav_item("/disciplinas", "disciplinas", "📚", "Disciplinas") if is_admin_view else ''
+    link_habilidades = nav_item("/habilidades", "habilidades", "🎯", "Habilidades BNCC") if is_admin_view else ''
+    link_turmas = nav_item("/turmas", "turmas", "👥", "Turmas") if is_admin_view else ''
+    link_professor_turma = nav_item("/admin/professor-turma", "professor-turma", "🔗", "Professor × Turma") if is_admin_view else ''
+
+    # Apoio Educacional (Cuidadores/Agentes/Biblioteca/Apoio) só vê Início + Administrativo
+    # no menu — nenhuma outra área (25/08/2026, a pedido).
+    eh_apoio_restrito = bool(professor and professor.get("papel") == "apoio" and not professor.get("is_admin") and not professor.get("is_gestor"))
+    # Orientação Educacional só vê Início + Justificativas próprias + Ocorrências (28/08/2026).
+    eh_orientacao_restrito = bool(professor and professor.get("papel") == "orientacao" and not professor.get("is_admin") and not professor.get("is_gestor"))
+
+    if eh_apoio_restrito:
+        nav_body = f"""
+                {nav_item("/", "home", "🏠", "Início")}
+                <div class="sidebar-section">Justificativas para o Ponto</div>
+                {nav_item("/administrativo/afastamentos/novo", "administrativo-novo", "📄", "Nova Justificativa")}
+                {nav_item("/administrativo/afastamentos", "administrativo-minhas", "📋", "Minhas Justificativas")}
+                {nav_item("/administrativo/contingencia", "administrativo-contingencia", "🛟", "Contingência do Ponto")}
+                <div class="sidebar-section">Atestados de Alunos</div>
+                {nav_item("/administrativo/atestados-alunos/novo", "atestados-alunos-novo", "🩺", "Novo atestado")}
+                {nav_item("/administrativo/atestados-alunos", "atestados-alunos", "📋", "Atestados cadastrados")}
+        """
+    elif eh_orientacao_restrito:
+        nav_body = f"""
+                {nav_item("/", "home", "🏠", "Início")}
+                <div class="sidebar-section">Justificativas para o Ponto</div>
+                {nav_item("/administrativo/afastamentos/novo", "administrativo-novo", "📄", "Nova Justificativa")}
+                {nav_item("/administrativo/afastamentos", "administrativo-minhas", "📋", "Minhas Justificativas")}
+                {nav_item("/administrativo/contingencia", "administrativo-contingencia", "🛟", "Contingência do Ponto")}
+                <div class="sidebar-section">Ocorrências Disciplinares</div>
+                {nav_item("/orientacao/ocorrencias/novo", "ocorrencias-novo", "📋", "Nova ocorrência")}
+                {nav_item("/orientacao/ocorrencias", "ocorrencias", "📊", "Ocorrências registradas")}
+        """
+    else:
+        # "Gerar Boletim" fica visível pra qualquer profissional (como já era), mas agora
+        # agrupado dentro da seção "Boletim" — por isso o cabeçalho e os itens de
+        # importação (admin/gestão) são montados separadamente (25/08/2026, reorganização).
+        itens_boletim = []
+        itens_boletim.append(nav_item("/boletim/boletim-individual", "boletim-individual", "🧾", "Gerar Boletim"))
+        itens_boletim.append(nav_item("/boletim/lancamento-manual", "lancamento-manual", "📝", "Lançamento Manual (nota/falta)"))
+        if professor and (professor.get("is_admin") or professor.get("is_gestor")):
+            itens_boletim.append(nav_item("/boletim/painel-lancamentos", "painel-lancamentos", "📊", "Painel de Lançamentos"))
+            itens_boletim.append(nav_item("/boletim/importar-ecidade", "boletim-importar-ecidade", "📥", "Importar notas (e-cidade)"))
+            itens_boletim.append(nav_item("/boletim/importar", "boletim-importar", "📥", "Importar planilha"))
+        secao_boletim = ('<div class="sidebar-section">Boletim</div>' + "".join(itens_boletim)) if professor else ""
+
+        # "Configurações" reúne o que era cadastro estrutural espalhado (Habilidades BNCC
+        # e Turmas saíram de onde estavam) — admin apenas, mesma regra de antes (25/08/2026).
+        secao_configuracoes = (
+            '<div class="sidebar-section">Configurações</div>' + link_disciplinas + link_habilidades + link_turmas + link_professor_turma
+        ) if is_admin_view else ""
+
+        nav_body = f"""
+                {nav_item("/", "home", "🏠", "Início")}
+                {nav_item("/painel-rapido", "painel-rapido", "📱", "Resumo Rápido") if professor else ""}
+                {nav_item("/avisos", "avisos", "📢", "Avisos da gestão") if (professor and (professor.get("is_admin") or professor.get("is_gestor"))) else ""}
+                <div class="sidebar-section">Banco de questões</div>
+                {nav_item("/questoes", "questoes", "✏️", "Cadastrar questão")}
+                <div class="sidebar-section">Tarefas</div>
+                {nav_item("/provas", "provas", "📝", "Cadastrar atividade")}
+                {nav_item("/aplicacoes", "aplicacoes", "📤", "Aplicar atividade")}
+                {nav_item("/minhas-aplicacoes", "minhas-aplicacoes", "📋", "Minhas aplicações")}
+                {nav_item("/painel-gestao", "painel-gestao", "🏛️", "Gestão de tarefas") if (professor and (professor.get("is_admin") or professor.get("is_gestor"))) else ""}
+                {nav_item("/cartoes-turma-errada", "cartoes-turma-errada", "🔧", "Cartões em turma errada") if (professor and (professor.get("is_admin") or professor.get("is_gestor"))) else ""}
+                {nav_item("/simulados/localizar-aluno", "simulados-localizar", "🔎", "Localizar aluno no simulado") if (professor and (professor.get("is_admin") or professor.get("is_gestor"))) else ""}
+                {nav_item("/escanear", "escanear", "📷", "Digitalizar")}
+                {nav_item("/simulados", "simulados", "📊", "Simulados")}
+                <div class="sidebar-section">Documento Norteador</div>
+                {nav_item("/norteador", "norteador", "🧭", "Meus Documentos Norteadores") if professor else ""}
+                {nav_item("/norteador/calendario", "norteador-calendario", "📅", "Calendário do Trimestre") if (professor and (professor.get("is_admin") or professor.get("is_gestor"))) else ""}
+                {horarios.itens_menu(professor, nav_item)}
+                {('<div class="sidebar-section">Conselho de Classe</div>' + nav_item("/conselho", "conselho-painel", "🏛️", "Painel do Conselho") + nav_item("/boletim/analise", "boletim-analise", "📝", "Análise COC") + nav_item("/boletim/estudantes", "boletim-estudantes", "👥", "Mapa de notas") + nav_item("/boletim/soma-trimestres", "boletim-soma-trimestres", "➕", "Soma dos trimestres") + nav_item("/conselho/frequencia", "conselho-frequencia", "🗓️", "Frequência (reprov. por falta)") + nav_item("/boletim/resultado-final", "boletim-resultado-final", "🎓", "Resultado Final e Prova Final") + ((nav_item("/conselho/particularidades", "conselho-particularidades", "📌", "Particularidades dos alunos") + nav_item("/conselho/reclassificacoes", "conselho-reclassificacao", "📄", "Reclassificação (Anexo III)") + nav_item("/conselho/ata", "conselho-ata", "📜", "Atas do Conselho") + nav_item("/boletim/enturmacao", "boletim-enturmacao", "🧭", "Enturmação (próximo ano)")) if (professor.get("is_admin") or professor.get("is_gestor")) else "")) if professor else ""}
+                <div class="sidebar-section">Análises pedagógicas</div>
+                {(nav_item("/boletim/dashboard", "boletim-dashboard", "📊", "Dashboard Pedagógico") + nav_item("/boletim/comparativo", "boletim-comparativo", "🔄", "Comparativo") + nav_item("/boletim/relatorio-geral", "boletim-relatorio-geral", "📄", "Relatório Geral") + nav_item("/boletim/relatorio-turma", "boletim-relatorio-turma", "📄", "Relatório por Turma")) if professor else ""}
+                {nav_item("/boletim/produtividade", "boletim-produtividade", "📈", "Produtividade SME") if (professor and (professor.get("is_admin") or professor.get("is_gestor"))) else ""}
+                {('<div class="sidebar-section">Análise Simulado</div>' + nav_item("/analises-pedagogicas", "analises-pedagogicas", "📈", "Análise Pedagógica") + nav_item("/simulados/relatorio-notas", "simulados-relatorio-notas", "📄", "Relatório de Notas")) if professor else ""}
+                {secao_boletim}
+                {secao_configuracoes}
+                {('<div class="sidebar-section">Justificativas para o Ponto</div>' + nav_item("/administrativo/afastamentos/novo", "administrativo-novo", "📄", "Nova Justificativa") + nav_item("/administrativo/afastamentos", "administrativo-minhas", "📋", "Minhas Justificativas") + nav_item("/administrativo/contingencia", "administrativo-contingencia", "🛟", "Contingência do Ponto") + (nav_item("/administrativo/relatorio", "administrativo-relatorio", "📊", "Relatório") + nav_item("/administrativo/conferencia-ponto", "administrativo-conferencia", "🔎", "Conferência com o Ponto") + nav_item("/administrativo/tre", "administrativo-tre", "🗳️", "Folgas e Abonos TRE") if (professor.get("is_admin") or professor.get("is_gestor")) else "")) if professor else ""}
+                {('<div class="sidebar-section">Atestados de Alunos</div>' + nav_item("/administrativo/atestados-alunos/novo", "atestados-alunos-novo", "🩺", "Novo atestado") + nav_item("/administrativo/atestados-alunos", "atestados-alunos", "📋", "Atestados cadastrados")) if _pode_ver_atestados_alunos(professor) else ""}
+                {('<div class="sidebar-section">Ocorrências Disciplinares</div>' + nav_item("/orientacao/ocorrencias/novo", "ocorrencias-novo", "📋", "Nova ocorrência") + nav_item("/orientacao/ocorrencias", "ocorrencias", "📊", "Ocorrências registradas")) if _pode_ver_ocorrencias(professor) else ""}
+                {('<div class="sidebar-section">Matrícula</div>' + nav_item("/gestao-pre-matricula", "pre-matricula", "🎒", "Pré-matrícula") + nav_item("/gestao-pre-matricula/nova", "pre-matricula-balcao", "📝", "Nova matrícula")) if _pode_prematricula(professor) else ""}
+                {prestacao_contas.itens_menu(professor, nav_item)}
+                {('<div class="sidebar-section">Patrimônio</div>' + nav_item("/patrimonio", "patrimonio", "🏷️", "Patrimônio da escola")) if _pode_patrimonio(professor) else ""}
+                {nav_item("/admin/usuarios", "admin-usuarios", "👥", "Usuários") if (professor and professor.get("is_admin")) else ""}
+        """
+
+    return f"""<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light dark">
+    <title>{title} · Sistema Pedagógico do Walmir</title>
+    {INTER_FONT}
+    {THEME_BOOT_SCRIPT}
+    {CSS_LINK}
+    {PWA_HEAD_TAGS}
+    {head_extra}
+</head>
+<body>
+    <div class="app">
+        <div class="mobile-topbar">
+            <button class="mobile-menu-btn" onclick="_walmirToggleMobileMenu()" type="button" aria-label="Abrir menu">☰</button>
+            <span class="mobile-topbar-title">Sistema Pedagógico</span>
+        </div>
+        <div class="mobile-backdrop" onclick="document.documentElement.setAttribute('data-mobile-menu','closed')"></div>
+        <aside class="sidebar" style="display:flex; flex-direction:column;">
+            <button class="sidebar-toggle" onclick="_walmirToggleSidebar()" type="button" title="Recolher/expandir menu" aria-label="Recolher menu">
+                <span class="sidebar-toggle-icon">≡</span>
+            </button>
+            <div class="sidebar-brand" style="text-align:center; padding:8px 6px 4px;">
+                <img src="/static/imagens/logo_walmir.png" class="sidebar-logo-full" alt="Walmir" style="max-width:100%; height:auto; max-height:80px; display:block; margin:0 auto;">
+                <div class="sidebar-logo-mini" aria-hidden="true">W</div>
+                <div class="sidebar-brand-text" style="font-size:11px; color:var(--text-muted); margin-top:6px; font-weight:600; letter-spacing:0.3px;">Sistema Pedagógico</div>
+            </div>
+            <nav>
+                {nav_body}
+            </nav>
+            {user_block}
+        </aside>
+        <main class="main">
+            {content}
+        </main>
+    </div>
+</body>
+</html>"""
+
+
+def gerar_codigo_aluno(conn):
+    for _ in range(10):
+        codigo = uuid.uuid4().hex[:8].upper()
+        if not conn.execute("SELECT id FROM alunos WHERE codigo_unico = ?", (codigo,)).fetchone():
+            return codigo
+    raise RuntimeError("Não foi possível gerar código único após 10 tentativas")
+
+def qr_data_uri(texto):
+    """Gera um QR Code e retorna como data URI base64 (pra embutir em <img src>)."""
+    qr = qrcode.QRCode(
+        version=None,
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        box_size=8,
+        border=2,
+    )
+    qr.add_data(texto)
+    qr.make(fit=True)
+    img = qr.make_image(fill_color="black", back_color="white")
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return f"data:image/png;base64,{base64.b64encode(buf.getvalue()).decode()}"
+
+def get_base_url(request):
+    """Constrói a URL base correta, considerando proxy reverso (Codespaces, produção, etc.)."""
+    host = request.headers.get("x-forwarded-host") or request.headers.get("host", "localhost")
+    proto = request.headers.get("x-forwarded-proto", "http")
+    return f"{proto}://{host}"
+
+def format_data_br(iso_str):
+    if not iso_str:
+        return ""
+    try:
+        return datetime.fromisoformat(iso_str).strftime("%d/%m/%Y")
+    except (ValueError, TypeError):
+        return iso_str
+
+
+def _preview_enunciado(enunciado: str, max_chars: int = 160) -> str:
+    """Gera texto limpo para preview: remove tags HTML e simplifica notação MathJax."""
+    import re as _re, html as _html
+    # Remove tabelas inteiras (substituir por [tabela])
+    enunciado = _re.sub(r'<table[^>]*>.*?</table>', '[tabela]', enunciado, flags=_re.DOTALL | _re.IGNORECASE)
+    # Simplifica fórmulas: remove delimitadores $ mas mantém o conteúdo LaTeX legível
+    # ex: $\frac{1}{2}$ → [1/2]   $x^{2}$ → [x^2]
+    def _simplificar_formula(m):
+        inner = m.group(1).strip()
+        # Frações: \frac{a}{b} → (a/b)
+        inner = _re.sub(r'\\frac\{([^}]+)\}\{([^}]+)\}', r'(\1/\2)', inner)
+        # Potências: a^{b} → a^b
+        inner = _re.sub(r'\^\{([^}]+)\}', r'^\1', inner)
+        # Remove outras barras LaTeX
+        inner = _re.sub(r'\\[a-zA-Z]+', '', inner)
+        inner = inner.strip()
+        return f'[{inner}]' if inner else '[fórmula]'
+    texto = _re.sub(r'\$\$(.+?)\$\$', _simplificar_formula, enunciado, flags=_re.DOTALL)
+    texto = _re.sub(r'\$([^$\n]+)\$', _simplificar_formula, texto)
+    texto = _re.sub(r'\\\((.+?)\\\)', _simplificar_formula, texto, flags=_re.DOTALL)
+    # Remove tags HTML
+    texto = _re.sub(r'<[^>]+>', ' ', texto)
+    # Decodifica entidades HTML
+    texto = _html.unescape(texto)
+    # Normaliza espaços
+    texto = ' '.join(texto.split())
+    return _html.escape(texto[:max_chars]) + ("..." if len(texto) > max_chars else "")
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# TEXTO-BASE COMPARTILHADO (13/10/2026): 1 texto (e/ou imagem) para várias questões.
+# O texto fica numa tabela própria (textos_compartilhados) e cada questão aponta para
+# ele por questoes.texto_compartilhado_id. Nas provas/simulados o texto aparece UMA vez
+# (na 1ª questão do conjunto que estiver no documento) e as demais só remetem a ele.
+# ═══════════════════════════════════════════════════════════════════════════
+def _texto_simples_para_html(s: str) -> str:
+    """Texto digitado numa caixa simples -> HTML básico: linha em branco separa parágrafos.
+    Se o professor já digitou tags HTML, passa pelo sanitizador padrão."""
+    import re as _re, html as _h
+    s = (s or "").replace("\r", "").strip()
+    if not s:
+        return ""
+    if "<" in s and ">" in s:
+        return _sanitizar_html_enunciado(s)
+    paras = [p.strip() for p in _re.split(r"\n\s*\n", s) if p.strip()]
+    return "".join("<p>" + _h.escape(p).replace("\n", "<br>") + "</p>" for p in paras)
+
+
+def _fmt_lista_questoes(nums) -> str:
+    nums = sorted(nums)
+    if len(nums) == 1:
+        return str(nums[0])
+    if len(nums) >= 3 and nums == list(range(nums[0], nums[0] + len(nums))):
+        return f"{nums[0]} a {nums[-1]}"
+    if len(nums) == 2:
+        return f"{nums[0]} e {nums[1]}"
+    return ", ".join(str(n) for n in nums[:-1]) + f" e {nums[-1]}"
+
+
+def _ctx_textos_compartilhados(conn, questao_ids):
+    """questao_ids = ids das questões NA ORDEM em que aparecem no documento (a posição
+    1, 2, 3... é o número da questão). Devolve o contexto usado para não repetir o texto."""
+    ids = list(questao_ids)
+    tid_por_q = {}
+    if ids:
+        ph = ",".join("?" * len(ids))
+        for r in conn.execute(f"SELECT id, texto_compartilhado_id AS tid FROM questoes WHERE id IN ({ph}) AND texto_compartilhado_id IS NOT NULL", ids).fetchall():
+            tid_por_q[r["id"]] = r["tid"]
+    grupos = {}
+    for n, qid in enumerate(ids, start=1):
+        t = tid_por_q.get(qid)
+        if t:
+            grupos.setdefault(t, []).append(n)
+    return {"tid": tid_por_q, "grupos": grupos, "vistos": {}}
+
+
+def _bloco_html_texto_compartilhado(t, cabecalho: str) -> str:
+    """HTML (com estilos embutidos, funciona em qualquer página/impressão) do texto-base."""
+    titulo = f'<div style="font-weight:700;margin-bottom:6px;">{t["titulo"]}</div>' if t["titulo"] else ""
+    fonte = f'<div style="font-size:10px;color:#555;margin-top:6px;font-style:normal;">Fonte: {t["fonte"]}</div>' if t["fonte"] else ""
+    img = ""
+    if t["imagem_caminho"]:
+        leg = f'<div style="font-size:10px;color:#555;">{t["imagem_legenda"]}</div>' if t["imagem_legenda"] else ""
+        fimg = f'<div style="font-size:10px;color:#555;">Fonte: {t["imagem_fonte"]}</div>' if t["imagem_fonte"] else ""
+        img = (f'<div style="margin-top:8px;"><img src="/{t["imagem_caminho"]}" alt="" '
+               f'style="width:10cm;max-width:100%;height:auto;max-height:10cm;object-fit:contain;display:block;">{leg}{fimg}</div>')
+    return (
+        '<div class="texto-compartilhado" style="border:1.5px solid #888;border-radius:6px;padding:10px 14px;margin:0 0 12px;'
+        'background:#fafafa;color:#111;line-height:1.5;">'
+        f'<div style="font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:#555;margin-bottom:6px;">{cabecalho}</div>'
+        f'{titulo}<div>{t["conteudo"]}</div>{fonte}{img}</div>'
+    )
+
+
+def _html_texto_compartilhado(conn, qid, numero, ctx) -> str:
+    """Usado nas impressões/prova online: mostra o texto na 1ª questão do conjunto que
+    aparece no documento e, nas seguintes, só uma remissão ('use o texto da questão N')."""
+    tid = ctx["tid"].get(qid)
+    if not tid:
+        return ""
+    if tid in ctx["vistos"]:
+        return (f'<div style="font-size:11px;font-style:italic;color:#666;margin:0 0 8px;">'
+                f'Use o texto apresentado na questão {ctx["vistos"][tid]}.</div>')
+    t = conn.execute("SELECT * FROM textos_compartilhados WHERE id = ?", (tid,)).fetchone()
+    if not t:
+        return ""
+    ctx["vistos"][tid] = numero
+    nums = ctx["grupos"].get(tid, [numero])
+    if len(nums) > 1:
+        cab = f"Texto para as questões {_fmt_lista_questoes(nums)}"
+    else:
+        cab = "Texto-base"
+    return _bloco_html_texto_compartilhado(t, cab)
+
+
+def _html_texto_compartilhado_card(conn, q) -> str:
+    """Versão para o banco de questões (tela): sempre mostra o texto, com o aviso de que é compartilhado."""
+    tid = q["texto_compartilhado_id"] if "texto_compartilhado_id" in q.keys() else None
+    if not tid:
+        return ""
+    t = conn.execute("SELECT * FROM textos_compartilhados WHERE id = ?", (tid,)).fetchone()
+    if not t:
+        return ""
+    n = conn.execute("SELECT COUNT(*) AS c FROM questoes WHERE texto_compartilhado_id = ?", (tid,)).fetchone()["c"]
+    cab = (f'📖 Texto compartilhado por {n} questões · '
+           f'<a href="/textos-compartilhados/{tid}" style="color:inherit;">ver conjunto</a>')
+    return _bloco_html_texto_compartilhado(t, cab)
+
+
+def _limpar_texto_compartilhado_orfao(conn, tid):
+    """Se nenhuma questão usa mais o texto, apaga o texto (e a imagem dele)."""
+    if not tid:
+        return
+    em_uso = conn.execute("SELECT COUNT(*) AS c FROM questoes WHERE texto_compartilhado_id = ?", (tid,)).fetchone()["c"]
+    if em_uso == 0:
+        t = conn.execute("SELECT imagem_caminho FROM textos_compartilhados WHERE id = ?", (tid,)).fetchone()
+        if t and t["imagem_caminho"]:
+            try:
+                if os.path.exists(t["imagem_caminho"]):
+                    os.remove(t["imagem_caminho"])
+            except Exception:
+                pass
+        conn.execute("DELETE FROM textos_compartilhados WHERE id = ?", (tid,))
+
+
+def render_questao_card(conn, q, numero=None, mostrar_acoes=False, compact=False, pode_editar=True, autor_nome=None, ctx_texto=None, extra_acoes_html=""):
+    """
+    pode_editar: se False, esconde botões Editar/Excluir mesmo com mostrar_acoes=True.
+    autor_nome: se passado, exibe badge 'Por: <nome>' (usado quando admin lista questões alheias).
+    """
+    textos = conn.execute("SELECT conteudo, fonte FROM textos_apoio WHERE questao_id = ? ORDER BY ordem", (q["id"],)).fetchall()
+    imagens = conn.execute("SELECT caminho, legenda, fonte FROM imagens WHERE questao_id = ? ORDER BY ordem", (q["id"],)).fetchall()
+    alts = conn.execute("SELECT letra, texto, correta FROM alternativas WHERE questao_id = ? ORDER BY letra", (q["id"],)).fetchall()
+    habilidades = conn.execute("SELECT h.codigo FROM questao_habilidades qh JOIN habilidades_bncc h ON h.id = qh.habilidade_id WHERE qh.questao_id = ? ORDER BY h.codigo", (q["id"],)).fetchall()
+    ano_q = q["ano"] if "ano" in q.keys() and q["ano"] else None
+
+    if ctx_texto is not None:
+        # visão de PROVA: o texto compartilhado aparece uma vez só (na 1ª questão do conjunto)
+        textos_html = _html_texto_compartilhado(conn, q["id"], numero, ctx_texto)
+    else:
+        textos_html = _html_texto_compartilhado_card(conn, q)
+    # Ordem da questão (19/11/2026, Felipe): ENUNCIADO → recursos (texto de apoio, imagem, tabela) → alternativas.
+    # Só o texto COMPARTILHADO entre várias questões continua antes, como cabeçalho do conjunto.
+    apoio_html = ""
+    for t in textos:
+        fonte_html = f'<footer>Fonte: {t["fonte"]}</footer>' if t["fonte"] else ""
+        apoio_html += f'<blockquote>{t["conteudo"]}{fonte_html}</blockquote>'
+
+    imagens_html = ""
+    for img in imagens:
+        legenda_html = f'<figcaption>{img["legenda"]}</figcaption>' if img["legenda"] else ""
+        fonte_html = f'<figcaption><small>Fonte: {img["fonte"]}</small></figcaption>' if img["fonte"] else ""
+        imagens_html += f'<figure><img src="/{img["caminho"]}" alt="">{legenda_html}{fonte_html}</figure>'
+
+    tipo_q = q["tipo"] if "tipo" in q.keys() and q["tipo"] else "multipla_escolha"
+    tipo_info = TIPOS_QUESTAO.get(tipo_q, TIPOS_QUESTAO["multipla_escolha"])
+
+    alts_html = ""
+    if tipo_q == "multipla_escolha":
+        for a in alts:
+            cls = ' class="correct"' if a["correta"] else ''
+            marca = ' ✓' if a["correta"] else ''
+            alts_html += f'<li{cls}><strong>{a["letra"]})</strong> {a["texto"]}{marca}</li>'
+    elif tipo_q == "discursiva":
+        alts_html = '<li style="list-style:none; padding:8px 12px; background:var(--bg-subtle); border-left:3px solid var(--accent); color:var(--text-muted); font-style:italic;">📝 Questão discursiva — resposta livre (correção manual)</li>'
+    elif tipo_q == "vf":
+        afirmacoes = conn.execute("SELECT ordem, texto, gabarito FROM vf_afirmacoes WHERE questao_id = ? ORDER BY ordem", (q["id"],)).fetchall()
+        items = ""
+        for af in afirmacoes:
+            cor = "var(--green)" if af["gabarito"] == "V" else "var(--red)"
+            items += (
+                f'<li style="list-style:none; padding:6px 10px; background:var(--bg-subtle); margin-bottom:4px; border-radius:4px; border-left:3px solid {cor};">'
+                f'<strong style="color:{cor};">({af["gabarito"]})</strong> {af["texto"]}'
+                f'</li>'
+            )
+        alts_html = items or '<li style="list-style:none; padding:8px; color:var(--text-muted); font-style:italic;">(sem afirmações cadastradas)</li>'
+    elif tipo_q == "associacao":
+        itens_a = conn.execute("SELECT ordem, texto, gabarito_letra FROM assoc_itens_a WHERE questao_id = ? ORDER BY ordem", (q["id"],)).fetchall()
+        itens_b = conn.execute("SELECT letra, texto FROM assoc_itens_b WHERE questao_id = ? ORDER BY letra", (q["id"],)).fetchall()
+        ca_html = "".join(
+            f'<li style="margin-bottom:4px;"><strong>{a["ordem"]+1}.</strong> {a["texto"]} '
+            f'<span style="font-size:11px; color:var(--green);">→ resposta: ({a["gabarito_letra"]})</span></li>'
+            for a in itens_a
+        )
+        cb_html = "".join(
+            f'<li style="margin-bottom:4px;"><strong>({b["letra"]})</strong> {b["texto"]}</li>'
+            for b in itens_b
+        )
+        alts_html = (
+            f'<li style="list-style:none; padding:8px; background:var(--bg-subtle); border-radius:4px;">'
+            f'<div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:14px;">'
+            f'<div><strong style="font-size:12px; text-transform:uppercase; color:var(--text-muted);">Coluna A</strong><ul style="margin:6px 0 0 18px; padding:0;">{ca_html}</ul></div>'
+            f'<div><strong style="font-size:12px; text-transform:uppercase; color:var(--text-muted);">Coluna B</strong><ul style="margin:6px 0 0 18px; padding:0;">{cb_html}</ul></div>'
+            f'</div></li>'
+        )
+
+    habilidades_html = ""
+    if habilidades:
+        badges = "".join(f'<span class="badge">{h["codigo"]}</span>' for h in habilidades)
+        habilidades_html = f'<div class="habilidades-row">{badges}</div>'
+
+    # Badge de tipo (sempre visível)
+    cores_tipo = {
+        "multipla_escolha": ("var(--accent-bg)", "var(--accent)"),
+        "discursiva":       ("var(--orange-bg)", "var(--orange)"),
+        "vf":               ("var(--green-bg)", "var(--green)"),
+        "associacao":       ("var(--purple-bg)", "var(--purple)"),
+    }
+    cor_tipo_bg, cor_tipo_fg = cores_tipo.get(tipo_q, cores_tipo["multipla_escolha"])
+    tipo_badge = f' · <span class="badge" style="background:{cor_tipo_bg}; color:{cor_tipo_fg}; font-size:10px;">{tipo_info["icone"]} {tipo_info["label"]}</span>'
+
+    cabecalho = f'Questão {numero} · {q["disciplina_nome"]}' if numero else q["disciplina_nome"]
+    ano_badge = f' · <span style="color:var(--text-muted); font-weight:400;">{ano_q}</span>' if ano_q else ""
+    autor_badge_inline = f' · <span class="badge" style="background:var(--purple-bg); color:var(--purple); font-size:10px;">Por: {autor_nome}</span>' if autor_nome else ""
+    anulada = bool(q["anulada"]) if "anulada" in q.keys() else False
+    anulada_badge = ' · <span class="badge" style="background:var(--red-bg); color:var(--red); font-size:10px;">🚫 ANULADA — todas as alternativas contam como corretas</span>' if anulada else ""
+
+    acoes_html = ""
+    if mostrar_acoes and pode_editar:
+        botao_anular = ""
+        if tipo_q == "multipla_escolha":
+            if anulada:
+                botao_anular = (
+                    f'<form action="/questoes/{q["id"]}/anular" method="post" style="margin:0;" '
+                    f'onsubmit="return confirm(\'Reativar o gabarito original desta questão?\');">'
+                    f'<button type="submit" class="btn">✅ Reativar gabarito</button>'
+                    f'</form>'
+                )
+            else:
+                botao_anular = (
+                    f'<form action="/questoes/{q["id"]}/anular" method="post" style="margin:0;" '
+                    f'onsubmit="return confirm(\'Anular esta questão? Todas as alternativas passam a contar como corretas para todos os alunos, em todas as provas/simulados que já usam essa questão.\');">'
+                    f'<button type="submit" class="btn" style="background:var(--orange); color:white; border-color:var(--orange);">🚫 Anular questão</button>'
+                    f'</form>'
+                )
+        acoes_html = (
+            f'<div class="page-actions" style="margin-top:16px; padding-top:12px; border-top:1px solid var(--border);">'
+            f'<a href="/questoes/{q["id"]}/editar" class="btn">Editar</a>'
+            f'{botao_anular}'
+            f'<form action="/questoes/{q["id"]}/deletar" method="post" style="margin:0;" '
+            f'onsubmit="return confirm(\'Excluir esta questão? Se ela for usada em alguma prova, a exclusão será bloqueada.\');">'
+            f'<button type="submit" class="btn" style="background:var(--red); color:white; border-color:var(--red);">Excluir</button>'
+            f'</form>'
+            f'</div>'
+        )
+    elif mostrar_acoes and not pode_editar:
+        acoes_html = (
+            f'<div style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border); font-size:11px; color:var(--text-muted);">'
+            f'🔒 Questão de outro professor — você pode usá-la em suas provas, mas só o autor ou o administrador podem editá-la.'
+            f'</div>'
+        )
+
+    if compact:
+        # IMPORTANTE: strip de tags HTML antes do slice. Cortar HTML em 160 chars pode
+        # deixar uma tag aberta (ex: <p style="..."> sem </p>), quebrando o layout.
+        preview = _preview_enunciado(q["enunciado"], max_chars=160)
+        habs_inline = ""
+        if habilidades:
+            habs_inline = " " + "".join(f'<span class="badge" style="font-size:10px;">{h["codigo"]}</span>' for h in habilidades)
+        return (
+            f'<div class="question questao-card-preview" style="margin-bottom:8px; padding:12px 16px;">'
+            f'<div style="display:flex; justify-content:space-between; align-items:flex-start; gap:12px;">'
+            f'<div style="flex:1; min-width:0;">'
+            f'<div class="question-header" style="margin:0;">Q{q["id"]} · {q["disciplina_nome"]}{ano_badge}{tipo_badge}{autor_badge_inline}{anulada_badge}{habs_inline}</div>'
+            f'<div style="margin-top:6px; color:var(--text); font-size:14px; line-height:1.5;">{preview}</div>'
+            f'</div>'
+            f'<div style="display:flex; flex-direction:column; gap:6px; align-items:stretch;">'
+            f'<button type="button" onclick="toggleQuestao({q["id"]})" id="q-toggle-{q["id"]}" '
+            f'style="background:none; border:1px solid var(--border); border-radius:4px; padding:4px 10px; color:var(--text-muted); cursor:pointer; font-size:11px; white-space:nowrap; font-family:inherit;">'
+            f'Ver completa ▾</button>'
+            f'{extra_acoes_html}'
+            f'</div>'
+            f'</div>'
+            f'<div id="q-detalhes-{q["id"]}" style="display:none; margin-top:14px; padding-top:14px; border-top:1px solid var(--border);">'
+            f'{textos_html}'
+            f'<div class="enunciado">{q["enunciado"]}</div>'
+            f'{apoio_html}{imagens_html}'
+            f'<ul class="alternativas">{alts_html}</ul>'
+            f'{habilidades_html}{acoes_html}'
+            f'</div>'
+            f'</div>'
+        )
+
+    return f'<div class="question questao-card-preview"><div class="question-header">{cabecalho}{ano_badge}{tipo_badge}{anulada_badge}</div>{textos_html}<div class="enunciado">{q["enunciado"]}</div>{apoio_html}{imagens_html}<ul class="alternativas">{alts_html}</ul>{habilidades_html}{acoes_html}</div>'
+
+
+@app.get("/painel-rapido", response_class=HTMLResponse)
+def painel_rapido(request: Request):
+    """Painel resumido, pensado pra abrir rápido no celular e mostrar só o que precisa
+    de atenção agora: avisos do calendário do trimestre, Documentos Norteadores
+    incompletos e aplicações com entregas aguardando revisão (10/09/2026, a pedido de
+    Felipe). Pra professores comuns mostra só o que é deles; pra admin/gestão mostra a
+    escola inteira."""
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    sou_gestao = bool(prof.get("is_admin") or prof.get("is_gestor"))
+
+    conn = get_db()
+    hoje = date.today()
+    ano_letivo_atual = hoje.year
+
+    # --- Avisos do calendário do trimestre (próximos) ---
+    # calendario_semanas não tem data de verdade, só um "label" tipo "14/09 a 18/09" —
+    # extrai a data de início dali pra poder ordenar por proximidade de hoje.
+    alertas = conn.execute(
+        "SELECT * FROM calendario_alertas WHERE ano_letivo=? ORDER BY id", (ano_letivo_atual,)
+    ).fetchall()
+    semanas_por_id = {s["id"]: s for s in conn.execute(
+        "SELECT * FROM calendario_semanas WHERE ano_letivo=?", (ano_letivo_atual,)
+    ).fetchall()}
+
+    def _parse_data_semana(label):
+        m = re.match(r'^(\d{2})/(\d{2})', label or "")
+        if not m:
+            return None
+        try:
+            return date(ano_letivo_atual, int(m.group(2)), int(m.group(1)))
+        except ValueError:
+            return None
+
+    com_data = []
+    for al in alertas:
+        semana_ref = semanas_por_id.get(al["ordem_apos_semana_id"]) if al["ordem_apos_semana_id"] else None
+        data_ref = _parse_data_semana(semana_ref["label"]) if semana_ref else None
+        if data_ref:
+            com_data.append((data_ref, al))
+    com_data.sort(key=lambda x: x[0])
+    margem = timedelta(days=3)
+    proximos_avisos = [(d, al) for d, al in com_data if d >= hoje - margem][:5]
+    if not proximos_avisos and com_data:
+        proximos_avisos = com_data[-5:]
+
+    # --- Documentos Norteadores pendentes de preencher ---
+    if sou_gestao:
+        vinculos = conn.execute("""
+            SELECT dn.id AS documento_id, dn.trimestre, dn.ano_letivo, d.nome AS disciplina_nome, dnd.ano_escolaridade
+            FROM documentos_norteadores dn
+            JOIN disciplinas d ON d.id = dn.disciplina_id
+            LEFT JOIN documento_norteador_docentes dnd ON dnd.documento_id = dn.id
+            WHERE dn.ano_letivo = ?
+        """, (ano_letivo_atual,)).fetchall()
+    else:
+        vinculos = conn.execute("""
+            SELECT dn.id AS documento_id, dn.trimestre, dn.ano_letivo, d.nome AS disciplina_nome, dnd.ano_escolaridade
+            FROM documento_norteador_docentes dnd
+            JOIN documentos_norteadores dn ON dn.id = dnd.documento_id
+            JOIN disciplinas d ON d.id = dn.disciplina_id
+            WHERE dnd.professor_id = ? AND dn.ano_letivo = ?
+        """, (prof["id"], ano_letivo_atual)).fetchall()
+
+    vistos = set()
+    pendentes_norteador = []
+    for v in vinculos:
+        if not v["ano_escolaridade"]:
+            continue
+        chave = (v["documento_id"], v["ano_escolaridade"])
+        if chave in vistos:
+            continue
+        vistos.add(chave)
+        total_semanas = conn.execute(
+            "SELECT COUNT(*) c FROM calendario_semanas WHERE trimestre=? AND ano_letivo=?",
+            (v["trimestre"], v["ano_letivo"])
+        ).fetchone()["c"]
+        if total_semanas == 0:
+            continue
+        preenchidas = conn.execute("""
+            SELECT COUNT(*) c FROM documento_norteador_semanas
+            WHERE documento_id=? AND ano_escolaridade=?
+            AND objeto_conhecimento IS NOT NULL AND objeto_conhecimento != ''
+        """, (v["documento_id"], v["ano_escolaridade"])).fetchone()["c"]
+        if preenchidas < total_semanas:
+            pendentes_norteador.append({
+                "documento_id": v["documento_id"], "disciplina": v["disciplina_nome"],
+                "ano_escolaridade": v["ano_escolaridade"], "trimestre": v["trimestre"],
+                "faltam": total_semanas - preenchidas, "total": total_semanas,
+            })
+    pendentes_norteador.sort(key=lambda x: -x["faltam"])
+
+    # --- Aplicações com entregas aguardando revisão ---
+    # O sistema não guarda um status de "correção pendente" por questão discursiva (a
+    # correção dessas é manual, fora do sistema) — a proxy usada aqui é: aplicações
+    # ainda ABERTAS que já têm entrega de aluno, ou seja, precisam da atenção do professor.
+    sql_aplic = """
+        SELECT ap.id, COALESCE(ap.titulo, p.titulo) AS titulo, t.nome AS turma_nome,
+               COUNT(DISTINCT e.aluno_id) AS n_entregas
+        FROM aplicacoes ap
+        JOIN provas p ON p.id = ap.prova_id
+        JOIN turmas t ON t.id = ap.turma_id
+        JOIN entregas e ON e.aplicacao_id = ap.id
+        WHERE ap.aberta = 1
+    """
+    params = []
+    if not sou_gestao:
+        sql_aplic += " AND ap.criada_por_professor_id = ?"
+        params.append(prof["id"])
+    sql_aplic += " GROUP BY ap.id ORDER BY n_entregas DESC LIMIT 8"
+    aplicacoes_pendentes = conn.execute(sql_aplic, params).fetchall()
+
+    conn.close()
+
+    html_avisos = ""
+    for d, al in proximos_avisos:
+        html_avisos += f"""
+        <div class="painel-item">
+            <div class="painel-item-data">{d.strftime('%d/%m')}</div>
+            <div class="painel-item-texto">{html.escape(al["texto"])}</div>
+        </div>"""
+    if not html_avisos:
+        html_avisos = '<div class="empty" style="padding:12px;">Nenhum aviso cadastrado.</div>'
+
+    html_norteador = ""
+    for p in pendentes_norteador[:8]:
+        html_norteador += f"""
+        <a href="/norteador/{p['documento_id']}/{p['ano_escolaridade']}" class="painel-item painel-item-link">
+            <div class="painel-item-texto"><strong>{p['disciplina']}</strong> — {p['ano_escolaridade']} ({p['trimestre']}º trim.)</div>
+            <div class="painel-item-badge">{p['faltam']}/{p['total']} semanas</div>
+        </a>"""
+    if not html_norteador:
+        html_norteador = '<div class="empty" style="padding:12px;">Tudo preenchido — nenhuma pendência 🎉</div>'
+
+    html_aplicacoes = ""
+    for a in aplicacoes_pendentes:
+        html_aplicacoes += f"""
+        <a href="/aplicacoes/{a['id']}" class="painel-item painel-item-link">
+            <div class="painel-item-texto"><strong>{a['titulo']}</strong> — {a['turma_nome']}</div>
+            <div class="painel-item-badge">{a['n_entregas']} entrega(s)</div>
+        </a>"""
+    if not html_aplicacoes:
+        html_aplicacoes = '<div class="empty" style="padding:12px;">Nenhuma aplicação aberta com entregas no momento.</div>'
+
+    content = f"""
+    <style>
+        .painel-secao {{ margin-bottom: 22px; }}
+        .painel-secao h2 {{ font-size: 15px; margin-bottom: 8px; display:flex; align-items:center; gap:6px; }}
+        .painel-item {{ display:flex; justify-content:space-between; align-items:center; gap:10px;
+            padding:10px 12px; border:1px solid var(--border); border-radius:8px; margin-bottom:6px;
+            background:var(--card); font-size:13px; }}
+        .painel-item-link {{ text-decoration:none; color:inherit; }}
+        .painel-item-data {{ font-weight:700; color:var(--accent); white-space:nowrap; font-size:12px; }}
+        .painel-item-badge {{ background:var(--accent-bg); color:var(--accent); padding:2px 8px;
+            border-radius:12px; font-size:11px; font-weight:600; white-space:nowrap; }}
+    </style>
+    <div class="page-header">
+        <h1>📱 Resumo rápido</h1>
+        <p class="subtitle">Atualizado agora — {hoje.strftime('%d/%m/%Y')}</p>
+    </div>
+
+    <div class="painel-secao">
+        <h2>📅 Avisos do calendário</h2>
+        {html_avisos}
+    </div>
+
+    <div class="painel-secao">
+        <h2>📋 Documentos Norteadores pendentes</h2>
+        {html_norteador}
+    </div>
+
+    <div class="painel-secao">
+        <h2>📝 Aplicações aguardando revisão</h2>
+        {html_aplicacoes}
+    </div>
+    """
+    return HTMLResponse(render_page("Resumo Rápido", content, active="painel-rapido"))
+
+
+@app.get("/", response_class=HTMLResponse)
+def home(request: Request):
+    prof = get_current_professor(request)
+    nome_prof = prof["nome"].split()[0] if prof else "professor(a)"
+    prof_id = prof["id"] if prof else 0
+
+    conn = get_db()
+
+    # === APLICAÇÕES ABERTAS (do prof; pra ADMIN, é DA ESCOLA inteira) ===
+    is_admin = bool(prof and prof["is_admin"])
+    if is_admin:
+        # Aplicações ABERTAS da ESCOLA (qualquer prof) — tela inicial mostra só essas (24/08/2026)
+        minhas_ultimas = conn.execute("""
+            SELECT a.id, a.modo, a.aberta,
+                   COALESCE(a.titulo, p.titulo) AS titulo,
+                   t.nome AS turma_nome, t.ano_letivo,
+                   prof.nome AS criador_nome,
+                   (SELECT COUNT(*) FROM entregas e JOIN alunos al ON al.id = e.aluno_id WHERE e.aplicacao_id = a.id AND al.turma_id = a.turma_id AND COALESCE(al.status,'ativo')='ativo' AND COALESCE(al.remanejado,0)=0 AND COALESCE(al.educacao_especial,0)=0) AS n_entregas,
+                   (SELECT COUNT(*) FROM alunos al WHERE al.turma_id = a.turma_id AND COALESCE(al.status,'ativo')='ativo' AND COALESCE(al.remanejado,0)=0 AND COALESCE(al.educacao_especial,0)=0) AS n_alunos
+            FROM aplicacoes a
+            JOIN provas p ON p.id = a.prova_id
+            JOIN turmas t ON t.id = a.turma_id
+            LEFT JOIN professores prof ON prof.id = a.criada_por_professor_id
+            WHERE a.aberta = 1
+            ORDER BY a.id DESC LIMIT 10
+        """).fetchall()
+    else:
+        # Só as aplicações ABERTAS criadas por esse professor (24/08/2026)
+        minhas_ultimas = conn.execute("""
+            SELECT a.id, a.modo, a.aberta,
+                   COALESCE(a.titulo, p.titulo) AS titulo,
+                   t.nome AS turma_nome, t.ano_letivo,
+                   NULL AS criador_nome,
+                   (SELECT COUNT(*) FROM entregas e JOIN alunos al ON al.id = e.aluno_id WHERE e.aplicacao_id = a.id AND al.turma_id = a.turma_id AND COALESCE(al.status,'ativo')='ativo' AND COALESCE(al.remanejado,0)=0 AND COALESCE(al.educacao_especial,0)=0) AS n_entregas,
+                   (SELECT COUNT(*) FROM alunos al WHERE al.turma_id = a.turma_id AND COALESCE(al.status,'ativo')='ativo' AND COALESCE(al.remanejado,0)=0 AND COALESCE(al.educacao_especial,0)=0) AS n_alunos
+            FROM aplicacoes a
+            JOIN provas p ON p.id = a.prova_id
+            JOIN turmas t ON t.id = a.turma_id
+            WHERE a.criada_por_professor_id = ? AND a.aberta = 1
+            ORDER BY a.id DESC LIMIT 10
+        """, (prof_id,)).fetchall()
+
+    # Card "Alunos que precisam de atenção" — precisa do prof completo (papel/id), não só
+    # is_admin, então busca antes de fechar a conexão (24/08/2026). Apoio Educacional não
+    # vê esse quadro — não faz parte do que ele acompanha (27/08/2026, a pedido).
+    eh_apoio_puro = bool(prof and prof.get("papel") == "apoio" and not prof["is_admin"] and not prof.get("is_gestor"))
+    atencao_dados = _home_alunos_atencao(conn, prof) if (prof and not eh_apoio_puro) else None
+
+    # Atalho "Novo atestado de aluno" — seleção de turma+aluno direto na tela inicial,
+    # que já leva pro cadastro com o aluno pré-selecionado (27/08/2026, a pedido).
+    avisos_home_html = _avisos_home_html(conn, prof)
+    atestado_widget_dados = None
+    if _pode_ver_atestados_alunos(prof):
+        turmas_widget = conn.execute("SELECT id, nome, ano_letivo FROM turmas ORDER BY ano_letivo DESC, nome").fetchall()
+        alunos_widget = conn.execute("SELECT id, turma_id, nome FROM alunos ORDER BY nome").fetchall()
+        atestado_widget_dados = (turmas_widget, alunos_widget)
+    conn.close()
+
+    # ----- HTML -----
+    # Grid de atalhos tipo "badge" pra tela inicial, agrupado em seções nomeadas (com uma
+    # cor de destaque por grupo) em vez de um grid único e monótono — 24/08/2026, revisão
+    # depois de feedback de que a versão anterior ficou genérica/sem hierarquia.
+    is_gestor = bool(prof and prof.get("is_gestor"))
+    eh_apoio_restrito = bool(prof and prof.get("papel") == "apoio" and not is_admin and not is_gestor)
+
+    grupo_administrativo = ("Justificativas para o Ponto", "#0891b2", [
+        ("📄", "Nova Justificativa", "/administrativo/afastamentos/novo", True),
+        ("📋", "Minhas Justificativas", "/administrativo/afastamentos", True),
+        ("🛟", "Contingência do Ponto", "/administrativo/contingencia", True),
+        ("📊", "Relatório", "/administrativo/relatorio", is_admin or is_gestor),
+        ("🔎", "Conferência com o Ponto", "/administrativo/conferencia-ponto", is_admin or is_gestor),
+        ("🗳️", "Folgas e Abonos TRE", "/administrativo/tre", is_admin or is_gestor),
+    ])
+    grupo_atestados_alunos = ("Atestados de Alunos", "#0d9488", [
+        ("🩺", "Novo atestado", "/administrativo/atestados-alunos/novo", True),
+        ("📋", "Atestados cadastrados", "/administrativo/atestados-alunos", True),
+    ]) if _pode_ver_atestados_alunos(prof) else None
+    grupo_ocorrencias = ("Ocorrências Disciplinares", "#b45309", [
+        ("📋", "Nova ocorrência", "/orientacao/ocorrencias/novo", True),
+        ("📊", "Ocorrências registradas", "/orientacao/ocorrencias", True),
+    ]) if _pode_ver_ocorrencias(prof) else None
+    eh_orientacao_restrito = bool(prof and prof.get("papel") == "orientacao" and not is_admin and not is_gestor)
+
+    if eh_apoio_restrito:
+        # Apoio Educacional só acessa a solicitação de afastamento e atestados de alunos —
+        # a tela inicial mostra só isso, sem os atalhos de áreas que ele não pode abrir
+        # (25/08/2026, ampliado em 02/09/2026 pra incluir atestados).
+        grupos_config = [g for g in [grupo_administrativo, grupo_atestados_alunos] if g]
+    elif eh_orientacao_restrito:
+        # Orientação Educacional só acessa a solicitação de afastamento e ocorrências
+        # disciplinares (02/09/2026).
+        grupos_config = [g for g in [grupo_administrativo, grupo_ocorrencias] if g]
+    else:
+        grupos_config = [g for g in [
+            ("Ação rápida", "#2563eb", [
+                ("✏️", "Nova questão", "/questoes/nova", True),
+                ("📝", "Atividades", "/provas", True),
+                ("📤", "Aplicar", "/aplicacoes/nova", True),
+                ("📋", "Minhas aplic.", "/minhas-aplicacoes", True),
+                ("📷", "Digitalizar", "/escanear", True),
+                ("📊", "Simulados", "/simulados", True),
+                ("📈", "Análises", "/analises-pedagogicas", True),
+                ("📊", "Dashboard Pedagógico", "/boletim/dashboard", True),
+                ("🖼️", "Carômetro", "/carometro", True),
+                ("🧭", "Documento Norteador", "/norteador", True),
+            ]),
+            horarios.grupo_atalhos(prof),
+            ("Banco", "#16a34a", [
+                ("📚", "Disciplinas", "/disciplinas", is_admin),
+                ("🎯", "Habilidades", "/habilidades", is_admin),
+                ("👥", "Turmas", "/turmas", is_admin),
+            ]),
+            ("Notas e Boletim", "#db2777", [
+                ("📝", "Lançar / corrigir notas", "/boletim/lancamento-manual", True),
+                ("👥", "Mapa de notas", "/boletim/estudantes", True),
+                ("➕", "Soma dos trimestres", "/boletim/soma-trimestres", True),
+                ("🎓", "Resultado Final", "/boletim/resultado-final", True),
+                ("🧾", "Gerar Boletim", "/boletim/boletim-individual", True),
+                ("📊", "Painel de lançamentos", "/boletim/painel-lancamentos", is_admin or is_gestor),
+                ("🔎", "Diagnóstico de notas", "/boletim/diagnostico-aluno", is_admin or is_gestor),
+                ("📥", "Importar notas (e-cidade)", "/boletim/importar-ecidade", is_admin or is_gestor),
+            ]),
+            grupo_administrativo,
+            grupo_atestados_alunos,
+            grupo_ocorrencias,
+            ("Gestão", "#7c3aed", [
+                ("🏛️", "Painel gestão", "/painel-gestao", is_admin or is_gestor),
+                ("📢", "Avisos", "/avisos", is_admin or is_gestor),
+                ("👤", "Usuários", "/admin/usuarios", is_admin),
+            ]),
+        ] if g]
+    grupos_html = ""
+    TILE_PX = 140   # largura-alvo de cada bloco, igual em todas as fileiras
+    GAP_PX = 12
+    for titulo_grupo, cor_grupo, itens in grupos_config:
+        itens_visiveis = [it for it in itens if it[3]]
+        if not itens_visiveis:
+            continue
+        badges_grupo = "".join(
+            f'<a href="{href}" class="mobile-badge" style="--badge-accent:{cor_grupo};"><span class="mobile-badge-icon">{icone}</span><span class="mobile-badge-label">{label}</span></a>'
+            for icone, label, href, _ in itens_visiveis
+        )
+        # Largura da fileira = só o que ela precisa pros seus próprios itens (até um teto
+        # de 6 por linha) — evita tanto "buraco vazio" quanto blocos gigantes/desproporcionais
+        # numa fileira com poucos itens (24/08/2026, ajuste depois de feedback visual).
+        n_cols_linha = min(len(itens_visiveis), 6)
+        largura_max = n_cols_linha * TILE_PX + (n_cols_linha - 1) * GAP_PX
+        grupos_html += f"""
+        <div class="mobile-launcher-group">
+            <div class="mobile-launcher-group-title" style="color:{cor_grupo};">{titulo_grupo}</div>
+            <div class="mobile-launcher-grid" style="max-width:{largura_max}px;">{badges_grupo}</div>
+        </div>"""
+
+    mobile_launcher_html = f"""
+        <div class="mobile-launcher">
+            {grupos_html}
+        </div>
+        <style>
+        .mobile-launcher {{
+            display: block;
+            margin: 4px 0 28px 0;
+            max-width: 900px;
+        }}
+        .mobile-launcher-group {{ margin-bottom: 18px; }}
+        .mobile-launcher-group-title {{
+            font-size: 11px;
+            font-weight: 700;
+            text-transform: uppercase;
+            letter-spacing: 0.6px;
+            margin-bottom: 8px;
+        }}
+        .mobile-launcher-grid {{
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+            gap: 12px;
+        }}
+        .mobile-badge {{
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+            padding: 18px 10px;
+            background: var(--bg-subtle);
+            border: 1px solid var(--border);
+            border-top: 3px solid var(--badge-accent, var(--border));
+            border-radius: 12px;
+            text-decoration: none;
+            color: inherit;
+            text-align: center;
+            transition: transform 0.12s ease, box-shadow 0.12s ease;
+        }}
+        .mobile-badge:hover {{
+            transform: translateY(-2px);
+            box-shadow: 0 4px 12px rgba(0,0,0,0.08);
+        }}
+        .mobile-badge-icon {{ font-size: 26px; line-height: 1; }}
+        .mobile-badge-label {{ font-size: 12px; font-weight: 600; line-height: 1.25; }}
+        @media (min-width: 640px) {{
+            .mobile-badge {{ padding: 20px 10px; }}
+            .mobile-badge-icon {{ font-size: 30px; }}
+            .mobile-badge-label {{ font-size: 13px; }}
+        }}
+        </style>
+    """
+
+    # Aplicações abertas do professor — única lista mostrada na tela inicial, além do
+    # grid de atalhos (24/08/2026: home simplificada a pedido, tirando Acervo/Painel/stats).
+    # Grid de 2 colunas em telas largas — antes era 1 coluna comprida, deixando muito
+    # vazio ao lado (24/08/2026, ajuste de distribuição).
+    if minhas_ultimas:
+        linhas = ""
+        for u in minhas_ultimas:
+            modo_label = "online" if u["modo"] == "online" else "impressa"
+            pct = (u["n_entregas"] / u["n_alunos"] * 100) if u["n_alunos"] > 0 else 0
+            autor_inline = f' · <span style="color:var(--purple);">por {u["criador_nome"] or "—"}</span>' if is_admin else ""
+            linhas += (
+                f'<a href="/aplicacoes/{u["id"]}" style="display:flex; flex-direction:column; gap:6px; padding:12px 14px; border:1px solid var(--border); border-radius:10px; text-decoration:none; color:inherit; background:var(--bg-subtle);">'
+                f'<div style="min-width:0;"><span style="color:var(--green);">●</span> <strong>{u["titulo"]}</strong></div>'
+                f'<div style="font-size:12px; color:var(--text-muted);">{u["turma_nome"]} · {modo_label}{autor_inline}</div>'
+                f'<div style="font-size:12px; color:var(--text-muted);">{u["n_entregas"]}/{u["n_alunos"]} entregas ({pct:.0f}%)</div>'
+                f'</a>'
+            )
+        label_abertas_titulo = "📤 Aplicações abertas na escola" if is_admin else "📤 Suas aplicações abertas"
+        aplicacoes_abertas_html = f"""
+            <h2 style="margin-top:28px; font-size:15px; text-transform:uppercase; letter-spacing:1px; color:var(--text-muted);">{label_abertas_titulo}</h2>
+            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:10px; max-width:900px;">
+                {linhas}
+            </div>
+        """
+    else:
+        label_vazio = "Nenhuma aplicação aberta na escola no momento." if is_admin else "Você não tem nenhuma aplicação aberta no momento."
+        aplicacoes_abertas_html = f"""
+            <h2 style="margin-top:28px; font-size:15px; text-transform:uppercase; letter-spacing:1px; color:var(--text-muted);">📤 Aplicações abertas</h2>
+            <p style="color:var(--text-muted); font-size:13px;">{label_vazio}</p>
+        """
+
+    # Widget de atalho pro cadastro de atestado — dropdowns turma+aluno populados via JS,
+    # levando pro form já com o aluno selecionado (27/08/2026).
+    if not atestado_widget_dados:
+        atestado_widget_html = ""
+    else:
+        turmas_widget, alunos_widget = atestado_widget_dados
+        opts_turmas_widget = "".join(f'<option value="{t["id"]}">{t["nome"]} ({t["ano_letivo"]})</option>' for t in turmas_widget)
+        alunos_por_turma_widget = {}
+        for a in alunos_widget:
+            alunos_por_turma_widget.setdefault(a["turma_id"], []).append({"id": a["id"], "nome": a["nome"]})
+        alunos_por_turma_widget_json = json.dumps(alunos_por_turma_widget, ensure_ascii=False)
+        atestado_widget_html = f"""
+        <div class="card" style="padding:16px; margin-bottom:16px;">
+            <h2 style="margin:0 0 10px 0; font-size:14px; text-transform:uppercase; letter-spacing:1px; color:var(--text-muted);">🩺 Novo atestado de aluno</h2>
+            <label style="margin:0 0 8px 0;">Turma
+                <select id="sel-turma-atestado-home" onchange="_atualizarAlunosAtestadoHome(this)">
+                    <option value="">— selecione —</option>
+                    {opts_turmas_widget}
+                </select>
+            </label>
+            <label style="margin:0 0 10px 0;">Aluno
+                <select id="sel-aluno-atestado-home" disabled>
+                    <option value="">— selecione a turma primeiro —</option>
+                </select>
+            </label>
+            <button type="button" class="btn btn-primary" style="width:100%;" onclick="_irParaAtestadoHome()" id="btn-ir-atestado-home" disabled>Cadastrar atestado</button>
+        </div>
+        <script>
+        const _alunosPorTurmaAtestadoHome = {alunos_por_turma_widget_json};
+        function _atualizarAlunosAtestadoHome(selTurma) {{
+            const selAluno = document.getElementById('sel-aluno-atestado-home');
+            const btnIr = document.getElementById('btn-ir-atestado-home');
+            const lista = _alunosPorTurmaAtestadoHome[selTurma.value] || [];
+            lista.sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'));
+            selAluno.innerHTML = '<option value="">— selecione —</option>' +
+                lista.map(a => `<option value="${{a.id}}">${{a.nome}}</option>`).join('');
+            selAluno.disabled = lista.length === 0;
+            btnIr.disabled = true;
+        }}
+        document.addEventListener('DOMContentLoaded', function() {{
+            document.getElementById('sel-aluno-atestado-home').addEventListener('change', function() {{
+                document.getElementById('btn-ir-atestado-home').disabled = !this.value;
+            }});
+        }});
+        function _irParaAtestadoHome() {{
+            const alunoId = document.getElementById('sel-aluno-atestado-home').value;
+            if (alunoId) window.location.href = '/administrativo/atestados-alunos/novo?aluno_id=' + alunoId;
+        }}
+        </script>
+        """
+
+    # Card "Alunos que precisam de atenção" — reaproveita a mesma regra de risco de
+    # repetência do dashboard (qualquer disciplina com média T1+T2 < 5,0) + maiores
+    # faltas. Vai na coluna direita da tela inicial, no espaço que ficava vazio (24/08/2026).
+    if not atencao_dados:
+        atencao_html = ""
+    else:
+        risco_html = ""
+        for al in atencao_dados["risco"]:
+            discs_txt = ", ".join(f'{d["nome"]} ({_rf_fmt(d["media"])})' for d in al["disciplinas"])
+            risco_html += (
+                f'<div style="padding:8px 0; border-bottom:1px solid var(--border);">'
+                f'<strong style="font-size:13px;">{al["nome"]}</strong> <span style="font-size:11px; color:var(--text-muted);">· {al["turma_nome"]}</span>'
+                f'<div style="font-size:11px; color:var(--red);">{discs_txt}</div>'
+                f'</div>'
+            )
+        if not risco_html:
+            risco_html = '<p style="font-size:12px; color:var(--text-muted);">Nenhum aluno em risco no momento. 🎉</p>'
+
+        faltas_html = ""
+        for al in atencao_dados["faltas"]:
+            faltas_html += (
+                f'<div style="display:flex; justify-content:space-between; padding:8px 0; border-bottom:1px solid var(--border); font-size:13px;">'
+                f'<span><strong>{al["nome"]}</strong> <span style="font-size:11px; color:var(--text-muted);">· {al["turma_nome"]}</span></span>'
+                f'<span style="color:var(--orange); font-weight:600;">{al["total"]} faltas</span>'
+                f'</div>'
+            )
+        if not faltas_html:
+            faltas_html = '<p style="font-size:12px; color:var(--text-muted);">Sem dados de falta ainda.</p>'
+
+        atencao_html = f"""
+        <div class="card" style="padding:16px;">
+            <h2 style="margin:0 0 4px 0; font-size:14px; text-transform:uppercase; letter-spacing:1px; color:var(--text-muted);">⚠️ Alunos que precisam de atenção</h2>
+            <p style="font-size:11px; color:var(--text-muted); margin:0 0 12px 0;">Ano {atencao_dados["ano"]} · Risco = média dos trimestres lançados abaixo de 5,0 (com o 3º tri: Recuperação Final)</p>
+            <h3 style="font-size:12px; margin:10px 0 4px 0; color:var(--red);">Risco de repetência</h3>
+            {risco_html}
+            <h3 style="font-size:12px; margin:14px 0 4px 0; color:var(--orange);">Mais faltas</h3>
+            {faltas_html}
+        </div>
+        """
+
+    # (22/10/2026) Os balões fixos "Lançamento Manual de Nota e Falta" e "Painel de Lançamentos"
+    # foram retirados da tela inicial. Agora o topo mostra os AVISOS criados pela gestão (/avisos).
+
+    content = f"""
+        <div class="page-header">
+            <h1 style="margin-bottom:4px;">Olá, {nome_prof} 👋</h1>
+            <p class="subtitle" style="margin-top:0;">Veja seu panorama atualizado.</p>
+        </div>
+        <div class="home-layout">
+            <div class="home-layout-main">
+                {horarios.card_tela_inicial(prof)}
+                {avisos_home_html}
+                {mobile_launcher_html}
+                {aplicacoes_abertas_html}
+            </div>
+            <div class="home-layout-side">
+                {atestado_widget_html}
+                {atencao_html}
+            </div>
+        </div>
+        <style>
+        .home-layout {{ display: flex; gap: 24px; align-items: flex-start; flex-wrap: wrap; }}
+        .home-layout-main {{ flex: 1 1 640px; min-width: 0; }}
+        .home-layout-side {{ flex: 0 1 320px; min-width: 280px; }}
+        </style>
+    """
+    return render_page("Início", content, active="home")
+
+
+@app.get("/disciplinas", response_class=HTMLResponse)
+def listar_disciplinas(request: Request):
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+    conn = get_db()
+    disciplinas = conn.execute("SELECT * FROM disciplinas ORDER BY nome").fetchall()
+    conn.close()
+    if disciplinas:
+        linhas = "".join(f"<li>{d['nome']}</li>" for d in disciplinas)
+        lista_html = f'<ul class="clean">{linhas}</ul>'
+    else:
+        lista_html = '<div class="empty">Nenhuma disciplina cadastrada ainda.</div>'
+    content = f'<div class="page-header"><h1>Disciplinas</h1><div class="page-actions"><a href="/disciplinas/nova" class="btn btn-primary">+ Nova disciplina</a></div></div>{lista_html}'
+    return render_page("Disciplinas", content, active="disciplinas")
+
+
+@app.get("/disciplinas/nova", response_class=HTMLResponse)
+def form_nova_disciplina():
+    content = '<div class="page-header"><h1>Nova disciplina</h1></div><form action="/disciplinas/nova" method="post"><label>Nome<input type="text" name="nome" required autofocus></label><div class="page-actions"><button type="submit" class="btn btn-primary">Cadastrar</button><a href="/disciplinas" class="btn">Cancelar</a></div></form>'
+    return render_page("Nova disciplina", content, active="disciplinas")
+
+
+@app.post("/disciplinas/nova")
+def criar_disciplina(nome: str = Form(...)):
+    conn = get_db()
+    try:
+        conn.execute("INSERT INTO disciplinas (nome) VALUES (?)", (nome.strip(),))
+        conn.commit()
+    except sqlite3.IntegrityError:
+        pass
+    finally:
+        conn.close()
+    return RedirectResponse("/disciplinas", status_code=303)
+
+
+# ═══════════════════════════════════════════════════════════════
+# IMPORTADOR DE BANCO DE QUESTÕES (JSON em batch)
+# ═══════════════════════════════════════════════════════════════
+
+@app.get("/admin/importar-questoes", response_class=HTMLResponse)
+def form_importar_questoes(request: Request):
+    """Tela admin: upload de JSON com questões pra importar em batch."""
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+
+    content = """
+        <div class="page-header">
+            <h1>📥 Importar banco de questões</h1>
+            <p class="subtitle">Carregue um arquivo <code>.json</code> com questões estruturadas. Útil para popular o banco com provas oficiais (OBMEP, SAEB, OBA, etc.).</p>
+        </div>
+
+        <div class="card" style="background:var(--accent-bg); border-left:3px solid var(--accent);">
+            <h3 style="margin-top:0;">📋 Formato esperado</h3>
+            <p style="font-size:13px;">O arquivo deve conter um objeto JSON com a chave <code>questoes</code> contendo uma lista. Cada questão precisa de:</p>
+            <ul style="font-size:13px; margin:8px 0 0 20px;">
+                <li><code>disciplina</code> — nome (será criada se não existir)</li>
+                <li><code>ano</code> — ex: <code>"6º ano"</code>, <code>"7º ano"</code>, etc.</li>
+                <li><code>tipo</code> — por enquanto só <code>"multipla_escolha"</code></li>
+                <li><code>enunciado</code> — texto da questão (HTML permitido)</li>
+                <li><code>fonte</code> (opcional) — ex: <code>"OBMEP 2019, Nível 1, Q5"</code></li>
+                <li><code>habilidade_bncc</code> (opcional) — código (ex: <code>"EF06MA15"</code>)</li>
+                <li><code>alternativas</code> — lista com <code>{letra, texto, correta}</code></li>
+            </ul>
+            <p style="font-size:12px; color:var(--text-muted); margin-top:10px;">
+                Veja o arquivo de exemplo: <code>banco_inicial_obmep.json</code> distribuído junto com o sistema.
+            </p>
+        </div>
+
+        <form method="post" action="/admin/importar-questoes/preview" enctype="multipart/form-data" style="margin-top:18px;">
+            <label>
+                Arquivo JSON
+                <input type="file" name="arquivo" accept=".json,application/json" required>
+            </label>
+            <div style="margin-top:14px;">
+                <button type="submit" class="btn btn-primary">Visualizar preview →</button>
+                <a href="/" class="btn">Cancelar</a>
+            </div>
+        </form>
+    """
+    return HTMLResponse(render_page("Importar questões", content, active=""))
+
+
+@app.post("/admin/importar-questoes/preview", response_class=HTMLResponse)
+async def preview_importar_questoes(request: Request):
+    """Recebe JSON, valida estrutura e mostra preview antes de confirmar."""
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+
+    form = await request.form()
+    arquivo = form.get("arquivo")
+    if not arquivo:
+        return HTMLResponse(render_page("Erro", '<div class="card" style="background:var(--red-bg); color:var(--red);">Nenhum arquivo enviado.</div><a href="/admin/importar-questoes" class="btn">← Voltar</a>'))
+
+    import json as _json
+    try:
+        conteudo = await arquivo.read()
+        dados = _json.loads(conteudo.decode("utf-8"))
+    except Exception as e:
+        return HTMLResponse(render_page("Erro", f'<div class="card" style="background:var(--red-bg); color:var(--red);">Erro ao ler JSON: {html.escape(str(e))}</div><a href="/admin/importar-questoes" class="btn">← Voltar</a>'))
+
+    questoes_raw = dados.get("questoes", [])
+    if not isinstance(questoes_raw, list) or not questoes_raw:
+        return HTMLResponse(render_page("Erro", '<div class="card" style="background:var(--red-bg); color:var(--red);">JSON inválido: chave <code>questoes</code> ausente ou vazia.</div><a href="/admin/importar-questoes" class="btn">← Voltar</a>'))
+
+    # Validação de cada questão
+    erros = []
+    questoes_validas = []
+    for i, q in enumerate(questoes_raw, start=1):
+        problemas = []
+        if not q.get("disciplina"): problemas.append("disciplina ausente")
+        if not q.get("enunciado"): problemas.append("enunciado ausente")
+        tipo = q.get("tipo", "multipla_escolha")
+        if tipo != "multipla_escolha": problemas.append(f"tipo '{tipo}' não suportado por importação ainda")
+        alts = q.get("alternativas", [])
+        if not isinstance(alts, list) or len(alts) < 2:
+            problemas.append("alternativas insuficientes (mínimo 2)")
+        else:
+            n_corretas = sum(1 for a in alts if a.get("correta"))
+            if n_corretas != 1:
+                problemas.append(f"deve ter exatamente 1 alternativa correta ({n_corretas} marcadas)")
+        if problemas:
+            erros.append(f"<li>Questão #{i}: {', '.join(problemas)}</li>")
+        else:
+            questoes_validas.append(q)
+
+    # Armazena o JSON na sessão pra confirmar depois (codifica em base64 pra ficar na URL)
+    import base64
+    payload_b64 = base64.urlsafe_b64encode(_json.dumps({"questoes": questoes_validas}).encode("utf-8")).decode("ascii")
+
+    # Tabela de preview
+    rows = ""
+    for i, q in enumerate(questoes_validas[:50], start=1):  # mostra até 50
+        alt_corr = next((a["letra"] for a in q["alternativas"] if a.get("correta")), "?")
+        enun_curto = re.sub(r'<[^>]+>', '', q["enunciado"])[:120]
+        fonte = q.get("fonte", "—")
+        rows += f"""
+            <tr>
+                <td>{i}</td>
+                <td>{html.escape(q.get('disciplina', '—'))}</td>
+                <td>{html.escape(q.get('ano', '—'))}</td>
+                <td style="max-width:400px;">{html.escape(enun_curto)}{"..." if len(q["enunciado"]) > 120 else ""}</td>
+                <td><span class="badge-success badge">✓ {alt_corr}</span></td>
+                <td style="font-size:11px; color:var(--text-muted);">{html.escape(fonte)}</td>
+            </tr>
+        """
+    if len(questoes_validas) > 50:
+        rows += f'<tr><td colspan="6" style="text-align:center; color:var(--text-muted); padding:14px;">… e mais {len(questoes_validas) - 50} questões válidas (não exibidas pra economizar espaço)</td></tr>'
+
+    erros_html = ""
+    if erros:
+        erros_html = f"""
+            <div class="card" style="background:var(--orange-bg); border-left:3px solid var(--orange); margin-top:14px;">
+                <strong style="color:var(--orange);">⚠️ {len(erros)} questão(ões) com problemas (serão ignoradas):</strong>
+                <ul style="margin-top:6px; font-size:13px;">{"".join(erros)}</ul>
+            </div>
+        """
+
+    content = f"""
+        <div class="page-header">
+            <h1>👀 Preview da importação</h1>
+            <p class="subtitle">{len(questoes_validas)} questões prontas pra importar · {len(erros)} com erros</p>
+        </div>
+
+        {erros_html}
+
+        <div style="overflow-x:auto; margin-top:14px;">
+            <table>
+                <thead>
+                    <tr><th>#</th><th>Disciplina</th><th>Ano</th><th>Enunciado (resumo)</th><th>Gabarito</th><th>Fonte</th></tr>
+                </thead>
+                <tbody>{rows}</tbody>
+            </table>
+        </div>
+
+        <form method="post" action="/admin/importar-questoes/confirmar" style="margin-top:18px;">
+            <input type="hidden" name="payload" value="{payload_b64}">
+            <button type="submit" class="btn btn-primary" {"disabled" if not questoes_validas else ""}>
+                ✓ Confirmar importação de {len(questoes_validas)} questões
+            </button>
+            <a href="/admin/importar-questoes" class="btn">← Voltar</a>
+        </form>
+    """
+    return HTMLResponse(render_page("Preview da importação", content, active=""))
+
+
+@app.post("/admin/importar-questoes/confirmar", response_class=HTMLResponse)
+async def confirmar_importar_questoes(request: Request):
+    """Efetiva a importação: cria disciplinas/habilidades novas se necessário, insere questões + alternativas."""
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+
+    prof = get_current_professor(request)
+    form = await request.form()
+    import json as _json, base64
+    try:
+        payload_b64 = form.get("payload", "")
+        dados = _json.loads(base64.urlsafe_b64decode(payload_b64.encode("ascii")).decode("utf-8"))
+        questoes = dados.get("questoes", [])
+    except Exception as e:
+        return HTMLResponse(render_page("Erro", f'<div class="card" style="background:var(--red-bg); color:var(--red);">Erro ao decodificar payload: {html.escape(str(e))}</div>'))
+
+    conn = get_db()
+    importadas = 0
+    bncc_criadas = 0
+    disciplinas_criadas = 0
+
+    try:
+        for q in questoes:
+            # 1. Disciplina (cria se não existir)
+            disc_nome = q["disciplina"].strip()
+            row = conn.execute("SELECT id FROM disciplinas WHERE LOWER(nome) = LOWER(?)", (disc_nome,)).fetchone()
+            if row:
+                disc_id = row["id"]
+            else:
+                c = conn.execute("INSERT INTO disciplinas (nome) VALUES (?)", (disc_nome,))
+                disc_id = c.lastrowid
+                disciplinas_criadas += 1
+
+            # 2. Enunciado com fonte apêndice
+            enunciado = q["enunciado"]
+            fonte = q.get("fonte", "").strip()
+            if fonte:
+                enunciado = enunciado + f'<p style="font-size:11px; color:var(--text-muted); margin-top:10px; font-style:italic;">📚 Fonte: {html.escape(fonte)}</p>'
+
+            # 3. Insere questão
+            c = conn.execute(
+                "INSERT INTO questoes (disciplina_id, enunciado, ano, tipo, criada_por_professor_id) VALUES (?, ?, ?, ?, ?)",
+                (disc_id, enunciado, q.get("ano", ""), q.get("tipo", "multipla_escolha"), prof["id"])
+            )
+            qid = c.lastrowid
+
+            # 4. Alternativas
+            for a in q["alternativas"]:
+                conn.execute(
+                    "INSERT INTO alternativas (questao_id, letra, texto, correta) VALUES (?, ?, ?, ?)",
+                    (qid, a["letra"].upper(), a["texto"], 1 if a.get("correta") else 0)
+                )
+
+            # 5. Habilidade BNCC (vincula se existe; cria fantasma se não existir)
+            bncc = q.get("habilidade_bncc", "").strip()
+            if bncc:
+                row = conn.execute("SELECT id FROM habilidades_bncc WHERE codigo = ?", (bncc,)).fetchone()
+                if not row:
+                    c2 = conn.execute("INSERT INTO habilidades_bncc (codigo, descricao) VALUES (?, ?)", (bncc, "(importada — sem descrição)"))
+                    h_id = c2.lastrowid
+                    bncc_criadas += 1
+                else:
+                    h_id = row["id"]
+                conn.execute("INSERT INTO questao_habilidades (questao_id, habilidade_id) VALUES (?, ?)", (qid, h_id))
+
+            importadas += 1
+
+        conn.commit()
+    finally:
+        conn.close()
+
+    content = f"""
+        <div class="page-header">
+            <h1>✅ Importação concluída</h1>
+        </div>
+        <div class="card" style="background:var(--green-bg); border-left:3px solid var(--green);">
+            <h3 style="margin-top:0; color:var(--green);">🎉 {importadas} questão(ões) cadastrada(s) com sucesso!</h3>
+            <ul style="margin-top:8px; font-size:13px;">
+                <li>{importadas} questões inseridas no banco coletivo</li>
+                {"<li>" + str(disciplinas_criadas) + " disciplina(s) criada(s) automaticamente</li>" if disciplinas_criadas else ""}
+                {"<li>" + str(bncc_criadas) + " código(s) BNCC novo(s) cadastrado(s)</li>" if bncc_criadas else ""}
+            </ul>
+        </div>
+        <div class="page-actions" style="margin-top:18px;">
+            <a href="/questoes" class="btn btn-primary">Ver banco de questões →</a>
+            <a href="/admin/importar-questoes" class="btn">Importar mais</a>
+        </div>
+    """
+    return HTMLResponse(render_page("Importação concluída", content, active=""))
+
+
+@app.get("/habilidades", response_class=HTMLResponse)
+def listar_habilidades(request: Request):
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+    conn = get_db()
+    habs = conn.execute("SELECT h.id, h.codigo, h.descricao, COUNT(qh.id) AS uso FROM habilidades_bncc h LEFT JOIN questao_habilidades qh ON qh.habilidade_id = h.id GROUP BY h.id ORDER BY h.codigo").fetchall()
+    total = len(habs)
+    com_desc = sum(1 for h in habs if (h["descricao"] or "").strip())
+    sem_desc = total - com_desc
+    conn.close()
+
+    acoes_html = (
+        f'<div class="page-actions">'
+        f'<a href="/habilidades/importar" class="btn btn-primary">📥 Importar BNCC (Excel/CSV)</a>'
+        f'</div>'
+    )
+
+    metricas_html = ""
+    if total > 0:
+        metricas_html = f"""
+        <div class="metric-grid">
+            <div class="metric"><div class="metric-label">Total cadastradas</div><div class="metric-value">{total}</div></div>
+            <div class="metric"><div class="metric-label">Com descrição</div><div class="metric-value">{com_desc}</div></div>
+            <div class="metric"><div class="metric-label">Sem descrição</div><div class="metric-value">{sem_desc}</div></div>
+        </div>"""
+
+    if habs:
+        items = ""
+        for h in habs:
+            desc = h["descricao"] or '<em style="color:var(--text-subtle)">sem descrição</em>'
+            items += f'<a href="/habilidades/{h["id"]}/editar" class="card card-link"><div class="card-title"><span class="badge">{h["codigo"]}</span></div><div class="card-meta">{desc}</div><div class="card-meta">{h["uso"]} questões usam essa habilidade</div></a>'
+        body = items
+    else:
+        body = '<div class="empty"><p>Nenhuma habilidade cadastrada ainda.</p><p style="font-size:13px;">Use o botão <strong>Importar BNCC</strong> acima para subir a planilha oficial do MEC (1.408 habilidades do Ensino Fundamental), ou cadastre códigos digitando-os no campo BNCC ao criar questões.</p></div>'
+    content = f'<div class="page-header"><h1>Habilidades BNCC</h1><p class="subtitle">Catálogo de códigos da BNCC. Clique numa habilidade para editar a descrição.</p>{acoes_html}</div>{metricas_html}{body}'
+    return render_page("Habilidades BNCC", content, active="habilidades")
+
+
+@app.get("/habilidades/{id}/editar", response_class=HTMLResponse)
+def form_editar_habilidade(id: int):
+    conn = get_db()
+    h = conn.execute("SELECT * FROM habilidades_bncc WHERE id = ?", (id,)).fetchone()
+    conn.close()
+    if not h:
+        return RedirectResponse("/habilidades", status_code=303)
+    content = f'<div class="page-header"><h1><span class="badge">{h["codigo"]}</span></h1><p class="subtitle">Editar descrição.</p></div><form action="/habilidades/{id}/editar" method="post"><label>Descrição<textarea name="descricao" rows="4">{h["descricao"] or ""}</textarea></label><div class="page-actions"><button type="submit" class="btn btn-primary">Salvar</button><a href="/habilidades" class="btn">Cancelar</a></div></form>'
+    return render_page(f"Editar {h['codigo']}", content, active="habilidades")
+
+
+@app.post("/habilidades/{id}/editar")
+def atualizar_habilidade(id: int, descricao: str = Form("")):
+    conn = get_db()
+    conn.execute("UPDATE habilidades_bncc SET descricao = ? WHERE id = ?", (descricao.strip() or None, id))
+    conn.commit()
+    conn.close()
+    return RedirectResponse("/habilidades", status_code=303)
+
+
+
+@app.post("/upload-imagem-inline")
+async def upload_imagem_inline(arquivo: UploadFile = File(...)):
+    """Endpoint para upload de imagem colada nas alternativas. Retorna o caminho público."""
+    try:
+        data = await arquivo.read()
+        data = _redimensionar_imagem(data, max_width=1200)
+        unique_name = f"{uuid.uuid4().hex}.jpg"
+        file_path = os.path.join(UPLOAD_DIR, unique_name)
+        with open(file_path, "wb") as f:
+            f.write(data)
+        return {"url": f"/static/imagens/{unique_name}"}
+    except Exception as e:
+        from fastapi.responses import JSONResponse
+        return JSONResponse({"erro": str(e)}, status_code=500)
+
+
+@app.get("/questoes", response_class=HTMLResponse)
+def listar_questoes(request: Request, disciplina: Optional[str] = None, ano: Optional[str] = None, bncc: Optional[str] = None, q: Optional[str] = None):
+    disciplina_id: Optional[int] = int(disciplina) if (disciplina and disciplina.strip().isdigit()) else None
+    prof = get_current_professor(request)
+    is_admin = bool(prof and prof["is_admin"])
+    conn = get_db()
+
+    # Montar query com filtros aplicados — agora trazendo também o autor
+    sql = """
+        SELECT DISTINCT q.id, q.enunciado, q.ano, q.criada_por_professor_id, q.tipo,
+               q.texto_compartilhado_id, q.anulada,
+               d.id AS disciplina_id, d.nome AS disciplina_nome,
+               aut.nome AS autor_nome
+        FROM questoes q
+        JOIN disciplinas d ON d.id = q.disciplina_id
+        LEFT JOIN professores aut ON aut.id = q.criada_por_professor_id
+        LEFT JOIN questao_habilidades qh ON qh.questao_id = q.id
+        LEFT JOIN habilidades_bncc h ON h.id = qh.habilidade_id
+        WHERE 1=1
+    """
+    params = []
+    if disciplina_id:
+        sql += " AND d.id = ?"
+        params.append(disciplina_id)
+    if ano:
+        sql += " AND q.ano = ?"
+        params.append(ano)
+    if bncc and bncc.strip():
+        sql += " AND h.codigo LIKE ?"
+        params.append(f"%{bncc.strip().upper()}%")
+    if q and q.strip():
+        sql += " AND q.enunciado LIKE ?"
+        params.append(f"%{q.strip()}%")
+    sql += " ORDER BY d.nome, q.id DESC"
+
+    questoes = conn.execute(sql, params).fetchall()
+    disciplinas = conn.execute("SELECT * FROM disciplinas ORDER BY nome").fetchall()
+    total_geral = conn.execute("SELECT COUNT(*) AS c FROM questoes").fetchone()["c"]
+
+    # Matriz disciplina × ano com contagens — apenas disciplinas que têm pelo menos 1 questão
+    matriz_rows = conn.execute("""
+        SELECT d.id AS disc_id, d.nome AS disc_nome, q.ano, COUNT(q.id) AS qtd
+        FROM questoes q JOIN disciplinas d ON d.id = q.disciplina_id
+        GROUP BY d.id, q.ano
+        ORDER BY d.nome COLLATE NOCASE, q.ano IS NULL, q.ano
+    """).fetchall()
+
+    # Organiza por disciplina
+    from collections import defaultdict
+    matriz_por_disc = defaultdict(list)
+    nomes_disc = {}
+    for r in matriz_rows:
+        matriz_por_disc[r["disc_id"]].append((r["ano"] or "", r["qtd"]))
+        nomes_disc[r["disc_id"]] = r["disc_nome"]
+
+    matriz_html = ""
+    if matriz_por_disc:
+        import urllib.parse as _urlp
+        linhas = []
+        for disc_id, anos_qtds in matriz_por_disc.items():
+            total_disc = sum(qtd for _, qtd in anos_qtds)
+            aberto_por_filtro = (disciplina_id == disc_id)
+            badges_linha = []
+            for ano_v, qtd in anos_qtds:
+                rotulo = ano_v if ano_v else "Sem ano"
+                qs = _urlp.urlencode({"disciplina": disc_id, "ano": ano_v} if ano_v else {"disciplina": disc_id})
+                ativo = (disciplina_id == disc_id and ((ano_v and ano == ano_v) or (not ano_v and not ano)))
+                cor_bg = "var(--accent)" if ativo else "var(--bg)"
+                cor_fg = "white" if ativo else "var(--text)"
+                borda = "var(--accent)" if ativo else "var(--border)"
+                badges_linha.append(
+                    f'<a href="/questoes?{qs}" class="badge" style="background:{cor_bg}; color:{cor_fg}; '
+                    f'border:1px solid {borda}; text-decoration:none; padding:3px 9px; font-size:11px; '
+                    f'margin:0 6px 6px 0; display:inline-block;">'
+                    f'{rotulo}: {qtd}</a>'
+                )
+            qs_disc = _urlp.urlencode({"disciplina": disc_id})
+            display_inicial = "flex" if aberto_por_filtro else "none"
+            seta_inicial = "▴" if aberto_por_filtro else "▾"
+            linhas.append(
+                f'<div style="background:var(--card); border:1px solid var(--border); border-radius:10px; margin-bottom:8px; overflow:hidden;">'
+                f'<div onclick="toggleDisciplina({disc_id})" style="display:flex; align-items:center; gap:10px; padding:11px 14px; cursor:pointer;">'
+                f'<span style="flex:1; font-size:14px; font-weight:600;">{nomes_disc[disc_id]}</span>'
+                f'<a href="/questoes?{qs_disc}" onclick="event.stopPropagation();" style="font-size:12px; color:var(--text-muted); text-decoration:none;">{total_disc}</a>'
+                f'<span id="seta-{disc_id}" style="font-size:11px; color:var(--text-muted);">{seta_inicial}</span>'
+                f'</div>'
+                f'<div id="detalhe-{disc_id}" style="display:{display_inicial}; flex-wrap:wrap; padding:0 14px 10px; border-top:1px solid var(--border); padding-top:10px;">'
+                f'{"".join(badges_linha)}'
+                f'</div>'
+                f'</div>'
+            )
+        matriz_html = (
+            f'<div style="margin-bottom:14px;">'
+            f'<div style="font-size:11px; text-transform:uppercase; letter-spacing:0.5px; color:var(--text-muted); margin-bottom:8px;">Visão geral · toque numa disciplina pra ver por ano</div>'
+            f'{"".join(linhas)}'
+            f'</div>'
+            f'<script>'
+            f'function toggleDisciplina(id) {{'
+            f'  var det = document.getElementById("detalhe-" + id);'
+            f'  var seta = document.getElementById("seta-" + id);'
+            f'  if (det.style.display === "none" || !det.style.display) {{'
+            f'    det.style.display = "flex";'
+            f'    seta.textContent = "▴";'
+            f'  }} else {{'
+            f'    det.style.display = "none";'
+            f'    seta.textContent = "▾";'
+            f'  }}'
+            f'}}'
+            f'</script>'
+        )
+
+    disciplinas_opts = '<option value="">Todas</option>' + "".join(
+        f'<option value="{d["id"]}"{(" selected" if disciplina_id == d["id"] else "")}>{d["nome"]}</option>'
+        for d in disciplinas
+    )
+    anos_opts = '<option value="">Todos</option>' + "".join(
+        f'<option value="{a}"{(" selected" if ano == a else "")}>{a}</option>'
+        for a in ANOS
+    )
+
+    filtros_html = (
+        f'<form action="/questoes" method="get" '
+        f'style="background:var(--bg-subtle); padding:14px 16px; border-radius:8px; margin-bottom:18px;">'
+        f'<div style="display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end;">'
+        f'<label style="margin:0; flex:1 1 130px;">Disciplina<select name="disciplina">{disciplinas_opts}</select></label>'
+        f'<label style="margin:0; flex:1 1 100px;">Ano<select name="ano">{anos_opts}</select></label>'
+        f'<label style="margin:0; flex:1 1 130px;">Código BNCC<input type="text" name="bncc" placeholder="EF06MA" value="{bncc or ""}"></label>'
+        f'<label style="margin:0; flex:1 1 160px;">Buscar no enunciado<input type="text" name="q" placeholder="palavra-chave" value="{q or ""}"></label>'
+        f'<button type="submit" class="btn btn-primary" style="margin:0; flex:0 0 auto;">Filtrar</button>'
+        f'<a href="/questoes" class="btn" style="margin:0; flex:0 0 auto;">Limpar</a>'
+        f'</div></form>'
+    )
+
+    # Provas em que o professor pode incluir questões direto do banco (rascunho/devolvida e ainda
+    # sem aplicação em turma) — alimenta a barra "➕ Adicionar à prova" e os botões dos cards.
+    provas_alvo = []
+    esc_banco = {"restrito": False, "ids": set()}
+    if prof:
+        if prof.get("is_admin") or prof.get("is_gestor"):
+            # Admin e gestão veem TODAS as provas (de qualquer autor e em qualquer situação)
+            provas_alvo = conn.execute("""
+                SELECT p.id, p.titulo, (SELECT COUNT(*) FROM prova_questoes WHERE prova_id = p.id) AS n,
+                       pr.nome AS autor
+                FROM provas p LEFT JOIN professores pr ON pr.id = p.criada_por_professor_id
+                ORDER BY p.id DESC LIMIT 300
+            """).fetchall()
+        else:
+            provas_alvo = conn.execute("""
+                SELECT p.id, p.titulo, (SELECT COUNT(*) FROM prova_questoes WHERE prova_id = p.id) AS n,
+                       NULL AS autor
+                FROM provas p
+                WHERE p.criada_por_professor_id = ?
+                  AND COALESCE(p.status_revisao, 'rascunho') IN ('rascunho', 'devolvida')
+                  AND p.id NOT IN (SELECT prova_id FROM aplicacoes)
+                ORDER BY p.id DESC LIMIT 40
+            """, (prof["id"],)).fetchall()
+        esc_banco = _escopo_disciplinas_prof(conn, prof)
+    tc_contagem = {r["tid"]: r["c"] for r in conn.execute(
+        "SELECT texto_compartilhado_id AS tid, COUNT(*) AS c FROM questoes WHERE texto_compartilhado_id IS NOT NULL GROUP BY texto_compartilhado_id").fetchall()}
+
+    if questoes:
+        cards_list = []
+        for qx in questoes:
+            pode_ed = _pode_editar_questao(prof, qx["criada_por_professor_id"])
+            # Badge "Por: X" só pra admin (e quando o autor é diferente do admin logado)
+            mostrar_autor = is_admin and qx["autor_nome"] and qx["criada_por_professor_id"] != prof["id"]
+            autor_nome_card = qx["autor_nome"] if mostrar_autor else None
+            extra = ""
+            if provas_alvo and ((not esc_banco["restrito"]) or qx["disciplina_id"] in esc_banco["ids"]):
+                extra = (f'<button type="button" class="btn btn-add-prova" id="add-{qx["id"]}" '
+                         f'style="padding:4px 10px; font-size:11px; white-space:nowrap;" '
+                         f'onclick="adicionarAProva({qx["id"]}, false, this)">➕ Adicionar à prova</button>')
+                if qx["texto_compartilhado_id"] and tc_contagem.get(qx["texto_compartilhado_id"], 0) > 1:
+                    extra += (f'<button type="button" class="btn btn-add-prova" '
+                              f'style="padding:4px 10px; font-size:11px; white-space:nowrap;" '
+                              f'onclick="adicionarAProva({qx["id"]}, true, this)" title="Adiciona todas as questões que usam o mesmo texto">'
+                              f'➕ As {tc_contagem[qx["texto_compartilhado_id"]]} do texto</button>')
+            cards_list.append(render_questao_card(
+                conn, qx, mostrar_acoes=True, compact=True,
+                pode_editar=pode_ed, autor_nome=autor_nome_card, extra_acoes_html=extra
+            ))
+        cards = "".join(cards_list)
+    else:
+        cards = '<div class="empty">Nenhuma questão encontrada com os filtros selecionados.</div>'
+    conn.close()
+
+    tem_filtro = bool(disciplina or ano or bncc or q)
+    subtitle = f'{len(questoes)} de {total_geral} questão(ões)' if tem_filtro else f'{total_geral} questão(ões) cadastradas'
+
+    toggle_js = """
+    <script>
+    function toggleQuestao(id) {
+        const detalhes = document.getElementById('q-detalhes-' + id);
+        const btn = document.getElementById('q-toggle-' + id);
+        if (detalhes.style.display === 'none' || !detalhes.style.display) {
+            detalhes.style.display = 'block';
+            btn.textContent = 'Recolher ▴';
+            if (window.MathJax) {
+                // Limpa o estado anterior para forçar re-renderização
+                if (MathJax.typesetClear) MathJax.typesetClear([detalhes]);
+                if (MathJax.typesetPromise) MathJax.typesetPromise([detalhes]);
+            }
+        } else {
+            detalhes.style.display = 'none';
+            btn.textContent = 'Ver completa ▾';
+        }
+    }
+    </script>
+    """
+
+    barra_prova = ""
+    if prof:
+        if provas_alvo:
+            opts_p = "".join(
+                f'<option value="{pr["id"]}">{html.escape(pr["titulo"])}'
+                f'{(" — " + html.escape(pr["autor"])) if pr["autor"] else ""} ({pr["n"]} questões)</option>'
+                for pr in provas_alvo)
+            barra_prova = (
+                '<div id="barra-prova" style="position:sticky; top:0; z-index:5; background:var(--accent-bg); border:1px solid var(--accent); '
+                'border-radius:8px; padding:10px 14px; margin-bottom:14px; display:flex; gap:10px; flex-wrap:wrap; align-items:center;">'
+                '<strong>➕ Adicionar à prova:</strong>'
+                f'<select id="prova-alvo" style="margin:0; min-width:220px; flex:1 1 220px;" onchange="salvarProvaAlvo()">{opts_p}</select>'
+                '<a id="prova-alvo-ver" href="#" target="_blank" class="btn" style="margin:0;">👁️ Ver como será impressa</a>'
+                '<a href="/provas/nova" class="btn" style="margin:0;">+ Nova prova</a>'
+                '<span id="prova-alvo-msg" style="flex-basis:100%; font-size:13px;"></span>'
+                '</div>'
+            )
+        else:
+            barra_prova = ('<div style="background:var(--bg-subtle); border:1px dashed var(--border); border-radius:8px; padding:10px 14px; margin-bottom:14px; font-size:13px;">'
+                           '➕ Para adicionar questões direto do banco, crie uma prova ou tarefa em rascunho: '
+                           '<a href="/provas/nova">+ Nova prova</a>. (Provas já aprovadas ou aplicadas em turmas não aceitam novas questões.)</div>')
+    js_prova = r"""
+    <script>
+    function salvarProvaAlvo() {
+        var sel = document.getElementById('prova-alvo'); if (!sel) return;
+        try { localStorage.setItem('prova_alvo', sel.value); } catch (e) {}
+        atualizarLinkProva();
+    }
+    function atualizarLinkProva() {
+        var sel = document.getElementById('prova-alvo'), a = document.getElementById('prova-alvo-ver');
+        if (sel && a) a.href = '/provas/' + sel.value + '/imprimir';
+    }
+    (function() {
+        var sel = document.getElementById('prova-alvo'); if (!sel) return;
+        try { var g = localStorage.getItem('prova_alvo'); if (g && sel.querySelector('option[value="' + g + '"]')) sel.value = g; } catch (e) {}
+        atualizarLinkProva();
+    })();
+    function adicionarAProva(qid, conjunto, btn) {
+        var sel = document.getElementById('prova-alvo'), msg = document.getElementById('prova-alvo-msg');
+        if (!sel || !sel.value) { alert('Escolha primeiro a prova na barra azul, no topo da página.'); return; }
+        var fd = new FormData(); fd.append('questao_id', qid); fd.append('conjunto', conjunto ? '1' : '0');
+        var antes = btn.textContent; btn.disabled = true; btn.textContent = 'Adicionando...';
+        fetch('/provas/' + sel.value + '/adicionar-questao', {method: 'POST', body: fd, credentials: 'same-origin'})
+            .then(function(r) { return r.json(); })
+            .then(function(d) {
+                if (msg) { msg.style.color = d.ok ? 'var(--green)' : 'var(--red)'; msg.textContent = (d.ok ? '✅ ' : '⚠️ ') + d.msg; }
+                if (d.ok) {
+                    btn.textContent = '✓ Adicionada'; btn.style.opacity = '0.6';
+                    var op = sel.options[sel.selectedIndex];
+                    if (op && d.total !== undefined) op.textContent = op.textContent.replace(/\(\d+ questões\)/, '(' + d.total + ' questões)');
+                } else { btn.disabled = false; btn.textContent = antes; }
+            })
+            .catch(function() {
+                if (msg) { msg.style.color = 'var(--red)'; msg.textContent = '⚠️ Não consegui adicionar. Verifique a conexão e tente de novo.'; }
+                btn.disabled = false; btn.textContent = antes;
+            });
+    }
+    </script>
+    """
+    content = (
+        f'<div class="page-header"><h1>Banco de questões</h1>'
+        f'<p class="subtitle">{subtitle}</p>'
+        f'<div class="page-actions"><a href="/questoes/nova" class="btn btn-primary">+ Nova questão</a> <a href="/questoes/conjunto/nova" class="btn">📖 Questões com texto compartilhado</a> <a href="/questoes/importar-docx" class="btn">📄 Importar de Word</a></div></div>'
+        f'{barra_prova}{matriz_html}{filtros_html}{cards}{toggle_js}{js_prova}'
+    )
+    return render_page("Questões", content, active="questoes", head_extra=MATHJAX)
+
+
+@app.get("/questoes/nova", response_class=HTMLResponse)
+def form_nova_questao_passo1():
+    """Passo 1: seleciona disciplina, ano e habilidades BNCC antes do cadastro completo."""
+    conn = get_db()
+    disciplinas = conn.execute("SELECT * FROM disciplinas ORDER BY nome").fetchall()
+    habs_existentes = conn.execute("SELECT codigo FROM habilidades_bncc ORDER BY codigo").fetchall()
+    conn.close()
+    if not disciplinas:
+        return render_page("Nova questão", '<div class="page-header"><h1>Nova questão</h1></div><div class="empty"><p>Você precisa cadastrar pelo menos uma disciplina antes de criar questões.</p><a href="/disciplinas/nova" class="btn btn-primary">Cadastrar disciplina</a></div>', active="questoes")
+
+    options = "".join(f'<option value="{d["id"]}">{d["nome"]}</option>' for d in disciplinas)
+    anos_options = '<option value="">— Não definido —</option>' + "".join(f'<option value="{a}">{a}</option>' for a in ANOS)
+
+    total_habs = len(habs_existentes)
+    link_catalogo = (
+        f'<p class="muted-line" style="font-size:11px;">'
+        f'💡 {total_habs} habilidade(s) cadastrada(s) no catálogo. '
+        f'<a href="/habilidades" target="_blank" style="color:var(--text-muted);">Consultar lista completa</a>'
+        f'</p>'
+    ) if total_habs > 0 else '<p class="muted-line" style="font-size:11px;">Nenhuma habilidade cadastrada ainda. <a href="/habilidades/importar" target="_blank">Importar BNCC oficial</a>.</p>'
+
+    js_preview = '\n    <script>\n    (function() {\n        var container = document.getElementById(\'bncc-container\');\n        var hiddenInput = document.getElementById(\'bncc-hidden\');\n        var searchInput = document.getElementById(\'bncc-search\');\n        var chipsDiv = document.getElementById(\'bncc-chips\');\n        var resultsDiv = document.getElementById(\'bncc-results\');\n        var discSel = document.querySelector(\'select[name="disciplina_id"]\');\n        if (!container || !hiddenInput || !searchInput) return;\n        var selecionados = [];\n        function renderChips() {\n            chipsDiv.innerHTML = \'\';\n            selecionados.forEach(function(cod) {\n                var chip = document.createElement(\'span\');\n                chip.style.cssText = \'display:inline-flex;align-items:center;gap:4px;background:var(--accent-bg);color:var(--accent);border:1px solid var(--accent-border);border-radius:4px;padding:2px 8px;font-size:12px;font-weight:600;\';\n                chip.innerHTML = cod + \' <button type="button" style="background:none;border:none;cursor:pointer;color:var(--accent);font-size:14px;padding:0;line-height:1;" title="Remover">\\xd7</button>\';\n                chip.querySelector(\'button\').addEventListener(\'click\', function() {\n                    selecionados = selecionados.filter(function(c){return c!==cod;});\n                    renderChips();\n                });\n                chipsDiv.appendChild(chip);\n            });\n            hiddenInput.value = selecionados.join(\', \');\n        }\n        function adicionar(cod) {\n            cod = cod.trim().toUpperCase();\n            if (!cod || selecionados.indexOf(cod) >= 0) return;\n            selecionados.push(cod); renderChips(); resultsDiv.innerHTML = \'\'; searchInput.value = \'\';\n        }\n        function buscar() {\n            var q = searchInput.value.trim();\n            if (q.length < 2) { resultsDiv.innerHTML = \'\'; return; }\n            var disc = discSel ? discSel.value : \'\';\n            var pareceCode = /^[A-Za-z]{2}\\d{2}[A-Za-z]{2}\\d{2}/.test(q);\n            var url = pareceCode ? \'/habilidades/buscar?codigos=\' + encodeURIComponent(q.toUpperCase())\n                : \'/habilidades/buscar?q=\' + encodeURIComponent(q) + (disc ? \'&disciplina_id=\' + disc : \'\');\n            fetch(url).then(function(r){return r.json();}).then(function(data) {\n                var results = [];\n                if (pareceCode) { Object.keys(data).forEach(function(k){if(k!==\'results\') results.push({codigo:k,descricao:data[k]});}); }\n                else { results = data.results || []; }\n                if (results.length === 0) {\n                    if (pareceCode) {\n                        resultsDiv.innerHTML = \'<div style="padding:6px 8px;font-size:12px;color:var(--text-muted);">Código não encontrado. <button type="button" style="background:none;border:none;color:var(--accent);cursor:pointer;font-size:12px;padding:0;text-decoration:underline;">Adicionar mesmo assim</button></div>\';\n                        resultsDiv.querySelector(\'button\').addEventListener(\'click\', function(){adicionar(q);});\n                    } else {\n                        resultsDiv.innerHTML = \'<div style="padding:6px 8px;font-size:12px;color:var(--text-muted);">Nenhum resultado.</div>\';\n                    }\n                    return;\n                }\n                var html = \'<div style="color:var(--text-muted);font-size:11px;padding:4px 2px;">\' + results.length + \' habilidade(s) \\u2014 clique para adicionar:</div>\';\n                results.forEach(function(r) {\n                    html += \'<div data-cod="\' + r.codigo + \'" style="padding:6px 8px;border:1px solid var(--border);border-radius:4px;margin-bottom:3px;cursor:pointer;background:var(--card);font-size:12px;" onmouseover="this.style.background=\\\'var(--accent-bg)\\\'" onmouseout="this.style.background=\\\'var(--card)\\\'"><strong style="color:var(--accent);">\' + r.codigo + \'</strong> \\xb7 \' + (r.descricao||\'\').replace(/</g,\'&lt;\') + \'</div>\';\n                });\n                resultsDiv.innerHTML = html;\n            }).catch(function(){resultsDiv.innerHTML=\'\';});\n        }\n        var _t;\n        searchInput.addEventListener(\'input\', function(){clearTimeout(_t); _t=setTimeout(buscar,350);});\n        searchInput.addEventListener(\'keydown\', function(e){if(e.key===\'Enter\'){e.preventDefault();buscar();}});\n        if (discSel) discSel.addEventListener(\'change\', buscar);\n        resultsDiv.addEventListener(\'click\', function(e){\n            var item = e.target.closest(\'[data-cod]\');\n            if (item) adicionar(item.dataset.cod);\n        });\n        var init = hiddenInput.value.trim();\n        if (init) {\n            init.split(/[,\\n]/).map(function(x){return x.trim().toUpperCase();}).filter(Boolean).forEach(function(c){\n                if(selecionados.indexOf(c)<0) selecionados.push(c);\n            });\n            renderChips();\n        }\n    })();\n    </script>\n'
+
+    tipo_options = "".join(
+        f'<option value="{k}">{v["icone"]} {v["label"]}</option>'
+        for k, v in TIPOS_QUESTAO.items()
+    )
+
+    content = f"""
+        <div class="page-header">
+            <h1>Nova questão</h1>
+            <p class="subtitle">Passo 1 de 2 — defina o tipo, disciplina, ano e habilidades.</p>
+        </div>
+        <form action="/questoes/nova/passo2" method="post">
+            <label>Tipo de questão<select name="tipo" required>{tipo_options}</select></label>
+            <div style="display:grid; grid-template-columns: 2fr 1fr; gap:12px;">
+                <label>Disciplina<select name="disciplina_id" required>{options}</select></label>
+                <label>Ano de escolaridade<select name="ano">{anos_options}</select></label>
+            </div>
+            <div id="bncc-container" style="margin:10px 0;">
+                <label style="margin-bottom:6px;">Habilidades BNCC <span style="font-weight:400; color:var(--red); font-size:12px;">* obrigatório</span></label>
+                <input type="hidden" name="habilidades_codigos" id="bncc-hidden">
+                <div id="bncc-chips" style="display:flex; flex-wrap:wrap; gap:6px; min-height:24px; margin-bottom:8px;"></div>
+                <input type="search" id="bncc-search" placeholder="Digite o código (EF09MA09) ou palavra-chave (fração, célula...)" style="margin:0;">
+                <div id="bncc-results" style="margin-top:6px;"></div>
+            </div>
+            {link_catalogo}
+            <div class="page-actions">
+                <button type="submit" class="btn btn-primary" onclick="var h=document.getElementById(&quot;bncc-hidden&quot;); if(!h||!h.value.trim()){{alert(&quot;Selecione pelo menos uma Habilidade BNCC antes de avançar.&quot;);return false;}}">Próximo: cadastrar conteúdo →</button>
+                <a href="/questoes" class="btn">Cancelar</a>
+            </div>
+        </form>
+        {js_preview}
+    """
+    return render_page("Nova questão · Passo 1", content, active="questoes")
+
+
+@app.post("/questoes/nova/passo2", response_class=HTMLResponse)
+def form_nova_questao_passo2(
+    disciplina_id: int = Form(...),
+    ano: str = Form(""),
+    habilidades_codigos: str = Form(""),
+    tipo: str = Form("multipla_escolha"),
+):
+    """Passo 2: cadastramento do conteúdo da questão. Dados do Passo 1 ficam em hidden fields."""
+    if tipo not in TIPOS_QUESTAO:
+        tipo = "multipla_escolha"
+    conn = get_db()
+    disciplina = conn.execute("SELECT * FROM disciplinas WHERE id = ?", (disciplina_id,)).fetchone()
+    conn.close()
+    if not disciplina:
+        return RedirectResponse("/questoes/nova", status_code=303)
+
+    ano_label = ano if ano else "— não definido —"
+    tipo_info = TIPOS_QUESTAO[tipo]
+
+    # Badges informativas das habilidades digitadas no passo 1
+    codigos_clean = [c.strip().upper() for c in habilidades_codigos.replace("\n", ",").split(",") if c.strip()]
+    badges_bncc = "".join(f'<span class="badge">{c}</span>' for c in codigos_clean) if codigos_clean else '<span class="muted-line">— sem BNCC —</span>'
+
+    # Bloco específico do tipo da questão
+    fieldset_alternativas = ""
+    enunciado_detecta_alts = (tipo == "multipla_escolha")
+    if tipo == "multipla_escolha":
+        alternativas_html = ""
+        for letra in ["A", "B", "C", "D"]:
+            required_radio = ' required' if letra == "A" else ''
+            editor_alt = _editor_enunciado_html(
+                name=f"alt_{letra.lower()}", valor_inicial="", required=True,
+                label="", compact=True, min_height=42,
+                placeholder=f"Texto da alternativa {letra}"
+            )
+            alternativas_html += (
+                f'<div style="display:grid; grid-template-columns:auto 1fr; gap:12px; align-items:flex-start; margin-bottom:10px;">'
+                f'<label style="margin:8px 0 0 0; display:flex; align-items:center; gap:8px; white-space:nowrap;">'
+                f'<input type="radio" name="correta" value="{letra}"{required_radio} style="width:auto; margin:0;"> <strong>{letra})</strong>'
+                f'</label>'
+                f'<div style="margin:0;">{editor_alt}</div>'
+                f'</div>'
+            )
+        fieldset_alternativas = f"""
+            <fieldset>
+                <legend>Alternativas — marque o radio da correta</legend>
+                {alternativas_html}
+            </fieldset>
+        """
+    elif tipo == "discursiva":
+        # Discursiva: sem alternativas. Aviso visual.
+        fieldset_alternativas = """
+            <div style="background:var(--accent-bg); color:var(--accent); border:1px solid var(--accent); padding:14px 16px; border-radius:6px; margin:12px 0;">
+                <strong>📝 Questão discursiva</strong><br>
+                <span style="font-size:13px;">O aluno responderá em texto livre. No modo impresso, será reservado espaço para resposta manuscrita. A correção é manual — feita por você fora do sistema.</span>
+            </div>
+        """
+    elif tipo == "vf":
+        # V ou F: até 5 afirmações, cada uma com radio V/F
+        afirms_html = ""
+        for i in range(VF_MAX_AFIRMACOES):
+            editor_afirm = _editor_enunciado_html(
+                name=f"vf_afirm_{i}_texto", valor_inicial="", required=False,
+                label="", compact=True, min_height=42,
+                placeholder=f"Afirmação {i+1} (deixe em branco se não usar)"
+            )
+            afirms_html += (
+                f'<div style="display:grid; grid-template-columns:1fr auto; gap:12px; align-items:flex-start; margin-bottom:10px;">'
+                f'<div style="margin:0;"><strong style="font-size:13px;">Afirmação {i+1}</strong>{editor_afirm}</div>'
+                f'<div style="display:flex; gap:10px; align-items:center; padding-top:24px; white-space:nowrap;">'
+                f'<label style="margin:0; font-size:13px;"><input type="radio" name="vf_afirm_{i}_gabarito" value="V" style="width:auto; margin:0 4px 0 0;">V</label>'
+                f'<label style="margin:0; font-size:13px;"><input type="radio" name="vf_afirm_{i}_gabarito" value="F" style="width:auto; margin:0 4px 0 0;">F</label>'
+                f'</div></div>'
+            )
+        fieldset_alternativas = f"""
+            <fieldset>
+                <legend>Afirmações — marque V ou F para cada (até {VF_MAX_AFIRMACOES})</legend>
+                <p class="muted-line" style="font-size:12px; margin:0 0 10px 0;">Deixe em branco as afirmações que não usar (mínimo 2 afirmações preenchidas).</p>
+                {afirms_html}
+            </fieldset>
+        """
+    elif tipo == "associacao":
+        # Associação: 2 colunas de até 5 itens; coluna A tem texto + qual letra da B é a resposta correta
+        col_a_html = ""
+        for i in range(ASSOC_MAX_PARES):
+            editor_a = _editor_enunciado_html(
+                name=f"assoc_a_{i}_texto", valor_inicial="", required=False,
+                label="", compact=True, min_height=42,
+                placeholder=f"Item {i+1} da coluna A (em branco se não usar)"
+            )
+            # Select pra escolher qual letra da B é o gabarito
+            letras_options = '<option value="">—</option>' + "".join(
+                f'<option value="{chr(97+j)}">{chr(97+j)}</option>' for j in range(ASSOC_MAX_PARES)
+            )
+            col_a_html += (
+                f'<div style="display:grid; grid-template-columns:auto 1fr auto; gap:12px; align-items:flex-start; margin-bottom:10px;">'
+                f'<strong style="padding-top:20px;">{i+1}.</strong>'
+                f'<div style="margin:0;">{editor_a}</div>'
+                f'<label style="margin:0; padding-top:14px; font-size:12px; white-space:nowrap;">Resposta: '
+                f'<select name="assoc_a_{i}_gabarito" style="width:auto; display:inline-block; margin-left:4px;">{letras_options}</select>'
+                f'</label></div>'
+            )
+        col_b_html = ""
+        for j in range(ASSOC_MAX_PARES):
+            letra_b = chr(97+j)
+            editor_b = _editor_enunciado_html(
+                name=f"assoc_b_{letra_b}_texto", valor_inicial="", required=False,
+                label="", compact=True, min_height=42,
+                placeholder=f"Item ({letra_b}) da coluna B (em branco se não usar)"
+            )
+            col_b_html += (
+                f'<div style="display:grid; grid-template-columns:auto 1fr; gap:12px; align-items:flex-start; margin-bottom:10px;">'
+                f'<strong style="padding-top:20px;">({letra_b})</strong>'
+                f'<div style="margin:0;">{editor_b}</div>'
+                f'</div>'
+            )
+        fieldset_alternativas = f"""
+            <fieldset>
+                <legend>Coluna A — itens (1, 2, 3...) com gabarito da resposta</legend>
+                <p class="muted-line" style="font-size:12px; margin:0 0 10px 0;">Para cada item da coluna A, indique qual letra da coluna B é a resposta correta. Mínimo 2 pares preenchidos.</p>
+                {col_a_html}
+            </fieldset>
+            <fieldset>
+                <legend>Coluna B — opções de associação (a, b, c...)</legend>
+                {col_b_html}
+            </fieldset>
+        """
+
+    # Hidden fields carregam dados do passo 1; valores escapados
+    import html as _html
+    h_disc = _html.escape(str(disciplina_id), quote=True)
+    h_ano = _html.escape(ano, quote=True)
+    h_habs = _html.escape(habilidades_codigos, quote=True)
+    h_tipo = _html.escape(tipo, quote=True)
+
+    content = f"""
+        <div class="page-header">
+            <h1>Nova questão</h1>
+            <p class="subtitle">Passo 2 de 2 — conteúdo da questão.</p>
+        </div>
+
+        <div style="background:var(--bg-subtle); border:1px solid var(--border); border-radius:8px; padding:12px 16px; margin-bottom:18px; display:flex; align-items:center; gap:16px; flex-wrap:wrap;">
+            <div><strong>Tipo:</strong> {tipo_info['icone']} {tipo_info['label']}</div>
+            <div><strong>Disciplina:</strong> {disciplina["nome"]}</div>
+            <div><strong>Ano:</strong> {ano_label}</div>
+            <div><strong>BNCC:</strong> {badges_bncc}</div>
+            <a href="/questoes/nova" style="margin-left:auto; font-size:13px; color:var(--text-muted);">← Voltar e alterar</a>
+        </div>
+
+        <div class="tip"><strong>Dica:</strong> use <code>$fórmula$</code> para fórmulas inline ou <code>$$fórmula$$</code> para centralizadas.</div>
+
+        <form action="/questoes/criar" method="post" enctype="multipart/form-data">
+            <input type="hidden" name="disciplina_id" value="{h_disc}">
+            <input type="hidden" name="ano" value="{h_ano}">
+            <input type="hidden" name="habilidades_codigos" value="{h_habs}">
+            <input type="hidden" name="tipo" value="{h_tipo}">
+
+            <style>
+                .coll-sec{{border:1px solid var(--border);border-radius:8px;margin-bottom:12px;overflow:hidden;font-style:normal;}}
+                .coll-hdr{{display:flex;align-items:center;justify-content:space-between;padding:10px 14px;background:var(--bg-subtle);cursor:pointer;user-select:none;font-size:12px;font-weight:600;color:var(--text-muted);letter-spacing:0.05em;text-transform:uppercase;font-style:normal;}}
+                .coll-hdr:hover{{background:var(--border);}}
+                .coll-arrow{{font-size:11px;transition:transform 0.2s;font-style:normal;}}
+                .coll-body{{padding:14px;display:none;font-style:normal;}}
+                .coll-sec.open .coll-body{{display:block;}}
+                .coll-sec.open .coll-arrow{{transform:rotate(180deg);}}
+            </style>
+            <script>function toggleColl(el){{el.closest('.coll-sec').classList.toggle('open');}}</script>
+
+            {_editor_enunciado_html(name="enunciado", valor_inicial="", required=True, label="Enunciado", placeholder="Digite o enunciado da questão. Use a barra abaixo para formatar.", detectar_alternativas=enunciado_detecta_alts)}
+
+            <div class="coll-sec">
+                <div class="coll-hdr" onclick="toggleColl(this)">
+                    <span>📝 Textos de apoio (opcionais)</span><span class="coll-arrow">▼</span>
+                </div>
+                <div class="coll-body">
+                    {_editor_enunciado_html(name="texto1_conteudo", valor_inicial="", required=False, label="Texto 1 — conteúdo", min_height=80, placeholder="Cole ou digite aqui o texto de apoio (opcional)")}
+                    <label>Texto 1 — fonte<input type="text" name="texto1_fonte" placeholder="Autor, obra, ano"></label>
+                    {_editor_enunciado_html(name="texto2_conteudo", valor_inicial="", required=False, label="Texto 2 — conteúdo", min_height=80, placeholder="Segundo texto de apoio (opcional)")}
+                    <label>Texto 2 — fonte<input type="text" name="texto2_fonte" placeholder="Autor, obra, ano"></label>
+                </div>
+            </div>
+
+            <div class="coll-sec">
+                <div class="coll-hdr" onclick="toggleColl(this)">
+                    <span>🖼️ Imagens (opcionais)</span><span class="coll-arrow">▼</span>
+                </div>
+                <div class="coll-body">
+                    <label>Imagem 1<input type="file" name="imagem1" accept="image/*"></label>
+                    <label>Legenda da imagem 1<input type="text" name="imagem1_legenda"></label>
+                    <label>Fonte da imagem 1<input type="text" name="imagem1_fonte"></label>
+                    <label>Imagem 2<input type="file" name="imagem2" accept="image/*"></label>
+                    <label>Legenda da imagem 2<input type="text" name="imagem2_legenda"></label>
+                    <label>Fonte da imagem 2<input type="text" name="imagem2_fonte"></label>
+                </div>
+            </div>
+
+            {fieldset_alternativas}
+
+            <div class="page-actions">
+                <button type="submit" class="btn btn-primary">Cadastrar questão</button>
+                <a href="/questoes/nova" class="btn">← Voltar</a>
+            </div>
+        </form>
+    """
+    return render_page("Nova questão · Passo 2", content, active="questoes", head_extra=MATHJAX_EDIT)
+
+
+# ==========================================
+#  IMPORTAÇÃO EM LOTE DE QUESTÕES VIA WORD (.docx) — 14/09/2026, a pedido de Felipe
+# ==========================================
+# Formato esperado do arquivo (o mesmo que ele já usa pra organizar bancos de questão
+# prontos): cada questão separada por uma linha de travessões ("---...---"), com 4
+# alternativas (A/B/C/D, com ou sem parênteses) e a alternativa CORRETA com o texto
+# pintado de vermelho no Word — isso vira o gabarito automaticamente. Imagem dentro do
+# bloco da questão é associada a ela. Depois de ler o arquivo, mostra uma PRÉVIA de
+# tudo (com o gabarito já marcado) antes de gravar qualquer coisa no banco — dá pra
+# desmarcar questões, corrigir o gabarito manualmente se o arquivo não tiver vindo
+# com a cor certa, e só depois confirmar.
+
+IMPORT_DOCX_TMP_DIR = "tmp_importacoes_questoes"
+os.makedirs(IMPORT_DOCX_TMP_DIR, exist_ok=True)
+
+
+def _extrair_imagem_do_paragrafo_docx(doc, paragrafo):
+    """Se o parágrafo tem uma imagem embutida, devolve os bytes dela (ou None)."""
+    xml = paragrafo._element.xml
+    if "blipFill" not in xml and "<pic:pic" not in xml:
+        return None
+    m = re.search(r'r:embed="([^"]+)"', xml)
+    if not m:
+        return None
+    try:
+        image_part = doc.part.related_parts[m.group(1)]
+        return image_part.blob
+    except Exception:
+        return None
+
+
+def _iter_blocos_docx(doc):
+    """Percorre o corpo do documento NA ORDEM REAL em que as coisas aparecem (parágrafos
+    E tabelas intercalados) — por padrão o python-docx separa `doc.paragraphs` de
+    `doc.tables` em duas listas, perdendo a posição relativa de cada uma, o que faz
+    tabela de dados (ex: uma tabela que uma questão manda "observar") ficar com a
+    sequência errada. Usado na importação de questões via Word (14/09/2026)."""
+    from docx.oxml.ns import qn as _qn
+    from docx.text.paragraph import Paragraph as _Paragraph
+    from docx.table import Table as _Table
+    for child in doc.element.body.iterchildren():
+        if child.tag == _qn("w:p"):
+            yield ("p", _Paragraph(child, doc))
+        elif child.tag == _qn("w:tbl"):
+            yield ("tbl", _Table(child, doc))
+
+
+def _tabela_para_texto_docx(tabela):
+    """Converte uma tabela do Word numa grade de texto simples, legível no enunciado."""
+    linhas = []
+    for row in tabela.rows:
+        celulas = [c.text.strip() for c in row.cells]
+        if any(celulas):
+            linhas.append(" | ".join(celulas))
+    return "\n".join(linhas)
+
+
+def _parse_docx_questoes(file_bytes: bytes):
+    """Lê um .docx de banco de questões/prova e devolve uma lista de dicts:
+    {enunciado, alternativas: {A,B,C,D}, correta, ambiguo, imagem_bytes}. Reconhece,
+    ao mesmo tempo, os formatos que Felipe já mandou (14/09/2026):
+    - Questões separadas por uma linha de travessões ("---...") e o gabarito marcado
+      com o texto da alternativa certa em vermelho (formato "banco de questões já
+      corrigido").
+    - Questões separadas por uma tabela de 1 linha tipo "D | Questão | 01" (formato
+      de prova pronta pra imprimir, sem gabarito nenhum marcado — nesse caso toda
+      questão fica como "ambíguo", pra Felipe escolher o gabarito na prévia).
+    Em qualquer um dos dois, se nenhum separador explícito aparecer, também fecha a
+    questão assim que as 4 alternativas (A-D) já tiverem sido lidas e o próximo
+    parágrafo não for mais alternativa — como rede de segurança. Tabelas de dado real
+    (não o marcador "Questão NN") viram texto dentro do enunciado da questão."""
+    import docx as _docx
+    import io as _io
+
+    doc = _docx.Document(_io.BytesIO(file_bytes))
+    padrao_alt = re.compile(r'^\(?([A-E])\)\s*(.*)$')
+    padrao_separador = re.compile(r'^-{10,}$')
+
+    questoes = []
+    enunciado_linhas, alternativas, correta, imagem_bytes, ambiguo = [], {}, None, None, False
+
+    def _fechar_questao_atual():
+        nonlocal enunciado_linhas, alternativas, correta, imagem_bytes, ambiguo
+        if alternativas:
+            questoes.append({
+                "enunciado": "\n".join(enunciado_linhas),
+                "alternativas": alternativas,
+                "correta": correta,
+                "ambiguo": ambiguo or correta is None,
+                "imagem_bytes": imagem_bytes,
+            })
+        enunciado_linhas, alternativas, correta, imagem_bytes, ambiguo = [], {}, None, None, False
+
+    for tipo, item in _iter_blocos_docx(doc):
+        if tipo == "tbl":
+            linhas_tabela = [[c.text.strip() for c in row.cells] for row in item.rows]
+            eh_marcador_questao = len(linhas_tabela) == 1 and any("questão" in (cel or "").lower() for cel in linhas_tabela[0])
+            if eh_marcador_questao:
+                _fechar_questao_atual()
+            else:
+                texto_tabela = _tabela_para_texto_docx(item)
+                if texto_tabela:
+                    enunciado_linhas.append(texto_tabela)
+            continue
+
+        # parágrafo
+        texto = item.text.strip()
+        if padrao_separador.match(texto):
+            _fechar_questao_atual()
+            continue
+
+        m = padrao_alt.match(texto)
+        if m and m.group(1) in ("A", "B", "C", "D"):
+            letra, resto = m.group(1), m.group(2).strip()
+            alternativas[letra] = resto
+            for run in item.runs:
+                cor = run.font.color
+                if cor is not None and cor.type is not None and cor.type.name == "RGB" and cor.rgb == _docx.shared.RGBColor(0xFF, 0, 0):
+                    if correta is not None and correta != letra:
+                        ambiguo = True
+                    correta = letra
+        else:
+            # Rede de segurança: se já tínhamos as 4 alternativas da questão anterior e
+            # chegou um parágrafo de conteúdo novo, a questão anterior acabou — fecha
+            # antes de começar a acumular esse texto na próxima.
+            if texto and len(alternativas) >= 4:
+                _fechar_questao_atual()
+            if texto:
+                enunciado_linhas.append(texto)
+            img = _extrair_imagem_do_paragrafo_docx(doc, item)
+            if img and imagem_bytes is None:
+                imagem_bytes = img
+
+    _fechar_questao_atual()
+    return questoes
+
+
+@app.get("/questoes/importar-docx", response_class=HTMLResponse)
+def form_importar_docx_questoes(request: Request):
+    conn = get_db()
+    disciplinas = conn.execute("SELECT * FROM disciplinas ORDER BY nome").fetchall()
+    conn.close()
+    if not disciplinas:
+        return HTMLResponse(render_page("Importar questões", '<div class="page-header"><h1>📄 Importar Questões de Word</h1></div><div class="empty"><p>Cadastre pelo menos uma disciplina antes.</p></div>', active="questoes"))
+
+    opts_disc = "".join(f'<option value="{d["id"]}">{d["nome"]}</option>' for d in disciplinas)
+    opts_ano = '<option value="">— Não definido —</option>' + "".join(f'<option value="{a}">{a}</option>' for a in ANOS)
+
+    content = f"""
+        <div class="page-header">
+            <h1>📄 Importar Questões de Word</h1>
+            <p class="subtitle">Sobe um arquivo .docx com várias questões de uma vez — o sistema separa cada uma, acha as 4 alternativas e identifica o gabarito automaticamente.</p>
+        </div>
+        <div class="tip">
+            Formato esperado: cada questão separada por uma linha de travessões (<code>---...</code>), com 4 alternativas começando com "A)", "B)", "C)", "D)" (ou "(A)", "(B)"...), e a alternativa correta com o texto em <strong style="color:red;">vermelho</strong>. Depois de subir, você vê uma prévia de tudo antes de confirmar — nada é salvo automaticamente nesse passo.
+        </div>
+        <form action="/questoes/importar-docx" method="post" enctype="multipart/form-data">
+            <label>Disciplina<select name="disciplina_id" required>{opts_disc}</select></label>
+            <label>Ano de escolaridade (aplicado a todas as questões do arquivo)<select name="ano">{opts_ano}</select></label>
+            <label>Habilidades BNCC (opcional, aplicadas a todas as questões do arquivo — separe por vírgula)<input type="text" name="habilidades_codigos" placeholder="Ex: EF06MA01, EF06MA02"></label>
+            <label>Arquivo (.docx)<input type="file" name="arquivo" accept=".docx" required></label>
+            <div class="page-actions">
+                <button type="submit" class="btn btn-primary">Ler arquivo e mostrar prévia</button>
+                <a href="/questoes" class="btn">Cancelar</a>
+            </div>
+        </form>
+    """
+    return HTMLResponse(render_page("Importar questões de Word", content, active="questoes"))
+
+
+@app.post("/questoes/importar-docx", response_class=HTMLResponse)
+async def processar_importar_docx_questoes(
+    request: Request,
+    disciplina_id: int = Form(...),
+    ano: str = Form(""),
+    habilidades_codigos: str = Form(""),
+    arquivo: UploadFile = File(...),
+):
+    try:
+        import docx  # noqa: F401 — só confere que está instalado antes de seguir
+    except ImportError:
+        content = (
+            '<div class="page-header"><h1>Falta uma dependência no servidor</h1></div>'
+            '<div class="tip" style="background:var(--red-bg); border-color:var(--red); color:var(--red);">'
+            'O pacote <code>python-docx</code> não está instalado. Na VM, via SSH, rode:<br>'
+            '<code>cd ~/corretor && source venv/bin/activate && pip install python-docx</code><br>'
+            'Depois reinicie o serviço (<code>sudo systemctl restart corretor</code>) e tente de novo.'
+            '</div>'
+            '<a href="/questoes/importar-docx" class="btn">← Voltar</a>'
+        )
+        return HTMLResponse(render_page("Falta dependência", content, active="questoes"))
+
+    file_bytes = await arquivo.read()
+    try:
+        questoes_parseadas = _parse_docx_questoes(file_bytes)
+    except Exception as e:
+        content = f'<div class="page-header"><h1>Erro ao ler o arquivo</h1></div><div class="tip" style="background:var(--red-bg); border-color:var(--red); color:var(--red);">Não consegui ler esse arquivo: {html.escape(str(e))}. Confira se é um .docx válido.</div><a href="/questoes/importar-docx" class="btn">← Voltar</a>'
+        return HTMLResponse(render_page("Erro", content, active="questoes"))
+
+    if not questoes_parseadas:
+        content = '<div class="page-header"><h1>Nenhuma questão encontrada</h1></div><div class="tip">Não encontrei nenhum bloco de questão nesse arquivo (esperava linhas tracejadas separando cada questão, com alternativas A/B/C/D). Confira o formato do arquivo.</div><a href="/questoes/importar-docx" class="btn">← Voltar</a>'
+        return HTMLResponse(render_page("Nenhuma questão encontrada", content, active="questoes"))
+
+    importacao_id = uuid.uuid4().hex
+    pasta = os.path.join(IMPORT_DOCX_TMP_DIR, importacao_id)
+    os.makedirs(pasta, exist_ok=True)
+
+    dados_salvos = []
+    for i, q in enumerate(questoes_parseadas):
+        entrada = {
+            "enunciado": q["enunciado"],
+            "alternativas": q["alternativas"],
+            "correta": q["correta"],
+            "ambiguo": q["ambiguo"],
+            "tem_imagem": False,
+        }
+        if q["imagem_bytes"]:
+            img_redim = _redimensionar_imagem(q["imagem_bytes"], max_width=1200)
+            with open(os.path.join(pasta, f"img_{i}.jpg"), "wb") as f:
+                f.write(img_redim)
+            entrada["tem_imagem"] = True
+        dados_salvos.append(entrada)
+
+    with open(os.path.join(pasta, "dados.json"), "w", encoding="utf-8") as f:
+        json.dump({
+            "disciplina_id": disciplina_id,
+            "ano": ano.strip() or None,
+            "habilidades_codigos": habilidades_codigos.strip(),
+            "questoes": dados_salvos,
+            "nome_arquivo": arquivo.filename,
+        }, f, ensure_ascii=False)
+
+    return RedirectResponse(f"/questoes/importar-docx/{importacao_id}/preview", status_code=303)
+
+
+@app.get("/questoes/importar-docx/{importacao_id}/preview", response_class=HTMLResponse)
+def preview_importar_docx_questoes(request: Request, importacao_id: str):
+    pasta = os.path.join(IMPORT_DOCX_TMP_DIR, importacao_id)
+    caminho_json = os.path.join(pasta, "dados.json")
+    if not os.path.exists(caminho_json):
+        return HTMLResponse(render_page("Não encontrada", '<div class="empty">Essa importação expirou ou não existe mais. Suba o arquivo de novo.</div><a href="/questoes/importar-docx" class="btn">← Nova importação</a>', active="questoes"))
+    with open(caminho_json, encoding="utf-8") as f:
+        dados = json.load(f)
+
+    conn = get_db()
+    disciplina = conn.execute("SELECT nome FROM disciplinas WHERE id=?", (dados["disciplina_id"],)).fetchone()
+    conn.close()
+
+    linhas = ""
+    for i, q in enumerate(dados["questoes"]):
+        opts_letra = "".join(
+            f'<option value="{l}"{" selected" if q["correta"]==l else ""}>{l}</option>'
+            for l in ("A", "B", "C", "D")
+        )
+        alt_html = ""
+        for letra in ("A", "B", "C", "D"):
+            texto_alt = q["alternativas"].get(letra, "")
+            estilo = "color:var(--green); font-weight:700;" if q["correta"] == letra else ""
+            marca = " ✅" if q["correta"] == letra else ""
+            alt_html += f'<div style="padding:3px 0; {estilo}">{letra}) {html.escape(texto_alt)}{marca}</div>'
+        aviso_ambiguo = (
+            '<div class="tip" style="background:var(--orange-bg); border-color:var(--orange); margin:6px 0; font-size:12px;">'
+            '⚠️ Não consegui identificar o gabarito com certeza nessa questão — confira/corrija no campo abaixo antes de confirmar.</div>'
+        ) if q["ambiguo"] else ""
+        imagem_html = f'<img src="/questoes/importar-docx/{importacao_id}/imagem/{i}" style="max-width:300px; margin:8px 0; display:block; border-radius:6px;">' if q["tem_imagem"] else ""
+        linhas += f"""
+        <div class="card" style="margin-bottom:14px;">
+            <label style="display:flex; align-items:center; gap:8px; font-weight:600;">
+                <input type="checkbox" name="incluir_{i}" checked style="width:auto; margin:0;"> Questão {i+1}
+            </label>
+            <p style="white-space:pre-wrap; margin:8px 0;">{html.escape(q["enunciado"])}</p>
+            {imagem_html}
+            {alt_html}
+            {aviso_ambiguo}
+            <label style="margin-top:8px; max-width:160px;">Gabarito<select name="gabarito_{i}">{opts_letra}</select></label>
+        </div>"""
+
+    content = f"""
+        <div class="page-header">
+            <h1>👀 Prévia da importação</h1>
+            <p class="subtitle">{len(dados['questoes'])} questão(ões) encontradas em "{dados['nome_arquivo']}" · Disciplina: <strong>{disciplina['nome'] if disciplina else '—'}</strong>{f" · Ano: {dados['ano']}" if dados['ano'] else ""}</p>
+        </div>
+        <div class="tip">Desmarque qualquer questão que você não queira importar. Pras questões com aviso ⚠️, confira e corrija o gabarito antes de confirmar. Nada foi salvo ainda.</div>
+        <form action="/questoes/importar-docx/{importacao_id}/confirmar" method="post">
+            {linhas}
+            <div class="page-actions">
+                <button type="submit" class="btn btn-primary">✅ Confirmar e importar</button>
+                <a href="/questoes/importar-docx" class="btn">Cancelar</a>
+            </div>
+        </form>
+    """
+    return HTMLResponse(render_page("Prévia da importação", content, active="questoes"))
+
+
+@app.get("/questoes/importar-docx/{importacao_id}/imagem/{indice}")
+def imagem_preview_importar_docx(importacao_id: str, indice: int):
+    caminho = os.path.join(IMPORT_DOCX_TMP_DIR, importacao_id, f"img_{indice}.jpg")
+    if not os.path.exists(caminho):
+        raise HTTPException(status_code=404)
+    return FileResponse(caminho, media_type="image/jpeg")
+
+
+@app.post("/questoes/importar-docx/{importacao_id}/confirmar", response_class=HTMLResponse)
+async def confirmar_importar_docx_questoes(request: Request, importacao_id: str):
+    pasta = os.path.join(IMPORT_DOCX_TMP_DIR, importacao_id)
+    caminho_json = os.path.join(pasta, "dados.json")
+    if not os.path.exists(caminho_json):
+        return RedirectResponse("/questoes/importar-docx", status_code=303)
+    with open(caminho_json, encoding="utf-8") as f:
+        dados = json.load(f)
+
+    form = await request.form()
+    prof = get_current_professor(request)
+    prof_id = prof["id"] if prof else None
+
+    conn = get_db()
+    habilidade_ids = []
+    for parte in dados["habilidades_codigos"].replace("\n", ",").split(","):
+        codigo = parte.strip().upper()
+        if not codigo:
+            continue
+        existing = conn.execute("SELECT id FROM habilidades_bncc WHERE codigo = ?", (codigo,)).fetchone()
+        hid = existing["id"] if existing else conn.execute("INSERT INTO habilidades_bncc (codigo) VALUES (?)", (codigo,)).lastrowid
+        habilidade_ids.append(hid)
+
+    criadas = 0
+    for i, q in enumerate(dados["questoes"]):
+        if not form.get(f"incluir_{i}"):
+            continue
+        gabarito = (form.get(f"gabarito_{i}") or q["correta"] or "A").strip().upper()
+        cursor = conn.execute(
+            "INSERT INTO questoes (disciplina_id, enunciado, ano, criada_por_professor_id, tipo) VALUES (?, ?, ?, ?, 'multipla_escolha')",
+            (dados["disciplina_id"], _sanitizar_html_enunciado(q["enunciado"]), dados["ano"], prof_id)
+        )
+        questao_id = cursor.lastrowid
+        for letra in ("A", "B", "C", "D"):
+            texto_alt = q["alternativas"].get(letra, "")
+            conn.execute(
+                "INSERT INTO alternativas (questao_id, letra, texto, correta) VALUES (?, ?, ?, ?)",
+                (questao_id, letra, _sanitizar_html_enunciado(texto_alt), 1 if letra == gabarito else 0)
+            )
+        for hid in habilidade_ids:
+            try:
+                conn.execute("INSERT INTO questao_habilidades (questao_id, habilidade_id) VALUES (?, ?)", (questao_id, hid))
+            except sqlite3.IntegrityError:
+                pass
+        if q["tem_imagem"]:
+            origem_img = os.path.join(pasta, f"img_{i}.jpg")
+            if os.path.exists(origem_img):
+                unique_name = f"{uuid.uuid4().hex}.jpg"
+                destino = os.path.join(UPLOAD_DIR, unique_name)
+                shutil.copy(origem_img, destino)
+                conn.execute(
+                    "INSERT INTO imagens (questao_id, caminho, ordem) VALUES (?, ?, 0)",
+                    (questao_id, f"static/imagens/{unique_name}")
+                )
+        criadas += 1
+
+    conn.commit()
+    conn.close()
+    shutil.rmtree(pasta, ignore_errors=True)
+
+    content = f"""
+        <div class="page-header"><h1>✅ Importação concluída</h1></div>
+        <div class="tip" style="background:var(--green-bg); border-color:var(--green);">{criadas} questão(ões) criada(s) com sucesso no banco de questões.</div>
+        <div class="page-actions">
+            <a href="/questoes" class="btn btn-primary">Ver banco de questões</a>
+            <a href="/questoes/importar-docx" class="btn">Importar outro arquivo</a>
+        </div>
+    """
+    return HTMLResponse(render_page("Importação concluída", content, active="questoes"))
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# QUESTÕES COM TEXTO COMPARTILHADO — telas (13/10/2026)
+# ═══════════════════════════════════════════════════════════════════════════
+TC_MAX_QUESTOES = 10   # máximo de questões digitadas de uma vez no formulário
+TC_VISIVEIS_INICIO = 3  # quantas aparecem abertas; as outras são reveladas pelo botão "+"
+
+
+def _pode_editar_texto_compartilhado(prof, t) -> bool:
+    if not prof:
+        return False
+    if prof.get("is_admin"):
+        return True
+    return t["criado_por_professor_id"] is not None and prof["id"] == t["criado_por_professor_id"]
+
+
+def _tc_erro(msg: str, voltar: str = "/questoes/conjunto/nova"):
+    return HTMLResponse(render_page(
+        "Não foi possível salvar",
+        '<div class="page-header"><h1>⚠️ Não foi possível salvar</h1></div>'
+        f'<div style="background:var(--red-bg);color:var(--red);border:1px solid var(--red);padding:16px;border-radius:6px;">{msg}</div>'
+        f'<div class="page-actions" style="margin-top:14px;"><a href="javascript:history.back()" class="btn btn-primary">← Voltar e corrigir</a>'
+        f'<a href="{voltar}" class="btn">Recomeçar</a></div>',
+        active="questoes"
+    ), status_code=400)
+
+
+@app.get("/questoes/conjunto/nova", response_class=HTMLResponse)
+def form_conjunto_texto(request: Request, texto_id: Optional[int] = None):
+    """Um texto-base + várias questões de uma vez. Com ?texto_id=N, acrescenta mais
+    questões a um texto que já existe."""
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    conn = get_db()
+    disciplinas = conn.execute("SELECT * FROM disciplinas WHERE nome NOT LIKE '%|%' ORDER BY nome").fetchall()
+    if not disciplinas:
+        disciplinas = conn.execute("SELECT * FROM disciplinas ORDER BY nome").fetchall()
+    texto = None
+    if texto_id:
+        texto = conn.execute("SELECT * FROM textos_compartilhados WHERE id = ?", (texto_id,)).fetchone()
+        if not texto:
+            conn.close()
+            return RedirectResponse("/questoes", status_code=303)
+        if not _pode_editar_texto_compartilhado(prof, texto):
+            conn.close()
+            return _tc_erro("Só o autor do texto ou o administrador podem acrescentar questões a ele.", f"/textos-compartilhados/{texto_id}")
+    conn.close()
+
+    sel_disc = texto["disciplina_id"] if texto else None
+    sel_ano = texto["ano"] if texto else None
+    disc_opts = "".join(f'<option value="{d["id"]}"{" selected" if d["id"] == sel_disc else ""}>{d["nome"]}</option>' for d in disciplinas)
+    ano_opts = '<option value="">— Não definido —</option>' + "".join(
+        f'<option value="{a}"{" selected" if a == sel_ano else ""}>{a}</option>' for a in ANOS)
+
+    if texto:
+        bloco_texto = (
+            f'<input type="hidden" name="texto_id" value="{texto["id"]}">'
+            f'<div style="margin-bottom:6px;font-weight:600;">Texto-base (já cadastrado — será usado também nas novas questões)</div>'
+            + _bloco_html_texto_compartilhado(texto, "Texto-base")
+        )
+        disc_ano_html = f'<input type="hidden" name="disciplina_id" value="{sel_disc or ""}"><input type="hidden" name="ano" value="{sel_ano or ""}">'
+        if not sel_disc:
+            disc_ano_html = (f'<div style="display:grid;grid-template-columns:2fr 1fr;gap:12px;">'
+                             f'<label>Disciplina<select name="disciplina_id" required>{disc_opts}</select></label>'
+                             f'<label>Ano de escolaridade<select name="ano">{ano_opts}</select></label></div>')
+    else:
+        bloco_texto = f"""
+        <h3 style="margin:18px 0 8px;">1. Texto-base</h3>
+        <label>Título do texto <span style="font-weight:400;color:var(--text-muted);">(opcional)</span>
+            <input type="text" name="titulo" placeholder="Ex.: Cidades inteligentes">
+        </label>
+        <label>Texto <span style="font-weight:400;color:var(--red);font-size:12px;">* obrigatório (ou envie uma imagem)</span>
+            <textarea name="conteudo" rows="9" placeholder="Cole ou digite o texto. Uma linha em branco separa os parágrafos. Fórmulas: use $...$"></textarea>
+        </label>
+        <label>Fonte do texto <span style="font-weight:400;color:var(--text-muted);">(opcional)</span>
+            <input type="text" name="fonte" placeholder="Ex.: Autor, obra, site, data">
+        </label>
+        <div style="display:grid;grid-template-columns:2fr 1fr 1fr;gap:12px;">
+            <label>Imagem do texto <span style="font-weight:400;color:var(--text-muted);">(opcional — tabela, gráfico, mapa...)</span>
+                <input type="file" name="imagem" accept="image/*">
+            </label>
+            <label>Legenda<input type="text" name="imagem_legenda"></label>
+            <label>Fonte da imagem<input type="text" name="imagem_fonte"></label>
+        </div>
+        """
+        disc_ano_html = f"""
+        <div style="display:grid;grid-template-columns:2fr 1fr;gap:12px;">
+            <label>Disciplina<select name="disciplina_id" required>{disc_opts}</select></label>
+            <label>Ano de escolaridade<select name="ano">{ano_opts}</select></label>
+        </div>"""
+
+    blocos_q = ""
+    for i in range(1, TC_MAX_QUESTOES + 1):
+        oculto = "" if i <= TC_VISIVEIS_INICIO else ' style="display:none;"'
+        req = " required" if i == 1 else ""
+        radios = "".join(
+            f'<label style="display:inline-flex;align-items:center;gap:4px;margin:0 12px 0 0;font-weight:400;">'
+            f'<input type="radio" name="q{i}_correta" value="{L}"{req} style="width:auto;margin:0;"> {L}</label>'
+            for L in "ABCD")
+        alts = "".join(
+            f'<label style="margin:0;">Alternativa {L}<input type="text" name="q{i}_{L.lower()}"{req}></label>'
+            for L in "ABCD")
+        blocos_q += f"""
+        <div class="tc-q" id="tc-q-{i}"{oculto}>
+            <div style="border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:12px;background:var(--card);">
+                <div style="font-weight:700;margin-bottom:8px;">Questão {i}</div>
+                <label>Enunciado<textarea name="q{i}_enunciado" rows="3" placeholder="O que se pergunta sobre o texto..."{req}></textarea></label>
+                <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px;">{alts}</div>
+                <div style="margin-top:8px;font-size:13px;"><strong>Alternativa correta:</strong>&nbsp; {radios}</div>
+            </div>
+        </div>"""
+
+    n_ini = TC_VISIVEIS_INICIO
+    n_max = TC_MAX_QUESTOES
+    titulo_pg = "Mais questões para um texto existente" if texto else "Novas questões com texto compartilhado"
+    content = f"""
+        <div class="page-header">
+            <h1>📖 {titulo_pg}</h1>
+            <p class="subtitle">Um único texto-base para várias questões de múltipla escolha. Na prova, o texto aparece uma só vez.</p>
+        </div>
+        <form action="/questoes/conjunto/criar" method="post" enctype="multipart/form-data">
+            {disc_ano_html}
+            <label>Habilidades BNCC <span style="font-weight:400;color:var(--red);font-size:12px;">* obrigatório</span>
+                <input type="text" name="habilidades_codigos" placeholder="Códigos separados por vírgula. Ex.: EF09LP05, EF09LP06" required>
+                <small style="color:var(--text-muted);">Valem para todas as questões abaixo (depois você pode ajustar cada uma). <a href="/habilidades" target="_blank">Consultar lista</a></small>
+            </label>
+            {bloco_texto}
+            <h3 style="margin:22px 0 8px;">{"Novas questões" if texto else "2. Questões sobre o texto"}</h3>
+            {blocos_q}
+            <button type="button" class="btn" id="tc-mais" style="margin-bottom:16px;">➕ Adicionar outra questão</button>
+            <div class="page-actions">
+                <button type="submit" class="btn btn-primary">💾 Salvar texto e questões</button>
+                <a href="/questoes" class="btn">Cancelar</a>
+            </div>
+        </form>
+        <script>
+        (function() {{
+            var visiveis = {n_ini}, max = {n_max};
+            var btn = document.getElementById('tc-mais');
+            btn.addEventListener('click', function() {{
+                if (visiveis >= max) return;
+                visiveis++;
+                document.getElementById('tc-q-' + visiveis).style.display = 'block';
+                if (visiveis >= max) btn.style.display = 'none';
+            }});
+        }})();
+        </script>
+    """
+    return render_page("Questões com texto compartilhado", content, active="questoes")
+
+
+@app.post("/questoes/conjunto/criar")
+async def criar_conjunto_texto(request: Request):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    form = await request.form()
+
+    def campo(nome):
+        v = form.get(nome, "")
+        return v.strip() if isinstance(v, str) else ""
+
+    try:
+        disciplina_id = int(campo("disciplina_id"))
+    except ValueError:
+        return _tc_erro("Escolha a disciplina.")
+    ano = campo("ano") or None
+    habs = [h.strip().upper() for h in campo("habilidades_codigos").replace("\n", ",").split(",") if h.strip()]
+    if not habs:
+        return _tc_erro("Informe pelo menos uma habilidade BNCC.")
+
+    # valida as questões ANTES de gravar qualquer coisa
+    questoes = []
+    for i in range(1, TC_MAX_QUESTOES + 1):
+        enun = campo(f"q{i}_enunciado")
+        alts = {L: campo(f"q{i}_{L.lower()}") for L in "ABCD"}
+        correta = campo(f"q{i}_correta").upper()
+        if not enun and not any(alts.values()):
+            continue
+        if not enun:
+            return _tc_erro(f"A questão {i} tem alternativas, mas está sem enunciado.")
+        faltam = [L for L, t in alts.items() if not t]
+        if faltam:
+            return _tc_erro(f"A questão {i} está sem texto na(s) alternativa(s): {', '.join(faltam)}.")
+        if correta not in alts:
+            return _tc_erro(f"Marque a alternativa correta da questão {i}.")
+        questoes.append((enun, alts, correta))
+    if not questoes:
+        return _tc_erro("Cadastre pelo menos uma questão.")
+
+    conn = get_db()
+    texto_id_existente = campo("texto_id")
+    if texto_id_existente.isdigit():
+        texto = conn.execute("SELECT * FROM textos_compartilhados WHERE id = ?", (int(texto_id_existente),)).fetchone()
+        if not texto or not _pode_editar_texto_compartilhado(prof, texto):
+            conn.close()
+            return _tc_erro("Texto não encontrado ou sem permissão para acrescentar questões.", "/questoes")
+        tid = texto["id"]
+    else:
+        conteudo = _texto_simples_para_html(campo("conteudo"))
+        img = form.get("imagem")
+        tem_img = bool(img) and hasattr(img, "filename") and bool(img.filename)
+        if not conteudo and not tem_img:
+            conn.close()
+            return _tc_erro("Digite o texto-base ou envie uma imagem para ele.")
+        img_caminho = None
+        if tem_img:
+            dados = _redimensionar_imagem(await img.read(), max_width=1200)
+            nome = f"{uuid.uuid4().hex}.jpg"
+            with open(os.path.join(UPLOAD_DIR, nome), "wb") as f:
+                f.write(dados)
+            img_caminho = f"static/imagens/{nome}"
+        cur = conn.execute(
+            """INSERT INTO textos_compartilhados
+               (titulo, conteudo, fonte, imagem_caminho, imagem_legenda, imagem_fonte, disciplina_id, ano, criado_por_professor_id)
+               VALUES (?,?,?,?,?,?,?,?,?)""",
+            (campo("titulo") or None, conteudo or "", campo("fonte") or None, img_caminho,
+             campo("imagem_legenda") or None, campo("imagem_fonte") or None, disciplina_id, ano, prof["id"]))
+        tid = cur.lastrowid
+
+    ids_novos = []
+    for enun, alts, correta in questoes:
+        cur = conn.execute(
+            "INSERT INTO questoes (disciplina_id, enunciado, ano, criada_por_professor_id, tipo, texto_compartilhado_id) VALUES (?,?,?,?,?,?)",
+            (disciplina_id, _texto_simples_para_html(enun), ano, prof["id"], "multipla_escolha", tid))
+        qid = cur.lastrowid
+        ids_novos.append(qid)
+        for L in "ABCD":
+            conn.execute("INSERT INTO alternativas (questao_id, letra, texto, correta) VALUES (?,?,?,?)",
+                         (qid, L, _sanitizar_html_enunciado(alts[L]), 1 if L == correta else 0))
+        for codigo in habs:
+            ex = conn.execute("SELECT id FROM habilidades_bncc WHERE codigo = ?", (codigo,)).fetchone()
+            hid = ex["id"] if ex else conn.execute("INSERT INTO habilidades_bncc (codigo) VALUES (?)", (codigo,)).lastrowid
+            try:
+                conn.execute("INSERT INTO questao_habilidades (questao_id, habilidade_id) VALUES (?,?)", (qid, hid))
+            except sqlite3.IntegrityError:
+                pass
+    conn.commit()
+    conn.close()
+    return RedirectResponse(f"/textos-compartilhados/{tid}?novo={len(ids_novos)}", status_code=303)
+
+
+@app.get("/textos-compartilhados/{tid}", response_class=HTMLResponse)
+def ver_texto_compartilhado(tid: int, request: Request, novo: Optional[int] = None):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    conn = get_db()
+    t = conn.execute("SELECT * FROM textos_compartilhados WHERE id = ?", (tid,)).fetchone()
+    if not t:
+        conn.close()
+        return RedirectResponse("/questoes", status_code=303)
+    questoes = conn.execute("""
+        SELECT q.id, q.enunciado, d.nome AS disc FROM questoes q JOIN disciplinas d ON d.id = q.disciplina_id
+        WHERE q.texto_compartilhado_id = ? ORDER BY q.id
+    """, (tid,)).fetchall()
+    provas = conn.execute(
+        "SELECT id, titulo FROM provas WHERE criada_por_professor_id = ? ORDER BY id DESC LIMIT 15", (prof["id"],)
+    ).fetchall()
+    conn.close()
+    pode = _pode_editar_texto_compartilhado(prof, t)
+
+    aviso = (f'<div style="background:var(--green-bg);border:1px solid var(--green);color:var(--green);padding:10px 14px;border-radius:8px;margin-bottom:14px;font-weight:600;">'
+             f'✅ Salvo! {novo} questão(ões) vinculada(s) a este texto.</div>') if novo else ""
+    linhas = ""
+    for k, q in enumerate(questoes, start=1):
+        acoes = f'<a href="/questoes/{q["id"]}/editar" class="btn" style="padding:3px 10px;font-size:12px;">Editar</a>' if pode else ""
+        linhas += (f'<div style="display:flex;gap:10px;align-items:center;padding:8px 10px;border:1px solid var(--border);border-radius:6px;margin-bottom:6px;background:var(--card);">'
+                   f'<strong style="color:var(--accent);min-width:22px;">{k}.</strong>'
+                   f'<span style="flex:1;font-size:13px;">{_preview_enunciado(q["enunciado"], max_chars=130)}</span>{acoes}</div>')
+    if not linhas:
+        linhas = '<div class="empty">Nenhuma questão usa este texto.</div>'
+
+    opts = "".join(f'<option value="{p["id"]}">{p["titulo"]}</option>' for p in provas)
+    add_prova = (
+        f'<form method="post" action="/textos-compartilhados/{tid}/adicionar-a-prova" style="margin:0;">'
+        f'<div style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;">'
+        f'<label style="margin:0;flex:1;min-width:200px;">Adicionar TODAS as questões a uma atividade'
+        f'<select name="prova_id" required><option value="">— selecione —</option>{opts}</select></label>'
+        f'<button type="submit" class="btn btn-primary" style="margin:0;">Adicionar →</button></div></form>'
+    ) if provas and questoes else '<p style="font-size:13px;color:var(--text-muted);margin:0;">Você ainda não tem atividades. <a href="/provas/nova">Criar uma →</a></p>'
+
+    botoes = ""
+    if pode:
+        botoes = (f'<a href="/textos-compartilhados/{tid}/editar" class="btn">✏️ Editar texto</a> '
+                  f'<a href="/questoes/conjunto/nova?texto_id={tid}" class="btn">➕ Mais questões neste texto</a> ')
+    content = f"""
+        {aviso}
+        <div class="page-header"><h1>📖 Texto compartilhado</h1>
+            <p class="subtitle">{len(questoes)} questão(ões) usam este texto.</p>
+            <div class="page-actions">{botoes}<a href="/questoes" class="btn">← Banco de questões</a></div></div>
+        {_bloco_html_texto_compartilhado(t, "Texto-base")}
+        <h3 style="margin:18px 0 8px;">Questões deste texto</h3>
+        {linhas}
+        <div style="background:var(--bg-subtle);border:1px solid var(--border);border-radius:10px;padding:16px;margin-top:16px;">{add_prova}</div>
+        <p style="font-size:12px;color:var(--text-muted);margin-top:10px;">Na prova impressa e no simulado, o texto aparece uma única vez, antes da primeira questão do conjunto, com a indicação das questões a que se refere.</p>
+    """
+    return render_page("Texto compartilhado", content, active="questoes", head_extra=MATHJAX)
+
+
+def _prova_add_questoes(conn, prova_id, qids):
+    """Acrescenta questões a uma prova sem repetir. Questões de um mesmo texto compartilhado
+    ficam juntas (entram logo depois das que já estão na prova). Devolve (novas, ja_estavam)."""
+    atuais = [r["questao_id"] for r in conn.execute(
+        "SELECT questao_id FROM prova_questoes WHERE prova_id = ? ORDER BY ordem, id", (prova_id,)).fetchall()]
+    todos = list(dict.fromkeys(atuais + list(qids)))
+    ph = ",".join("?" * len(todos)) if todos else "NULL"
+    tc = {r["id"]: r["tid"] for r in conn.execute(
+        f"SELECT id, texto_compartilhado_id AS tid FROM questoes WHERE id IN ({ph})", todos).fetchall()}
+    ordem, novas, ja = list(atuais), [], 0
+    for q in qids:
+        if q in ordem:
+            ja += 1
+            continue
+        t = tc.get(q)
+        pos = len(ordem)
+        if t:
+            idx = [i for i, x in enumerate(ordem) if tc.get(x) == t]
+            if idx:
+                pos = idx[-1] + 1
+        ordem.insert(pos, q)
+        novas.append(q)
+    if novas:
+        for q in novas:
+            conn.execute("INSERT INTO prova_questoes (prova_id, questao_id, ordem) VALUES (?,?,?)", (prova_id, q, 9999))
+        for i, q in enumerate(ordem):
+            conn.execute("UPDATE prova_questoes SET ordem = ? WHERE prova_id = ? AND questao_id = ?", (i, prova_id, q))
+        conn.commit()
+    return novas, ja
+
+
+def _prova_pode_receber_questoes(conn, prof, prova_id):
+    """(ok, mensagem, prova). Dono da prova (ou gestão/admin) pode mexer, desde que ela não esteja
+    enviada/aprovada pela gestão nem já aplicada a turmas (isso mudaria resultados já lançados)."""
+    prova = conn.execute("SELECT * FROM provas WHERE id = ?", (prova_id,)).fetchone()
+    if not prova:
+        return False, "Prova não encontrada.", None
+    gestao = bool(prof.get("is_admin") or prof.get("is_gestor"))
+    if not gestao and prova["criada_por_professor_id"] != prof["id"]:
+        return False, "Esta prova é de outro professor.", prova
+    status = (prova["status_revisao"] if "status_revisao" in prova.keys() else None) or "rascunho"
+    if not gestao and status in ("submetida", "aprovada"):
+        return False, f"A prova está {'aguardando revisão' if status == 'submetida' else 'aprovada'} e não pode mais receber questões.", prova
+    n_apl = conn.execute("SELECT COUNT(*) AS c FROM aplicacoes WHERE prova_id = ?", (prova_id,)).fetchone()["c"]
+    if not gestao and n_apl:
+        return False, "Esta prova já foi aplicada a turmas; não dá para mudar as questões.", prova
+    return True, "", prova
+
+
+@app.post("/textos-compartilhados/{tid}/adicionar-a-prova")
+def adicionar_conjunto_a_prova(tid: int, request: Request, prova_id: int = Form(...)):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    conn = get_db()
+    ok, msg, _prova = _prova_pode_receber_questoes(conn, prof, prova_id)
+    if not ok:
+        conn.close()
+        return _tc_erro(msg, f"/textos-compartilhados/{tid}")
+    qids = [r["id"] for r in conn.execute("SELECT id, disciplina_id FROM questoes WHERE texto_compartilhado_id = ? ORDER BY id", (tid,)).fetchall()
+            if _prof_pode_disciplina(conn, prof, r["disciplina_id"])]
+    _prova_add_questoes(conn, prova_id, qids)
+    conn.close()
+    return RedirectResponse(f"/provas/{prova_id}", status_code=303)
+
+
+@app.post("/provas/{prova_id}/adicionar-questao")
+def adicionar_questao_a_prova_json(prova_id: int, request: Request, questao_id: int = Form(...), conjunto: str = Form("0")):
+    """Botão '➕ Adicionar à prova' do Banco de questões (responde JSON, sem recarregar a página).
+    conjunto=1 -> adiciona todas as questões do mesmo texto compartilhado."""
+    prof = get_current_professor(request)
+    if not prof:
+        return JSONResponse({"ok": False, "msg": "Faça login novamente."}, status_code=401)
+    conn = get_db()
+    ok, msg, prova = _prova_pode_receber_questoes(conn, prof, prova_id)
+    if not ok:
+        conn.close()
+        return JSONResponse({"ok": False, "msg": msg})
+    q = conn.execute("SELECT id, disciplina_id, texto_compartilhado_id AS tid FROM questoes WHERE id = ?", (questao_id,)).fetchone()
+    if not q:
+        conn.close()
+        return JSONResponse({"ok": False, "msg": "Essa questão não existe mais."})
+    if conjunto == "1" and q["tid"]:
+        cand = conn.execute("SELECT id, disciplina_id FROM questoes WHERE texto_compartilhado_id = ? ORDER BY id", (q["tid"],)).fetchall()
+    else:
+        cand = [q]
+    permitidas = [c["id"] for c in cand if _prof_pode_disciplina(conn, prof, c["disciplina_id"])]
+    if not permitidas:
+        conn.close()
+        return JSONResponse({"ok": False, "msg": "Essa questão é de uma disciplina que não está no seu cadastro."})
+    novas, ja = _prova_add_questoes(conn, prova_id, permitidas)
+    total = conn.execute("SELECT COUNT(*) AS c FROM prova_questoes WHERE prova_id = ?", (prova_id,)).fetchone()["c"]
+    conn.close()
+    if novas:
+        texto = f"{len(novas)} questão(ões) adicionada(s)" + (f" ({ja} já estava(m) na prova)" if ja else "")
+    else:
+        texto = "Essa questão já estava na prova."
+    return JSONResponse({"ok": True, "msg": f"{texto} · a prova agora tem {total} questão(ões).", "total": total, "novas": len(novas)})
+
+
+@app.get("/textos-compartilhados/{tid}/editar", response_class=HTMLResponse)
+def form_editar_texto_compartilhado(tid: int, request: Request):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    conn = get_db()
+    t = conn.execute("SELECT * FROM textos_compartilhados WHERE id = ?", (tid,)).fetchone()
+    n = conn.execute("SELECT COUNT(*) AS c FROM questoes WHERE texto_compartilhado_id = ?", (tid,)).fetchone()["c"]
+    conn.close()
+    if not t:
+        return RedirectResponse("/questoes", status_code=303)
+    if not _pode_editar_texto_compartilhado(prof, t):
+        return _tc_erro("Só o autor do texto ou o administrador podem editá-lo.", f"/textos-compartilhados/{tid}")
+    import re as _re, html as _h
+    # volta o HTML simples para texto com linhas em branco entre parágrafos
+    bruto = t["conteudo"] or ""
+    edit_txt = bruto.replace("</p><p>", "\n\n")
+    edit_txt = _re.sub(r"<br\s*/?>", "\n", edit_txt)
+    edit_txt = _re.sub(r"</?p>", "", edit_txt)
+    if "<" not in edit_txt:
+        edit_txt = _h.unescape(edit_txt)
+    img_atual = ""
+    if t["imagem_caminho"]:
+        img_atual = (f'<div style="margin:6px 0;"><img src="/{t["imagem_caminho"]}" style="max-width:240px;border:1px solid var(--border);border-radius:6px;"><br>'
+                     f'<label style="font-weight:400;"><input type="checkbox" name="remover_imagem" value="1" style="width:auto;"> remover esta imagem</label></div>')
+    esc = lambda v: _h.escape(v or "", quote=True)
+    content = f"""
+        <div class="page-header"><h1>✏️ Editar texto compartilhado</h1>
+            <p class="subtitle">A alteração vale para as {n} questão(ões) que usam este texto.</p></div>
+        <form action="/textos-compartilhados/{tid}/editar" method="post" enctype="multipart/form-data">
+            <label>Título<input type="text" name="titulo" value="{esc(t['titulo'])}"></label>
+            <label>Texto<textarea name="conteudo" rows="12">{_h.escape(edit_txt)}</textarea></label>
+            <label>Fonte do texto<input type="text" name="fonte" value="{esc(t['fonte'])}"></label>
+            <div style="display:grid;grid-template-columns:2fr 1fr 1fr;gap:12px;">
+                <label>Imagem {("(enviar outra substitui a atual)" if t["imagem_caminho"] else "")}<input type="file" name="imagem" accept="image/*"></label>
+                <label>Legenda<input type="text" name="imagem_legenda" value="{esc(t['imagem_legenda'])}"></label>
+                <label>Fonte da imagem<input type="text" name="imagem_fonte" value="{esc(t['imagem_fonte'])}"></label>
+            </div>
+            {img_atual}
+            <div class="page-actions"><button type="submit" class="btn btn-primary">💾 Salvar</button>
+                <a href="/textos-compartilhados/{tid}" class="btn">Cancelar</a></div>
+        </form>
+    """
+    return render_page("Editar texto compartilhado", content, active="questoes")
+
+
+@app.post("/textos-compartilhados/{tid}/editar")
+async def salvar_texto_compartilhado(tid: int, request: Request):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    conn = get_db()
+    t = conn.execute("SELECT * FROM textos_compartilhados WHERE id = ?", (tid,)).fetchone()
+    if not t:
+        conn.close()
+        return RedirectResponse("/questoes", status_code=303)
+    if not _pode_editar_texto_compartilhado(prof, t):
+        conn.close()
+        return _tc_erro("Só o autor do texto ou o administrador podem editá-lo.", f"/textos-compartilhados/{tid}")
+    form = await request.form()
+    g = lambda k: (form.get(k) if isinstance(form.get(k), str) else "").strip()
+    conteudo = _texto_simples_para_html(g("conteudo"))
+    img = form.get("imagem")
+    tem_img = bool(img) and hasattr(img, "filename") and bool(img.filename)
+    caminho = t["imagem_caminho"]
+    if g("remover_imagem") == "1" or tem_img:
+        if caminho:
+            try:
+                if os.path.exists(caminho):
+                    os.remove(caminho)
+            except Exception:
+                pass
+        caminho = None
+    if tem_img:
+        dados = _redimensionar_imagem(await img.read(), max_width=1200)
+        nome = f"{uuid.uuid4().hex}.jpg"
+        with open(os.path.join(UPLOAD_DIR, nome), "wb") as f:
+            f.write(dados)
+        caminho = f"static/imagens/{nome}"
+    if not conteudo and not caminho:
+        conn.close()
+        return _tc_erro("O texto não pode ficar vazio sem uma imagem.", f"/textos-compartilhados/{tid}/editar")
+    conn.execute(
+        """UPDATE textos_compartilhados SET titulo=?, conteudo=?, fonte=?, imagem_caminho=?, imagem_legenda=?, imagem_fonte=? WHERE id=?""",
+        (g("titulo") or None, conteudo, g("fonte") or None, caminho, g("imagem_legenda") or None, g("imagem_fonte") or None, tid))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(f"/textos-compartilhados/{tid}", status_code=303)
+
+
+@app.post("/questoes/criar")
+async def criar_questao(
+    request: Request,
+    disciplina_id: int = Form(...), enunciado: str = Form(...),
+    tipo: str = Form("multipla_escolha"),
+    alt_a: str = Form(""), alt_b: str = Form(""), alt_c: str = Form(""), alt_d: str = Form(""),
+    correta: str = Form(""), habilidades_codigos: str = Form(""),
+    ano: str = Form(""),
+    texto1_conteudo: str = Form(""), texto1_fonte: str = Form(""),
+    texto2_conteudo: str = Form(""), texto2_fonte: str = Form(""),
+    imagem1: Optional[UploadFile] = File(None), imagem1_legenda: str = Form(""), imagem1_fonte: str = Form(""),
+    imagem2: Optional[UploadFile] = File(None), imagem2_legenda: str = Form(""), imagem2_fonte: str = Form(""),
+):
+    if tipo not in TIPOS_QUESTAO:
+        tipo = "multipla_escolha"
+    # Form recebe dinamicamente os campos de V/F e Associação; pega tudo via request
+    form_extra = await request.form()
+    prof = get_current_professor(request)
+    prof_id = prof["id"] if prof else None
+    conn = get_db()
+    cursor = conn.execute(
+        "INSERT INTO questoes (disciplina_id, enunciado, ano, criada_por_professor_id, tipo) VALUES (?, ?, ?, ?, ?)",
+        (disciplina_id, _sanitizar_html_enunciado(enunciado), ano.strip() or None, prof_id, tipo)
+    )
+    questao_id = cursor.lastrowid
+
+    for ordem, (conteudo, fonte) in enumerate([(texto1_conteudo, texto1_fonte), (texto2_conteudo, texto2_fonte)]):
+        conteudo_sanit = _sanitizar_html_enunciado(conteudo)
+        if conteudo_sanit:
+            conn.execute("INSERT INTO textos_apoio (questao_id, conteudo, fonte, ordem) VALUES (?, ?, ?, ?)", (questao_id, conteudo_sanit, fonte.strip() or None, ordem))
+
+    for ordem, (img, legenda, fonte) in enumerate([(imagem1, imagem1_legenda, imagem1_fonte), (imagem2, imagem2_legenda, imagem2_fonte)]):
+        if img and img.filename:
+            content_bytes = await img.read()
+            content_bytes = _redimensionar_imagem(content_bytes, max_width=1200)
+            unique_name = f"{uuid.uuid4().hex}.jpg"
+            file_path = os.path.join(UPLOAD_DIR, unique_name)
+            with open(file_path, "wb") as f:
+                f.write(content_bytes)
+            conn.execute("INSERT INTO imagens (questao_id, caminho, legenda, fonte, ordem) VALUES (?, ?, ?, ?, ?)", (questao_id, f"static/imagens/{unique_name}", legenda.strip() or None, fonte.strip() or None, ordem))
+
+    # Conteúdo específico do tipo
+    if tipo == "multipla_escolha":
+        for letra, texto in [("A", alt_a), ("B", alt_b), ("C", alt_c), ("D", alt_d)]:
+            conn.execute("INSERT INTO alternativas (questao_id, letra, texto, correta) VALUES (?, ?, ?, ?)", (questao_id, letra, _sanitizar_html_enunciado(texto), 1 if letra == correta else 0))
+    elif tipo == "vf":
+        ordem_real = 0
+        for i in range(VF_MAX_AFIRMACOES):
+            texto_afirm = _sanitizar_html_enunciado(str(form_extra.get(f"vf_afirm_{i}_texto", "")))
+            gabarito = str(form_extra.get(f"vf_afirm_{i}_gabarito", "")).strip().upper()
+            if texto_afirm and gabarito in ("V", "F"):
+                conn.execute("INSERT INTO vf_afirmacoes (questao_id, ordem, texto, gabarito) VALUES (?, ?, ?, ?)",
+                             (questao_id, ordem_real, texto_afirm, gabarito))
+                ordem_real += 1
+    elif tipo == "associacao":
+        # Coluna A (com gabarito)
+        ordem_real = 0
+        for i in range(ASSOC_MAX_PARES):
+            texto_a = _sanitizar_html_enunciado(str(form_extra.get(f"assoc_a_{i}_texto", "")))
+            gabarito = str(form_extra.get(f"assoc_a_{i}_gabarito", "")).strip().lower()
+            if texto_a and gabarito:
+                conn.execute("INSERT INTO assoc_itens_a (questao_id, ordem, texto, gabarito_letra) VALUES (?, ?, ?, ?)",
+                             (questao_id, ordem_real, texto_a, gabarito))
+                ordem_real += 1
+        # Coluna B (opções)
+        for j in range(ASSOC_MAX_PARES):
+            letra_b = chr(97+j)
+            texto_b = _sanitizar_html_enunciado(str(form_extra.get(f"assoc_b_{letra_b}_texto", "")))
+            if texto_b:
+                conn.execute("INSERT INTO assoc_itens_b (questao_id, letra, texto) VALUES (?, ?, ?)",
+                             (questao_id, letra_b, texto_b))
+
+    for parte in habilidades_codigos.replace("\n", ",").split(","):
+        codigo = parte.strip().upper()
+        if not codigo: continue
+        existing = conn.execute("SELECT id FROM habilidades_bncc WHERE codigo = ?", (codigo,)).fetchone()
+        habilidade_id = existing["id"] if existing else conn.execute("INSERT INTO habilidades_bncc (codigo) VALUES (?)", (codigo,)).lastrowid
+        try:
+            conn.execute("INSERT INTO questao_habilidades (questao_id, habilidade_id) VALUES (?, ?)", (questao_id, habilidade_id))
+        except sqlite3.IntegrityError:
+            pass
+
+    conn.commit()
+    conn.close()
+
+    # Buscar provas do professor para o atalho "Adicionar a uma atividade"
+    conn2 = get_db()
+    provas_recentes = conn2.execute(
+        "SELECT id, titulo FROM provas WHERE criada_por_professor_id = ? ORDER BY id DESC LIMIT 8",
+        (prof["id"],)
+    ).fetchall()
+    conn2.close()
+
+    opts_provas = "".join(
+        f'<option value="{p["id"]}">{p["titulo"]}</option>'
+        for p in provas_recentes
+    )
+    form_adicionar = f"""
+        <form method="post" action="/questoes/{questao_id}/adicionar-a-prova" style="margin:0;">
+            <div style="display:flex; gap:8px; align-items:flex-end; flex-wrap:wrap;">
+                <label style="margin:0; flex:1; min-width:180px;">
+                    Escolha a atividade
+                    <select name="prova_id" required>
+                        <option value="">— selecione —</option>
+                        {opts_provas}
+                    </select>
+                </label>
+                <button type="submit" class="btn btn-primary" style="margin:0;">Adicionar →</button>
+            </div>
+        </form>
+    """ if provas_recentes else '<p style="color:var(--text-muted); font-size:13px; margin:0;">Você ainda não tem atividades criadas. <a href="/provas/nova">Criar uma agora →</a></p>'
+
+    content_html = f"""
+        <div style="max-width:560px; margin:60px auto; text-align:center; padding:0 20px;">
+            <div style="font-size:52px; margin-bottom:12px;">✅</div>
+            <h1 style="font-size:22px; margin-bottom:6px;">Questão salva!</h1>
+            <p style="color:var(--text-muted); margin-bottom:32px;">O que deseja fazer agora?</p>
+            <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap; margin-bottom:32px;">
+                <a href="/questoes/nova" class="btn btn-primary">✏️ Criar outra questão</a>
+                <a href="/questoes" class="btn">📚 Ver banco de questões</a>
+                <a href="/provas/nova" class="btn">📝 Criar nova atividade</a>
+            </div>
+            <div style="background:var(--bg-subtle); border:1px solid var(--border); border-radius:10px; padding:18px; text-align:left;">
+                <p style="font-weight:600; font-size:13px; margin:0 0 10px 0;">➕ Adicionar esta questão a uma atividade existente:</p>
+                {form_adicionar}
+            </div>
+        </div>
+    """
+    return HTMLResponse(render_page("Questão salva", content_html, active="questoes"))
+
+
+@app.post("/questoes/{questao_id}/adicionar-a-prova", response_class=HTMLResponse)
+def adicionar_questao_a_prova(questao_id: int, prova_id: int = Form(...)):
+    prof = _current_prof_ctx.get()
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    conn = get_db()
+    # Verificar se questão já está na prova
+    ja_existe = conn.execute(
+        "SELECT id FROM prova_questoes WHERE prova_id = ? AND questao_id = ?",
+        (prova_id, questao_id)
+    ).fetchone()
+    if not ja_existe:
+        max_ordem = conn.execute(
+            "SELECT COALESCE(MAX(ordem), -1) + 1 AS n FROM prova_questoes WHERE prova_id = ?",
+            (prova_id,)
+        ).fetchone()["n"]
+        conn.execute(
+            "INSERT INTO prova_questoes (prova_id, questao_id, ordem) VALUES (?, ?, ?)",
+            (prova_id, questao_id, max_ordem)
+        )
+        conn.commit()
+    conn.close()
+    return RedirectResponse(f"/provas/{prova_id}", status_code=303)
+
+
+# ==========================================
+#  ROTAS DE PROVAS (ATUALIZADAS TAREFA A2)
+# ==========================================
+
+@app.get("/provas", response_class=HTMLResponse)
+def listar_provas(request: Request, disciplina: Optional[str] = None, ano: Optional[str] = None, q: Optional[str] = None):
+    disciplina_id: Optional[int] = int(disciplina) if (disciplina and disciplina.strip().isdigit()) else None
+    prof = get_current_professor(request)
+    is_admin = prof and prof["is_admin"]
+    conn = get_db()
+
+    # Filtros: admin vê tudo da escola; prof comum só as próprias
+    where_extras = []
+    params = []
+    if not is_admin:
+        _cond_v, _par_v = _sql_provas_visiveis(conn, prof, "p")
+        if _cond_v:
+            where_extras.append(_cond_v)
+            params += _par_v
+    if q and q.strip():
+        where_extras.append("p.titulo LIKE ?")
+        params.append(f"%{q.strip()}%")
+    if disciplina_id:
+        where_extras.append("""EXISTS (
+            SELECT 1 FROM prova_questoes pq2
+            JOIN questoes q2 ON q2.id = pq2.questao_id
+            WHERE pq2.prova_id = p.id AND q2.disciplina_id = ?
+        )""")
+        params.append(disciplina_id)
+    if ano and ano.strip():
+        where_extras.append("""EXISTS (
+            SELECT 1 FROM prova_questoes pq3
+            JOIN questoes q3 ON q3.id = pq3.questao_id
+            WHERE pq3.prova_id = p.id AND q3.ano = ?
+        )""")
+        params.append(ano)
+    where_clause = " WHERE " + " AND ".join(where_extras) if where_extras else ""
+
+    sql = f"""
+        SELECT p.id, p.titulo, p.descricao, p.criada_por_professor_id,
+               p.status_revisao, p.obs_gestao,
+               prof.nome AS criador_nome,
+               (SELECT COUNT(*) FROM prova_questoes WHERE prova_id = p.id) AS qtd_questoes
+        FROM provas p
+        LEFT JOIN professores prof ON prof.id = p.criada_por_professor_id
+        {where_clause}
+        ORDER BY p.id DESC
+    """
+    provas = conn.execute(sql, params).fetchall()
+
+    # Tags (disciplinas + anos) de cada prova — query única pra todas
+    tags_map = {}
+    if provas:
+        prova_ids = [p["id"] for p in provas]
+        placeholders = ",".join("?" * len(prova_ids))
+        tags_rows = conn.execute(f"""
+            SELECT pq.prova_id, d.nome AS disc_nome, q.ano
+            FROM prova_questoes pq
+            JOIN questoes q ON q.id = pq.questao_id
+            JOIN disciplinas d ON d.id = q.disciplina_id
+            WHERE pq.prova_id IN ({placeholders})
+        """, prova_ids).fetchall()
+        for r in tags_rows:
+            tm = tags_map.setdefault(r["prova_id"], {"disciplinas": set(), "anos": set()})
+            tm["disciplinas"].add(r["disc_nome"])
+            if r["ano"]:
+                tm["anos"].add(r["ano"])
+
+    # Aplicações por prova (pra mostrar no card)
+    apl_count = {row["prova_id"]: row["c"] for row in conn.execute(
+        "SELECT prova_id, COUNT(*) AS c FROM aplicacoes GROUP BY prova_id"
+    ).fetchall()}
+
+    disciplinas_lista = conn.execute("SELECT * FROM disciplinas ORDER BY nome").fetchall()
+    total_geral = conn.execute("SELECT COUNT(*) AS c FROM provas").fetchone()["c"]
+    conn.close()
+
+    # Filtros
+    disciplinas_opts = '<option value="">Todas</option>' + "".join(
+        f'<option value="{d["id"]}"{(" selected" if disciplina_id == d["id"] else "")}>{d["nome"]}</option>'
+        for d in disciplinas_lista
+    )
+    anos_opts = '<option value="">Todos</option>' + "".join(
+        f'<option value="{a}"{(" selected" if ano == a else "")}>{a}</option>'
+        for a in ANOS
+    )
+    filtros_html = (
+        f'<form action="/provas" method="get" '
+        f'style="background:var(--bg-subtle); padding:14px 16px; border-radius:8px; margin-bottom:18px;">'
+        f'<div style="display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end;">'
+        f'<label style="margin:0; flex:1 1 160px;">Buscar por título<input type="text" name="q" placeholder="palavra do título" value="{q or ""}"></label>'
+        f'<label style="margin:0; flex:1 1 130px;">Disciplina<select name="disciplina">{disciplinas_opts}</select></label>'
+        f'<label style="margin:0; flex:1 1 100px;">Ano<select name="ano">{anos_opts}</select></label>'
+        f'<button type="submit" class="btn btn-primary" style="margin:0; flex:0 0 auto;">Filtrar</button>'
+        f'<a href="/provas" class="btn" style="margin:0; flex:0 0 auto;">Limpar</a>'
+        f'</div></form>'
+    )
+
+    # Cards
+    if provas:
+        cards = ""
+        for p in provas:
+            tm = tags_map.get(p["id"], {"disciplinas": set(), "anos": set()})
+            disc_tags = "".join(f'<span class="badge" style="background:var(--accent-bg); color:var(--accent);">{d}</span>' for d in sorted(tm["disciplinas"]))
+            ano_tags = "".join(f'<span class="badge">{a}</span>' for a in sorted(tm["anos"]))
+            desc = f'<div style="font-size:13px; color:var(--text-muted); margin-top:4px;">{_desc_prova_curta(p["descricao"])}</div>' if p["descricao"] else ""
+            n_apl = apl_count.get(p["id"], 0)
+            apl_badge = f'<span class="badge" style="background:var(--orange-bg); color:var(--orange);">{n_apl} aplicação{"" if n_apl == 1 else "ões"}</span>' if n_apl else ""
+
+            # Badge "Por: <nome>" só pra admin (pra ele saber de quem é cada prova)
+            autor_badge = ""
+            if is_admin:
+                nome_autor = p["criador_nome"] if p["criador_nome"] else "—"
+                autor_badge = f'<span class="badge" style="background:var(--purple-bg); color:var(--purple);">Por: {nome_autor}</span>'
+            # Situação na revisão da gestão (rascunho / aguardando / devolvida / aprovada) + motivo da devolução
+            _st = p["status_revisao"] or "rascunho"
+            status_html = _status_badge_html(_st)
+            obs_html = (f'<div style="margin-top:8px; background:var(--orange-bg); border-left:3px solid var(--orange); padding:6px 10px; border-radius:4px; font-size:12px;">'
+                        f'<strong>Recado da gestão:</strong> {p["obs_gestao"]}</div>') if p["obs_gestao"] else ""
+            eh_minha = bool(is_admin or p["criada_por_professor_id"] == prof["id"] or p["criada_por_professor_id"] is None)
+            if not eh_minha:
+                autor_badge += f'<span class="badge" style="background:var(--purple-bg); color:var(--purple);">Por: {p["criador_nome"] or "—"}</span>'
+            btn_aplicar = (f'<a href="/aplicacoes/nova?prova_id={p["id"]}" class="btn btn-primary" style="padding:4px 10px; font-size:12px;">📤 Criar aplicação</a>'
+                           if _st == "aprovada" else "")
+            if eh_minha:
+                btns_dono = (f'<a href="/provas/{p["id"]}/editar" class="btn" style="padding:4px 10px; font-size:12px;">Editar</a>'
+                             f'<form action="/provas/{p["id"]}/deletar" method="post" style="margin:0;" onsubmit="return confirm(\'Excluir esta prova | tarefa? Se ela tiver aplicações, a exclusão será bloqueada.\');">'
+                             f'<button type="submit" class="btn" style="padding:4px 10px; font-size:12px; background:var(--red); color:white; border-color:var(--red);">Excluir</button></form>')
+            else:
+                btns_dono = ""
+
+            cards += f"""
+            <div style="background:var(--bg); border:1px solid var(--border); border-radius:8px; padding:14px 18px; margin-bottom:10px;">
+                <div style="display:flex; justify-content:space-between; align-items:flex-start; gap:14px;">
+                    <div style="flex:1; min-width:0;">
+                        <div style="font-weight:600; font-size:16px;">
+                            <a href="/provas/{p["id"]}" style="color:inherit; text-decoration:none;">{p["titulo"]}</a>
+                        </div>
+                        {desc}
+                        <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:8px; align-items:center;">
+                            <span class="badge">{p["qtd_questoes"]} questões</span>
+                            {status_html}{disc_tags}{ano_tags}{apl_badge}{autor_badge}
+                        </div>
+                        {obs_html}
+                    </div>
+                    <div style="display:flex; gap:6px; flex-shrink:0; flex-wrap:wrap; justify-content:flex-end;">
+                        {btn_aplicar}
+                        <a href="/provas/{p["id"]}" class="btn" style="padding:4px 10px; font-size:12px;">Abrir</a>
+                        <a href="/provas/{p["id"]}/imprimir" class="btn" style="padding:4px 10px; font-size:12px;" target="_blank" title="Ver como será impressa">👁️ Prévia</a>
+                        {btns_dono}
+                    </div>
+                </div>
+            </div>
+            """
+    else:
+        cards = '<div class="empty">Nenhuma prova | tarefa encontrada com esses filtros.</div>'
+
+    tem_filtro = bool(disciplina or ano or q)
+    subtitle = f'{len(provas)} de {total_geral} prova(s) | tarefa(s)' if tem_filtro else f'{total_geral} prova(s) | tarefa(s) cadastrada(s)'
+
+    content = f"""
+        <div class="page-header">
+            <h1>Provas | Tarefas</h1>
+            <p class="subtitle">{subtitle}</p>
+            <div class="page-actions"><a href="/provas/nova" class="btn btn-primary">+ Nova Prova | Tarefa</a></div>
+        </div>
+        {filtros_html}
+        {cards}
+    """
+    return render_page("Provas | Tarefas", content, active="provas")
+
+
+def _escopo_disciplinas_prof(conn, prof):
+    """Quais disciplinas o usuário pode ver ao escolher questões (prova, teste, simulado).
+    - Admin e gestão: sem restrição (restrito=False).
+    - Docente com disciplinas vinculadas no cadastro (tabela boletim_professor_turma):
+      só essas disciplinas e as suas subdisciplinas (ex.: 'Matemática' inclui 'Matemática | Álgebra').
+    - Docente SEM nenhuma disciplina vinculada: sem restrição (para não ficar com a lista vazia),
+      mas o campo 'sem_vinculo' fica True para a tela avisar a gestão.
+    Retorna {"restrito": bool, "ids": set, "nomes": [str], "sem_vinculo": bool}."""
+    livre = {"restrito": False, "ids": set(), "nomes": [], "sem_vinculo": False}
+    if not prof or prof.get("is_admin") or prof.get("is_gestor"):
+        return livre
+    base = conn.execute(
+        """SELECT DISTINCT d.id, d.nome FROM boletim_professor_turma bpt
+           JOIN disciplinas d ON d.id = bpt.disciplina_id
+           WHERE bpt.professor_id = ?""", (prof["id"],)).fetchall()
+    if not base:
+        livre["sem_vinculo"] = True
+        return livre
+    ids, nomes = set(), []
+    for d in base:
+        nomes.append(d["nome"])
+        ids.add(d["id"])
+        for sub in conn.execute("SELECT id FROM disciplinas WHERE nome LIKE ?", (f"{d['nome']} |%",)).fetchall():
+            ids.add(sub["id"])
+    return {"restrito": True, "ids": ids, "nomes": sorted(set(nomes)), "sem_vinculo": False}
+
+
+def _prof_pode_disciplina(conn, prof, disciplina_id):
+    """True se o usuário pode mexer com questões/blocos dessa disciplina."""
+    esc = _escopo_disciplinas_prof(conn, prof)
+    return (not esc["restrito"]) or (disciplina_id in esc["ids"])
+
+
+def _sql_provas_visiveis(conn, prof, alias="p"):
+    """Pedaço de SQL (condição, parâmetros) com as provas que o usuário pode ver/usar.
+    Admin e gestão: todas (None). Docente: as que ele criou (ou sem dono) MAIS as provas APROVADAS
+    pela gestão que sejam do(s) componente(s) curricular(es) dele — assim uma prova aprovada de
+    Matemática aparece para todos os docentes de Matemática, e não para os de outras disciplinas."""
+    if not prof or prof.get("is_admin") or prof.get("is_gestor"):
+        return None, []
+    esc = _escopo_disciplinas_prof(conn, prof)
+    cond = f"({alias}.criada_por_professor_id = ? OR {alias}.criada_por_professor_id IS NULL"
+    params = [prof["id"]]
+    if esc["restrito"]:
+        ph = ",".join("?" * len(esc["ids"]))
+        cond += (f" OR ({alias}.status_revisao = 'aprovada' AND EXISTS ("
+                 f"SELECT 1 FROM prova_questoes pqv JOIN questoes qv ON qv.id = pqv.questao_id "
+                 f"WHERE pqv.prova_id = {alias}.id AND qv.disciplina_id IN ({ph})))")
+        params += list(esc["ids"])
+    else:
+        # docente sem disciplina vinculada: não dá para filtrar por componente; vê as próprias + aprovadas
+        cond += f" OR {alias}.status_revisao = 'aprovada'"
+    cond += ")"
+    return cond, params
+
+
+def _render_picker_questoes(conn, selected_ids=None):
+    """Widget de seleção de questões com filtros, duas colunas e reordenação.
+    Usado tanto em criar quanto editar prova. JS serializa IDs em string CSV no campo 'questoes_serializadas'.
+    Docentes só veem as questões das disciplinas que lecionam (as já escolhidas na prova sempre aparecem)."""
+    if selected_ids is None:
+        selected_ids = []
+    import json
+
+    esc = _escopo_disciplinas_prof(conn, _current_prof_ctx.get())
+    if esc["restrito"]:
+        ph_d = ",".join("?" * len(esc["ids"]))
+        ids_sel = [int(x) for x in selected_ids]
+        ph_s = ",".join("?" * len(ids_sel)) if ids_sel else "NULL"
+        questoes_db = conn.execute(f"""
+            SELECT q.id, q.enunciado, q.ano, q.tipo, q.texto_compartilhado_id AS tcid, q.criada_por_professor_id AS autor_id, d.nome AS disciplina_nome
+            FROM questoes q JOIN disciplinas d ON d.id = q.disciplina_id
+            WHERE q.disciplina_id IN ({ph_d}) OR q.id IN ({ph_s})
+            ORDER BY d.nome, q.id
+        """, list(esc["ids"]) + ids_sel).fetchall()
+    else:
+        questoes_db = conn.execute("""
+            SELECT q.id, q.enunciado, q.ano, q.tipo, q.texto_compartilhado_id AS tcid, q.criada_por_professor_id AS autor_id, d.nome AS disciplina_nome
+            FROM questoes q JOIN disciplinas d ON d.id = q.disciplina_id
+            ORDER BY d.nome, q.id
+        """).fetchall()
+
+    # Textos compartilhados (1 texto -> várias questões): vão uma vez só para a página
+    textos_map = {}
+    tc_ids = sorted({q["tcid"] for q in questoes_db if q["tcid"]})
+    if tc_ids:
+        ph_t = ",".join("?" * len(tc_ids))
+        for r in conn.execute(f"SELECT id, titulo, conteudo FROM textos_compartilhados WHERE id IN ({ph_t})", tc_ids).fetchall():
+            textos_map[r["id"]] = {"titulo": r["titulo"] or "", "texto": _preview_enunciado(r["conteudo"] or "", max_chars=600)}
+
+    bncc_map = {}
+    for row in conn.execute("""
+        SELECT qh.questao_id, h.codigo
+        FROM questao_habilidades qh JOIN habilidades_bncc h ON h.id = qh.habilidade_id
+        ORDER BY h.codigo
+    """).fetchall():
+        bncc_map.setdefault(row["questao_id"], []).append(row["codigo"])
+
+    disciplinas = conn.execute("SELECT * FROM disciplinas ORDER BY nome").fetchall()
+    if esc["restrito"]:
+        disciplinas = [d for d in disciplinas if d["id"] in esc["ids"]]
+        aviso_escopo = (
+            '<div style="background:var(--accent-bg); border-left:3px solid var(--accent); padding:8px 12px; '
+            'border-radius:6px; margin-bottom:14px; font-size:13px;">'
+            f'📚 Você está vendo apenas as questões de <strong>{", ".join(esc["nomes"])}</strong> '
+            '(as disciplinas cadastradas para você). Use os filtros abaixo para refinar por ano, '
+            'habilidade BNCC ou palavra-chave.</div>'
+        )
+    elif esc["sem_vinculo"]:
+        aviso_escopo = (
+            '<div style="background:var(--orange-bg); border-left:3px solid var(--orange); padding:8px 12px; '
+            'border-radius:6px; margin-bottom:14px; font-size:13px;">'
+            '⚠️ Seu cadastro ainda não tem disciplina vinculada, por isso aparecem as questões de todas as '
+            'disciplinas. Peça à gestão para vincular a(s) disciplina(s) que você leciona.</div>'
+        )
+    else:
+        aviso_escopo = ""
+
+    questoes_payload = [
+        {
+            "id": q["id"],
+            "disciplina": q["disciplina_nome"],
+            "ano": q["ano"] if q["ano"] else "",
+            "enunciado": q["enunciado"],
+            "preview": _preview_enunciado(q["enunciado"], max_chars=120),
+            "bnccs": bncc_map.get(q["id"], []),
+            "tcid": q["tcid"] or 0,
+            "edita": bool(_pode_editar_questao(_current_prof_ctx.get(), q["autor_id"])),
+        }
+        for q in questoes_db
+    ]
+    questoes_json = json.dumps(questoes_payload, ensure_ascii=False)
+    selected_json = json.dumps(list(selected_ids))
+    textos_json = json.dumps(textos_map, ensure_ascii=False).replace("</", "<\\/")
+
+    disciplinas_opts = '<option value="">Todas</option>' + "".join(
+        f'<option value="{d["nome"]}">{d["nome"]}</option>' for d in disciplinas
+    )
+    anos_opts = '<option value="">Todos</option>' + "".join(f'<option value="{a}">{a}</option>' for a in ANOS)
+
+    template = r'''
+__AVISO_ESCOPO__
+<input type="hidden" name="questoes_serializadas" id="questoes_serializadas" value="">
+
+<div style="display:grid; grid-template-columns: 1.4fr 1fr; gap:20px; align-items:flex-start;">
+    <div>
+        <h3 style="margin-top:0;">Questões disponíveis</h3>
+        <div style="background:var(--bg-subtle); padding:12px; border-radius:6px; margin-bottom:12px;">
+            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:8px;">
+                <label style="margin:0;">Disciplina<select id="filtro-disciplina">__DISC_OPTS__</select></label>
+                <label style="margin:0;">Ano<select id="filtro-ano">__ANOS_OPTS__</select></label>
+            </div>
+            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:8px; margin-top:8px;">
+                <label style="margin:0;">BNCC<input type="text" id="filtro-bncc" placeholder="EF06MA"></label>
+                <label style="margin:0;">Buscar<input type="text" id="filtro-q" placeholder="palavra-chave no enunciado"></label>
+            </div>
+            <div style="margin-top:8px; display:flex; gap:10px; align-items:center; font-size:12px; color:var(--text-muted);">
+                <span id="picker-resultados"></span>
+                <button type="button" class="btn" style="padding:2px 10px; font-size:12px;" onclick="limparFiltrosPicker()">Limpar filtros</button>
+            </div>
+        </div>
+        <div id="picker-disponiveis" style="max-height:600px; overflow-y:auto; border:1px solid var(--border); border-radius:6px; padding:8px;"></div>
+    </div>
+    <div style="position:sticky; top:20px;">
+        <h3 style="margin-top:0;">Selecionadas (<span id="picker-counter">0</span>)</h3>
+        <div id="picker-selecionadas" style="max-height:600px; overflow-y:auto; border:1px solid var(--border); border-radius:6px; padding:8px;"></div>
+        <button type="submit" formaction="/provas/previa" formmethod="post" formtarget="_blank" formnovalidate class="btn btn-primary" style="margin-top:10px; width:100%;">👁️ Ver a prova como será impressa</button>
+        <div style="font-size:11px; color:var(--text-muted); margin-top:4px;">Abre uma prévia em outra aba, sem salvar.</div>
+    </div>
+</div>
+
+<div id="modal-questao" onclick="if(event.target===this) fecharQuestao();" style="display:none; position:fixed; top:0; left:0; right:0; bottom:0; background:rgba(0,0,0,0.6); z-index:9999; align-items:center; justify-content:center; padding:20px;">
+    <div style="background:var(--bg); border:1px solid var(--border); border-radius:10px; width:min(900px,100%); height:85vh; display:flex; flex-direction:column; overflow:hidden;">
+        <div style="display:flex; justify-content:space-between; align-items:center; padding:10px 16px; border-bottom:1px solid var(--border);">
+            <strong>👁 Visualização da questão</strong>
+            <button type="button" class="btn" onclick="fecharQuestao()">✕ Fechar</button>
+        </div>
+        <iframe id="modal-questao-frame" src="about:blank" style="flex:1; border:0; width:100%; background:var(--bg);"></iframe>
+    </div>
+</div>
+
+<script>
+const TODAS_QUESTOES = __QUESTOES_JSON__;
+const TEXTOS = __TEXTOS_JSON__;
+const POR_ID = {};
+TODAS_QUESTOES.forEach(function(q){ POR_ID[q.id] = q; });
+let selecionadas = __SELECTED_JSON__;
+
+function textoDe(quest) {
+    const t = quest.tcid ? TEXTOS[quest.tcid] : null;
+    return t ? (t.titulo + ' ' + t.texto) : '';
+}
+function tituloTexto(quest) {
+    const t = quest.tcid ? TEXTOS[quest.tcid] : null;
+    return t && t.titulo ? '«' + t.titulo + '»' : 'compartilhado';
+}
+
+function botoesQuestao(quest, estilo) {
+    estilo = estilo || 'padding:4px 8px; font-size:13px;';
+    let h = '<button type="button" onclick="verQuestao(' + quest.id + ')" class="btn" title="Visualizar a questão completa" style="' + estilo + '">👁</button>';
+    if (quest.edita) {
+        h += '<a href="/questoes/' + quest.id + '/editar" target="_blank" class="btn" title="Editar a questão (abre em nova aba)" style="' + estilo + ' text-decoration:none;">✏️</a>';
+    }
+    return h;
+}
+function verQuestao(id) {
+    document.getElementById('modal-questao-frame').src = '/questoes/' + id + '/visualizar';
+    document.getElementById('modal-questao').style.display = 'flex';
+}
+function fecharQuestao() {
+    document.getElementById('modal-questao').style.display = 'none';
+    document.getElementById('modal-questao-frame').src = 'about:blank';
+}
+document.addEventListener('keydown', function(e){ if (e.key === 'Escape') fecharQuestao(); });
+
+function escapeHtml(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function semAcento(s) {
+    return String(s).normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+}
+
+function renderPicker() {
+    const disc = document.getElementById('filtro-disciplina').value;
+    const ano = document.getElementById('filtro-ano').value;
+    const bncc = document.getElementById('filtro-bncc').value.trim().toUpperCase();
+    const q = document.getElementById('filtro-q').value.trim().toLowerCase();
+
+    const filtradas = TODAS_QUESTOES.filter(function(quest) {
+        if (disc && quest.disciplina !== disc) return false;
+        if (ano && quest.ano !== ano) return false;
+        if (bncc && !quest.bnccs.some(function(c){ return c.includes(bncc); })) return false;
+        if (q && !(semAcento(quest.enunciado) + ' ' + semAcento(textoDe(quest))).includes(semAcento(q))) return false;
+        return true;
+    });
+
+    const dispDiv = document.getElementById('picker-disponiveis');
+    const resEl = document.getElementById('picker-resultados');
+    if (resEl) resEl.textContent = filtradas.length + ' de ' + TODAS_QUESTOES.length + ' questão(ões)';
+    if (filtradas.length === 0) {
+        dispDiv.innerHTML = '<p style="color:var(--text-muted); padding:12px;">Nenhuma questão com esses filtros.</p>';
+    } else {
+        dispDiv.innerHTML = filtradas.map(function(quest) {
+            const isSelected = selecionadas.includes(quest.id);
+            let tcLinha = '';
+            if (quest.tcid) {
+                const doTexto = TODAS_QUESTOES.filter(function(x){ return x.tcid === quest.tcid; });
+                const faltam = doTexto.filter(function(x){ return !selecionadas.includes(x.id); }).length;
+                tcLinha = '<div style="font-size:11px; margin-top:6px; padding:4px 8px; background:var(--accent-bg); border-radius:4px;">📖 Usa o texto ' +
+                    escapeHtml(tituloTexto(quest)) + ' (' + doTexto.length + ' questões neste texto) ' +
+                    (faltam > 0 ? '<button type="button" onclick="adicionarConjunto(' + quest.tcid + ')" class="btn" style="padding:1px 8px; font-size:11px; margin-left:6px;">+ Adicionar as ' + faltam + ' do texto</button>' : '· ✓ todas já adicionadas') +
+                    '</div>';
+            }
+            const badgeAno = quest.ano ? ' · ' + escapeHtml(quest.ano) : '';
+            const badgesBncc = quest.bnccs.map(function(c){ return '<span class="badge" style="font-size:10px;">' + escapeHtml(c) + '</span>'; }).join(' ');
+            if (isSelected) {
+                return '<div style="padding:8px 10px; margin-bottom:6px; background:var(--bg-muted); border-radius:4px; opacity:0.6;">' +
+                    '<div style="font-size:11px; color:var(--text-muted);">Q' + quest.id + ' · ' + escapeHtml(quest.disciplina) + badgeAno + ' ' + badgesBncc + '</div>' +
+                    '<div style="font-size:13px; margin-top:4px;">' + escapeHtml(quest.preview) + '</div>' + tcLinha +
+                    '<div style="font-size:11px; color:var(--text-muted); margin-top:6px;">✓ Já adicionada</div>' +
+                    '<div style="display:flex; gap:4px; margin-top:6px;">' + botoesQuestao(quest, 'padding:2px 8px; font-size:12px;') + '</div>' +
+                    '</div>';
+            }
+            return '<div style="padding:8px 10px; margin-bottom:6px; background:var(--bg); border:1px solid var(--border); border-radius:4px; display:flex; gap:8px; align-items:flex-start;">' +
+                '<div style="flex:1; min-width:0;">' +
+                '<div style="font-size:11px; color:var(--text-muted);">Q' + quest.id + ' · ' + escapeHtml(quest.disciplina) + badgeAno + ' ' + badgesBncc + '</div>' +
+                '<div style="font-size:13px; margin-top:4px;">' + escapeHtml(quest.preview) + '</div>' + tcLinha +
+                '</div>' +
+                '<div style="display:flex; flex-direction:column; gap:4px; align-items:stretch;">' +
+                '<button type="button" onclick="adicionar(' + quest.id + ')" class="btn" style="padding:4px 10px; font-size:12px; white-space:nowrap;">+ Adicionar</button>' +
+                '<div style="display:flex; gap:4px; justify-content:flex-end;">' + botoesQuestao(quest, 'padding:2px 8px; font-size:12px;') + '</div>' +
+                '</div>' +
+                '</div>';
+        }).join('');
+    }
+
+    const selDiv = document.getElementById('picker-selecionadas');
+    document.getElementById('picker-counter').textContent = selecionadas.length;
+    if (selecionadas.length === 0) {
+        selDiv.innerHTML = '<p style="color:var(--text-muted); padding:12px; font-size:13px;">Nenhuma questão selecionada ainda. Use o painel à esquerda para adicionar.</p>';
+    } else {
+        const byId = {};
+        TODAS_QUESTOES.forEach(function(q){ byId[q.id] = q; });
+        selDiv.innerHTML = selecionadas.map(function(qid, idx) {
+            const quest = byId[qid];
+            if (!quest) return '';
+            const badgeAno = quest.ano ? ' · ' + escapeHtml(quest.ano) : '';
+            const upDisabled = idx === 0 ? 'disabled style="opacity:0.3;"' : '';
+            const downDisabled = idx === selecionadas.length - 1 ? 'disabled style="opacity:0.3;"' : '';
+            return '<div style="padding:8px 10px; margin-bottom:6px; background:var(--bg); border:1px solid var(--border); border-radius:4px; display:flex; gap:8px; align-items:flex-start;">' +
+                '<div style="flex:0 0 26px; font-weight:600;">' + (idx + 1) + '.</div>' +
+                '<div style="flex:1; min-width:0;">' +
+                '<div style="font-size:11px; color:var(--text-muted);">Q' + quest.id + ' · ' + escapeHtml(quest.disciplina) + badgeAno + (quest.tcid ? ' · 📖 texto ' + escapeHtml(tituloTexto(quest)) : '') + '</div>' +
+                '<div style="font-size:12px; margin-top:2px;">' + escapeHtml(quest.preview.slice(0, 80)) + (quest.preview.length > 80 ? '...' : '') + '</div>' +
+                '</div>' +
+                '<div style="display:flex; flex-direction:column; gap:2px;">' +
+                '<button type="button" onclick="mover(' + idx + ', -1)" ' + upDisabled + ' class="btn" style="padding:0 6px; font-size:11px;">▴</button>' +
+                '<button type="button" onclick="mover(' + idx + ', 1)" ' + downDisabled + ' class="btn" style="padding:0 6px; font-size:11px;">▾</button>' +
+                '</div>' +
+                '<div style="display:flex; flex-direction:column; gap:3px;">' + botoesQuestao(quest, 'padding:2px 7px; font-size:12px;') + '</div>' +
+                '<button type="button" onclick="remover(' + quest.id + ')" class="btn" style="padding:4px 8px; font-size:11px; color:var(--red);">✕</button>' +
+                '</div>';
+        }).join('');
+    }
+
+    document.getElementById('questoes_serializadas').value = selecionadas.join(',');
+}
+
+function limparFiltrosPicker() {
+    document.getElementById('filtro-disciplina').value = '';
+    document.getElementById('filtro-ano').value = '';
+    document.getElementById('filtro-bncc').value = '';
+    document.getElementById('filtro-q').value = '';
+    renderPicker();
+}
+function adicionar(id) {
+    if (selecionadas.includes(id)) return;
+    const quest = POR_ID[id];
+    // questão de um texto compartilhado entra logo depois das outras questões do mesmo texto
+    let pos = selecionadas.length;
+    if (quest && quest.tcid) {
+        let ultimo = -1;
+        selecionadas.forEach(function(sid, i){ if (POR_ID[sid] && POR_ID[sid].tcid === quest.tcid) ultimo = i; });
+        if (ultimo >= 0) pos = ultimo + 1;
+    }
+    selecionadas.splice(pos, 0, id);
+    renderPicker();
+}
+function adicionarConjunto(tcid) {
+    TODAS_QUESTOES.filter(function(x){ return x.tcid === tcid; }).forEach(function(x){ adicionar(x.id); });
+}
+function remover(id) { selecionadas = selecionadas.filter(function(x){ return x !== id; }); renderPicker(); }
+function mover(idx, delta) {
+    const newIdx = idx + delta;
+    if (newIdx < 0 || newIdx >= selecionadas.length) return;
+    const tmp = selecionadas[idx];
+    selecionadas[idx] = selecionadas[newIdx];
+    selecionadas[newIdx] = tmp;
+    renderPicker();
+}
+
+document.getElementById('filtro-disciplina').addEventListener('change', renderPicker);
+document.getElementById('filtro-ano').addEventListener('change', renderPicker);
+document.getElementById('filtro-bncc').addEventListener('input', renderPicker);
+document.getElementById('filtro-q').addEventListener('input', renderPicker);
+
+renderPicker();
+</script>
+'''
+    return (template
+        .replace("__QUESTOES_JSON__", questoes_json)
+        .replace("__SELECTED_JSON__", selected_json)
+        .replace("__TEXTOS_JSON__", textos_json)
+        .replace("__DISC_OPTS__", disciplinas_opts)
+        .replace("__ANOS_OPTS__", anos_opts)
+        .replace("__AVISO_ESCOPO__", aviso_escopo))
+
+
+@app.get("/provas/nova", response_class=HTMLResponse)
+def form_nova_prova():
+    conn = get_db()
+    n_questoes = conn.execute("SELECT COUNT(*) AS c FROM questoes").fetchone()["c"]
+    if n_questoes == 0:
+        conn.close()
+        return render_page("Nova prova", '<div class="page-header"><h1>Nova prova</h1></div><div class="empty"><p>Você precisa cadastrar questões antes de montar uma prova.</p><a href="/questoes/nova" class="btn btn-primary">Cadastrar questão</a></div>', active="provas")
+    picker = _render_picker_questoes(conn, selected_ids=[])
+    conn.close()
+    content = (
+        '<div class="page-header"><h1>Nova prova</h1></div>'
+        '<form action="/provas/nova" method="post">'
+        '<label>Título<input type="text" name="titulo" required placeholder="Ex: Prova de Matemática — 1º Bimestre — 9º Ano"></label>'
+        + _editor_enunciado_html("descricao", "", required=False, label="Observações da prova (opcional) — aparecem no início da prova, depois de Nome/Turma/Data", min_height=110, placeholder="Ex.: orientações aos alunos, data, assunto… (use negrito, itálico, listas etc.)") +
+        f'{picker}'
+        '<div class="page-actions"><button type="submit" class="btn btn-primary">Criar prova</button><a href="/provas" class="btn">Cancelar</a></div>'
+        '</form>'
+    )
+    return render_page("Nova prova", content, active="provas", head_extra=MATHJAX_EDIT)
+
+
+@app.post("/provas/nova")
+def criar_prova(request: Request, titulo: str = Form(...), descricao: str = Form(""), questoes_serializadas: str = Form("")):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    ids_str = [x.strip() for x in questoes_serializadas.split(",") if x.strip()]
+    questao_ids = []
+    for s in ids_str:
+        try:
+            questao_ids.append(int(s))
+        except ValueError:
+            pass
+    if not questao_ids:
+        return RedirectResponse("/provas/nova", status_code=303)
+    conn = get_db()
+    cursor = conn.execute("INSERT INTO provas (titulo, descricao, criada_por_professor_id) VALUES (?, ?, ?)",
+                          (titulo.strip(), _sanitizar_html_enunciado(descricao).strip() or None, prof["id"]))
+    prova_id = cursor.lastrowid
+    for ordem, qid in enumerate(questao_ids):
+        conn.execute("INSERT INTO prova_questoes (prova_id, questao_id, ordem) VALUES (?, ?, ?)", (prova_id, qid, ordem))
+    conn.commit()
+    conn.close()
+
+    # Buscar turmas para o atalho "Aplicar agora"
+    conn2 = get_db()
+    turmas = conn2.execute("SELECT id, nome, ano_letivo FROM turmas ORDER BY ano_letivo DESC, nome").fetchall()
+    conn2.close()
+
+    if turmas:
+        turmas_options = "".join(f'<option value="{t["id"]}">{t["nome"]} ({t["ano_letivo"]})</option>' for t in turmas)
+        form_aplicar = f"""
+            <form action="/aplicacoes/nova" method="post">
+                <input type="hidden" name="prova_id" value="{prova_id}">
+                <label style="margin:0 0 10px;">Turma
+                    <select name="turma_id" required>{turmas_options}</select>
+                </label>
+                <label style="font-weight:normal; display:flex; align-items:center; gap:6px; margin-bottom:6px;">
+                    <input type="radio" name="modo" value="online" required checked style="width:auto;"> Online
+                </label>
+                <label style="font-weight:normal; display:flex; align-items:center; gap:6px; margin-bottom:12px;">
+                    <input type="radio" name="modo" value="impressa" style="width:auto;"> Impressa
+                </label>
+                <button type="submit" class="btn btn-primary" style="width:100%;">Criar aplicação</button>
+            </form>
+        """
+    else:
+        form_aplicar = '<p style="font-size:13px; color:var(--text-muted); margin:0;">Você ainda não tem nenhuma turma cadastrada. <a href="/turmas/nova">Criar turma</a></p>'
+
+    content_html = f"""
+        <div style="max-width:560px; margin:60px auto; text-align:center; padding:0 20px;">
+            <div style="font-size:52px; margin-bottom:12px;">🎉</div>
+            <h1 style="font-size:22px; margin-bottom:6px;">Atividade criada!</h1>
+            <p style="color:var(--text-muted); margin-bottom:32px;">O que deseja fazer agora?</p>
+            <div style="display:flex; gap:10px; justify-content:center; flex-wrap:wrap; margin-bottom:32px;">
+                <a href="/provas/{prova_id}/imprimir" class="btn btn-primary" target="_blank">👁️ Ver como será impressa</a>
+                <a href="/provas/{prova_id}" class="btn">📋 Abrir atividade</a>
+                <a href="/provas/nova" class="btn">📝 Criar outra atividade</a>
+                <a href="/questoes/nova" class="btn">✏️ Criar questão</a>
+            </div>
+            <div style="background:var(--bg-subtle); border:1px solid var(--border); border-radius:10px; padding:18px; text-align:left;">
+                <p style="font-weight:600; font-size:13px; margin:0 0 10px 0;">🚀 Aplicar agora:</p>
+                {form_aplicar}
+            </div>
+        </div>
+    """
+    return HTMLResponse(render_page("Atividade criada", content_html, active="provas"))
+
+
+@app.get("/provas/{prova_id}", response_class=HTMLResponse)
+def ver_prova(prova_id: int):
+    conn = get_db()
+    prova = conn.execute("SELECT * FROM provas WHERE id = ?", (prova_id,)).fetchone()
+    if not prova:
+        conn.close()
+        return HTMLResponse(render_page("Não encontrada", '<h1>Prova | tarefa não encontrada</h1><p><a href="/provas">← Voltar</a></p>', active="provas"), status_code=404)
+    # q.* traz também 'tipo' e 'texto_compartilhado_id' (antes faltavam: o texto-base não aparecia e
+    # questões discursivas/V-F/associação eram desenhadas como múltipla escolha)
+    questoes = conn.execute("SELECT q.*, d.nome AS disciplina_nome FROM prova_questoes pq JOIN questoes q ON q.id = pq.questao_id JOIN disciplinas d ON d.id = q.disciplina_id WHERE pq.prova_id = ? ORDER BY pq.ordem", (prova_id,)).fetchall()
+    n_aplicacoes = conn.execute("SELECT COUNT(*) AS c FROM aplicacoes WHERE prova_id = ?", (prova_id,)).fetchone()["c"]
+    _ctx_tc_v = _ctx_textos_compartilhados(conn, [qq["id"] for qq in questoes])
+    _prof_lapis = _current_prof_ctx.get()
+    _partes_q = []
+    for idx, q in enumerate(questoes, start=1):
+        _card = render_questao_card(conn, q, numero=idx, ctx_texto=_ctx_tc_v)
+        if _pode_editar_questao(_prof_lapis, q["criada_por_professor_id"] if "criada_por_professor_id" in q.keys() else None):
+            _card = (f'<div style="position:relative;">'
+                     f'<a href="/questoes/{q["id"]}/editar" class="btn" target="_blank" title="Editar esta questão (abre em nova aba)" '
+                     f'style="position:absolute; top:10px; right:10px; z-index:2; padding:4px 9px; font-size:14px;">✏️</a>'
+                     f'{_card}</div>')
+        _partes_q.append(_card)
+    questoes_html = "".join(_partes_q)
+    conn.close()
+    _dh, _dpuro = _desc_prova_para_html(prova["descricao"])
+    desc_html = f'<div class="subtitle" style="{"white-space:pre-line;" if _dpuro else ""}">{_dh}</div>' if _dh else ""
+    comparativo_btn = ""
+    if n_aplicacoes > 0:
+        label = "Comparativo entre turmas" if n_aplicacoes >= 2 else "Ver análises pedagógicas"
+        comparativo_btn = f'<a href="/provas/{prova_id}/comparativo" class="btn">📊 {label} ({n_aplicacoes} aplicação{"" if n_aplicacoes == 1 else "ões"})</a>'
+    prof_ctx = _current_prof_ctx.get()
+    status_rev = prova["status_revisao"] if "status_revisao" in prova.keys() else "rascunho"
+    eh_dono = prof_ctx and (prova["criada_por_professor_id"] == prof_ctx["id"] or prof_ctx.get("is_admin"))
+    eh_gestor_ou_admin = prof_ctx and (prof_ctx.get("is_admin") or prof_ctx.get("is_gestor"))
+    status_badge_html = _status_badge_html(status_rev)
+    obs_html = ""
+    if "obs_gestao" in prova.keys() and prova["obs_gestao"]:
+        obs_html = f'<div style="background:var(--orange-bg); border-left:3px solid var(--orange); padding:8px 12px; border-radius:6px; margin-top:8px; font-size:13px;"><strong>Obs. da gestão:</strong> {prova["obs_gestao"]}</div>'
+    submeter_btn = ""
+    if eh_dono and status_rev in ("rascunho", "devolvida"):
+        submeter_btn = f'<form method="post" action="/provas/{prova_id}/submeter" style="margin:0;" onsubmit="return confirm(\'Submeter para revisão da gestão?\')"><button type="submit" class="btn btn-primary" style="background:var(--orange); border-color:var(--orange);">📤 Submeter para revisão</button></form>'
+    imprimir_btn = f'<a href="/provas/{prova_id}/imprimir" class="btn btn-primary" target="_blank">🖨️ Imprimir prova</a><a href="/provas/{prova_id}/imprimir?caixa_alta=1" class="btn" target="_blank">🔠 Imprimir em CAIXA ALTA</a>' if (status_rev == "aprovada" or eh_gestor_ou_admin) else ""
+    previa_btn = f'<a href="/provas/{prova_id}/imprimir" class="btn btn-primary" target="_blank">👁️ Ver como será impressa</a>'
+    editar_btn = f'<a href="/provas/{prova_id}/editar" class="btn">✏️ Editar questões</a>' if eh_dono else ""
+    acoes_html = f'<div class="page-actions" style="display:flex; gap:8px; flex-wrap:wrap; align-items:center;">{previa_btn}{editar_btn}{imprimir_btn}{comparativo_btn}{submeter_btn}{status_badge_html}{obs_html}</div>'
+    content = f'<div class="page-header"><h1>{prova["titulo"]}</h1><p class="subtitle">{len(questoes)} questões</p>{desc_html}{acoes_html}</div><hr>{questoes_html}'
+    return render_page(prova["titulo"], content, active="provas", head_extra=MATHJAX)
+
+
+@app.get("/provas/{id}/editar", response_class=HTMLResponse)
+def form_editar_prova(id: int):
+    conn = get_db()
+    prova = conn.execute("SELECT * FROM provas WHERE id = ?", (id,)).fetchone()
+    if not prova:
+        conn.close()
+        return RedirectResponse("/provas", status_code=303)
+
+    selecionadas = [r["questao_id"] for r in conn.execute(
+        "SELECT questao_id FROM prova_questoes WHERE prova_id = ? ORDER BY ordem", (id,)).fetchall()]
+    # Mesmo seletor da tela "Nova prova": filtros de disciplina, ano, BNCC e palavra-chave,
+    # e docentes só veem as questões das disciplinas que lecionam.
+    picker = _render_picker_questoes(conn, selected_ids=selecionadas)
+    conn.close()
+
+    descricao = prova["descricao"] or ""
+    content = (
+        f'<div class="page-header"><h1>Editar: {prova["titulo"]}</h1></div>'
+        f'<form action="/provas/{id}/editar" method="post">'
+        f'<label>Título<input type="text" name="titulo" value="{html.escape(prova["titulo"], quote=True)}" required></label>'
+        + _editor_enunciado_html("descricao", _desc_prova_para_editor(descricao), required=False, label="Observações da prova (opcional) — aparecem no início da prova, depois de Nome/Turma/Data", min_height=110, placeholder="Ex.: orientações aos alunos, data, assunto… (use negrito, itálico, listas etc.)") +
+        f'{picker}'
+        '<div class="page-actions" style="margin-top:20px;">'
+        '<button type="submit" class="btn btn-primary">Salvar alterações</button>'
+        '<a href="/provas" class="btn">Cancelar</a></div>'
+        '</form>'
+    )
+    return render_page("Editar Prova", content, active="provas", head_extra=MATHJAX_EDIT)
+
+
+@app.post("/provas/{id}/editar")
+def atualizar_prova(id: int, titulo: str = Form(...), descricao: str = Form(""),
+                    questoes_serializadas: str = Form(""), questoes_ids: List[int] = Form([])):
+    # Novo seletor envia 'questoes_serializadas' (ids separados por vírgula, na ordem escolhida);
+    # 'questoes_ids' continua aceito por compatibilidade.
+    novos = []
+    for x in questoes_serializadas.split(","):
+        x = x.strip()
+        if x.isdigit():
+            novos.append(int(x))
+    if not novos:
+        novos = list(questoes_ids)
+    if not novos:
+        # nada selecionado: não apaga a prova, volta para a edição
+        return RedirectResponse(f"/provas/{id}/editar", status_code=303)
+
+    conn = get_db()
+    prof = _current_prof_ctx.get()
+    esc = _escopo_disciplinas_prof(conn, prof)
+    if esc["restrito"]:
+        # docente: só aceita questões das suas disciplinas ou que já estavam na prova
+        ja = {r["questao_id"] for r in conn.execute("SELECT questao_id FROM prova_questoes WHERE prova_id = ?", (id,)).fetchall()}
+        ok = {r["id"] for r in conn.execute(
+            f"SELECT id FROM questoes WHERE disciplina_id IN ({','.join('?' * len(esc['ids']))})", list(esc["ids"])).fetchall()}
+        novos = [q for q in novos if q in ok or q in ja]
+    vistos, unicos = set(), []
+    for q in novos:
+        if q not in vistos:
+            vistos.add(q); unicos.append(q)
+
+    conn.execute("UPDATE provas SET titulo = ?, descricao = ? WHERE id = ?",
+                 (titulo.strip(), _sanitizar_html_enunciado(descricao).strip() or None, id))
+    conn.execute("DELETE FROM prova_questoes WHERE prova_id = ?", (id,))
+    for idx, q_id in enumerate(unicos):
+        conn.execute("INSERT INTO prova_questoes (prova_id, questao_id, ordem) VALUES (?, ?, ?)", (id, q_id, idx))
+    conn.commit()
+    conn.close()
+    return RedirectResponse("/provas", status_code=303)
+
+
+@app.post("/provas/{id}/deletar", response_class=HTMLResponse)
+def deletar_prova(id: int):
+    conn = get_db()
+    uso_ativo = conn.execute("SELECT id FROM aplicacoes WHERE prova_id = ?", (id,)).fetchone()
+    if uso_ativo:
+        conn.close()
+        content = """
+        <div style="border: 1px solid var(--red); background: var(--red-bg); padding: 20px; border-radius: 6px; margin-top:20px; color:var(--red);">
+            <h3 style="color:var(--red); margin-top:0;">Operação Impedida</h3>
+            <p>Não é possível deletar esta prova | tarefa porque ela possui <strong>Aplicações</strong> em andamento ou histórico de notas associado a turmas.</p>
+            <p>Se deseja realmente excluí-la, remova primeiro as respectivas aplicações na aba de "Aplicações".</p>
+            <a href="/provas" class="btn" style="margin-top:10px;">Voltar para Provas</a>
+        </div>
+        """
+        return render_page("Erro ao Deletar Prova", content, active="provas")
+        
+    conn.execute("DELETE FROM prova_questoes WHERE prova_id = ?", (id,))
+    conn.execute("DELETE FROM provas WHERE id = ?", (id,))
+    conn.commit()
+    conn.close()
+    return RedirectResponse("/provas", status_code=303)
+
+
+# ==========================================
+#  ROTAS DE TURMAS
+# ==========================================
+
+@app.get("/turmas", response_class=HTMLResponse)
+def listar_turmas(request: Request):
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+    prof = get_current_professor(request)
+    conn = get_db()
+    turmas = conn.execute("SELECT t.id, t.nome, t.ano_letivo, COUNT(a.id) AS total_alunos FROM turmas t LEFT JOIN alunos a ON a.turma_id = t.id GROUP BY t.id ORDER BY t.ano_letivo DESC, t.nome").fetchall()
+    conn.close()
+    if turmas:
+        cards = "".join(f'<a href="/turmas/{t["id"]}" class="card card-link"><div class="card-title">{t["nome"]}</div><div class="card-meta">Ano letivo {t["ano_letivo"]} · {t["total_alunos"]} alunos</div></a>' for t in turmas)
+    else:
+        cards = '<div class="empty">Nenhuma turma cadastrada ainda.</div>'
+    botoes_admin = (
+        '<div class="page-actions"><a href="/turmas/nova" class="btn btn-primary">+ Nova turma</a><a href="/turmas/importar" class="btn">Importar planilha</a></div>'
+        if prof and prof["is_admin"] else
+        '<p class="muted-line" style="font-size:13px;">As turmas são gerenciadas pelo administrador da escola.</p>'
+    )
+    content = f'<div class="page-header"><h1>Turmas</h1>{botoes_admin}</div>{cards}'
+    return render_page("Turmas", content, active="turmas")
+
+
+@app.get("/turmas/nova", response_class=HTMLResponse)
+def form_nova_turma(request: Request):
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+    content = '<div class="page-header"><h1>Nova turma</h1></div><form action="/turmas/nova" method="post"><label>Nome<input type="text" name="nome" required placeholder="Ex: 9º Ano A" autofocus></label><label>Ano letivo<input type="number" name="ano_letivo" required value="2026" min="2020" max="2099"></label><div class="page-actions"><button type="submit" class="btn btn-primary">Cadastrar</button><a href="/turmas" class="btn">Cancelar</a></div></form>'
+    return render_page("Nova turma", content, active="turmas")
+
+
+@app.post("/turmas/nova")
+def criar_turma(request: Request, nome: str = Form(...), ano_letivo: int = Form(...)):
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+    conn = get_db()
+    cursor = conn.execute("INSERT INTO turmas (nome, ano_letivo) VALUES (?, ?)", (nome.strip(), ano_letivo))
+    turma_id = cursor.lastrowid
+    conn.commit()
+    conn.close()
+    return RedirectResponse(f"/turmas/{turma_id}", status_code=303)
+
+@app.get("/turmas/template")
+def baixar_template_excel():
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Alunos"
+    headers = ["Turma", "Ano Letivo", "Número", "Nome", "Raça", "E-mail", "Data de Nascimento"]
+    ws.append(headers)
+    for cell in ws[1]:
+        cell.font = Font(bold=True)
+
+    ws.append(["9º Ano A", 2026, 1, "Maria da Silva", "Parda", "maria@escola.com", "2010-03-15"])
+    ws.append(["9º Ano A", 2026, 2, "João Santos", "Branca", "joao@escola.com", "2010-07-22"])
+    ws.append(["9º Ano B", 2026, 1, "Ana Pereira", "", "", ""])
+
+    larguras = [16, 12, 10, 28, 12, 26, 22]
+    for i, w in enumerate(larguras, start=1):
+        ws.column_dimensions[chr(64 + i)].width = w
+
+    buffer = BytesIO()
+    wb.save(buffer)
+    buffer.seek(0)
+    return StreamingResponse(
+        buffer,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": "attachment; filename=template_alunos.xlsx"},
+    )
+
+
+@app.get("/turmas/importar", response_class=HTMLResponse)
+def form_importar_excel(request: Request):
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+    content = """
+        <div class="page-header">
+            <h1>Importar planilha</h1>
+            <p class="subtitle">Cadastre várias turmas e alunos de uma vez subindo um arquivo Excel.</p>
+        </div>
+        <div class="tip">
+            <strong>Como funciona:</strong> a planilha deve ter as colunas <code>Turma</code>, <code>Ano Letivo</code>, <code>Número</code>, <code>Nome</code>, <code>Raça</code>, <code>E-mail</code>, e <code>Data de Nascimento</code> (na primeira linha como cabeçalho). Cada linha seguinte é um aluno. Turmas que ainda não existem são criadas automaticamente. Alunos com nome já cadastrado na mesma turma são pulados (evita duplicação se você importar a planilha duas vezes).
+        </div>
+
+        <h2>1. Baixar template</h2>
+        <p>Se você ainda não tem a planilha, baixa um modelo pronto com a estrutura certa:</p>
+        <p><a href="/turmas/template" class="btn">Baixar template Excel</a></p>
+
+        <h2>2. Subir planilha preenchida</h2>
+        <form action="/turmas/importar" method="post" enctype="multipart/form-data">
+            <label>
+                Arquivo .xlsx
+                <input type="file" name="arquivo" accept=".xlsx" required>
+            </label>
+            <div class="page-actions">
+                <button type="submit" class="btn btn-primary">Importar</button>
+                <a href="/turmas" class="btn">Cancelar</a>
+            </div>
+        </form>
+    """
+    return render_page("Importar planilha", content, active="turmas")
+
+
+@app.post("/turmas/importar", response_class=HTMLResponse)
+async def importar_excel(request: Request, arquivo: UploadFile = File(...)):
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+    if not arquivo.filename.lower().endswith(".xlsx"):
+        content = """
+            <div class="page-header"><h1>Erro na importação</h1></div>
+            <div class="tip">O arquivo precisa ser .xlsx (Excel moderno).</div>
+            <p><a href="/turmas/importar" class="btn">Voltar</a></p>
+        """
+        return HTMLResponse(render_page("Erro", content, active="turmas"))
+
+    content_bytes = await arquivo.read()
+    try:
+        wb = load_workbook(BytesIO(content_bytes), read_only=True, data_only=True)
+        ws = wb.active
+    except Exception as e:
+        content = f"""
+            <div class="page-header"><h1>Erro ao ler a planilha</h1></div>
+            <div class="tip">{str(e)}</div>
+            <p><a href="/turmas/importar" class="btn">Voltar</a></p>
+        """
+        return HTMLResponse(render_page("Erro", content, active="turmas"))
+
+    rows = list(ws.iter_rows(values_only=True))
+    if len(rows) < 2:
+        content = """
+            <div class="page-header"><h1>Planilha vazia</h1></div>
+            <p>A planilha não contém dados além do cabeçalho.</p>
+            <p><a href="/turmas/importar" class="btn">Voltar</a></p>
+        """
+        return HTMLResponse(render_page("Vazia", content, active="turmas"))
+
+    conn = get_db()
+    turmas_criadas = 0
+    alunos_criados = 0
+    alunos_pulados = 0
+    avisos = []
+
+    for row_num, row in enumerate(rows[1:], start=2):
+        if not row or all(c is None or (isinstance(c, str) and not c.strip()) for c in row):
+            continue
+
+        row = list(row) + [None] * (7 - len(row))
+        turma_nome, ano_letivo_raw, numero_raw, nome, raca, email, data_nasc_raw = row[:7]
+
+        if not turma_nome or not str(turma_nome).strip():
+            avisos.append(f"Linha {row_num}: turma vazia, ignorada")
+            continue
+        if not nome or not str(nome).strip():
+            avisos.append(f"Linha {row_num}: nome vazio, ignorada")
+            continue
+
+        try:
+            ano_letivo = int(ano_letivo_raw) if ano_letivo_raw else 2026
+        except (TypeError, ValueError):
+            avisos.append(f"Linha {row_num}: ano letivo inválido ({ano_letivo_raw}), ignorada")
+            continue
+
+        turma_nome_clean = str(turma_nome).strip()
+        nome_clean = str(nome).strip()
+
+        turma = conn.execute(
+            "SELECT id FROM turmas WHERE nome = ? AND ano_letivo = ?",
+            (turma_nome_clean, ano_letivo),
+        ).fetchone()
+
+        if turma:
+            turma_id = turma["id"]
+        else:
+            cursor = conn.execute(
+                "INSERT INTO turmas (nome, ano_letivo) VALUES (?, ?)",
+                (turma_nome_clean, ano_letivo),
+            )
+            turma_id = cursor.lastrowid
+            turmas_criadas += 1
+
+        existing = conn.execute(
+            "SELECT id FROM alunos WHERE turma_id = ? AND LOWER(nome) = LOWER(?)",
+            (turma_id, nome_clean),
+        ).fetchone()
+        if existing:
+            alunos_pulados += 1
+            continue
+
+        try:
+            numero = int(numero_raw) if numero_raw else None
+        except (TypeError, ValueError):
+            numero = None
+
+        raca_clean = str(raca).strip() if raca else None
+        email_clean = str(email).strip() if email else None
+
+        data_nasc_str = None
+        if data_nasc_raw:
+            if isinstance(data_nasc_raw, (date, datetime)):
+                data_nasc_str = data_nasc_raw.isoformat()[:10]
+            else:
+                s = str(data_nasc_raw).strip()
+                for fmt in ["%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%Y/%m/%d"]:
+                    try:
+                        data_nasc_str = datetime.strptime(s, fmt).date().isoformat()
+                        break
+                    except ValueError:
+                        continue
+                if not data_nasc_str:
+                    avisos.append(f"Linha {row_num}: data '{s}' não reconhecida, gravado vazio")
+
+        codigo = gerar_codigo_aluno(conn)
+        conn.execute(
+            "INSERT INTO alunos (turma_id, nome, numero, codigo_unico, raca, email, data_nascimento) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (turma_id, nome_clean, numero, codigo, raca_clean, email_clean, data_nasc_str),
+        )
+        alunos_criados += 1
+
+    conn.commit()
+    conn.close()
+
+    avisos_html = ""
+    if avisos:
+        items = "".join(f"<li>{a}</li>" for a in avisos)
+        avisos_html = f'<h2>Avisos</h2><ul class="clean">{items}</ul>'
+
+    content = f"""
+        <div class="page-header">
+            <h1>Importação concluída</h1>
+            <p class="subtitle">Resumo do que foi processado.</p>
+        </div>
+        <div class="metric-grid">
+            <div class="metric"><div class="metric-label">Turmas criadas</div><div class="metric-value">{turmas_criadas}</div></div>
+            <div class="metric"><div class="metric-label">Alunos criados</div><div class="metric-value">{alunos_criados}</div></div>
+            <div class="metric"><div class="metric-label">Alunos pulados</div><div class="metric-value">{alunos_pulados}</div></div>
+            <div class="metric"><div class="metric-label">Avisos</div><div class="metric-value">{len(avisos)}</div></div>
+        </div>
+        {avisos_html}
+        <div class="page-actions">
+            <a href="/turmas" class="btn btn-primary">Ver turmas</a>
+            <a href="/turmas/importar" class="btn">Importar outra</a>
+        </div>
+    """
+    return HTMLResponse(render_page("Importação concluída", content, active="turmas"))
+
+
+# ==========================================
+#  PROFESSOR × TURMA × DISCIPLINA (vínculos usados no Boletim)
+# ==========================================
+
+@app.get("/admin/professor-turma", response_class=HTMLResponse)
+def listar_professor_turma(request: Request, professor_id: str = "", turma_id: str = ""):
+    """Tela pra gerenciar quem leciona o quê — a tabela boletim_professor_turma decide
+    quais combinações aparecem no Lançamento Manual, no card 'Alunos que precisam de
+    atenção' de cada docente etc., mas não tinha NENHUMA tela pra editar (só existia via
+    inserção direta no banco) — criado em 11/09/2026, a pedido de Felipe.
+    professor_id/turma_id chegam como string (não Optional[int]) de propósito: quando um
+    dos dois filtros fica em branco, o formulário ainda manda ele na URL como string
+    vazia, e o FastAPI rejeitava isso tentando converter "" pra int direto na assinatura
+    da rota (erro 422) — foi o bug relatado por Felipe (12/09/2026). Convertido na mão
+    logo abaixo, só quando não está vazio.
+    """
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+    professor_id_int = int(professor_id) if professor_id.strip().isdigit() else None
+    turma_id_int = int(turma_id) if turma_id.strip().isdigit() else None
+
+    conn = get_db()
+    sql = """
+        SELECT bpt.id, p.nome AS professor_nome, t.nome AS turma_nome, t.ano_letivo,
+               d.nome AS disciplina_nome, bpt.professor_id, bpt.turma_id, bpt.disciplina_id
+        FROM boletim_professor_turma bpt
+        JOIN professores p ON p.id = bpt.professor_id
+        JOIN turmas t ON t.id = bpt.turma_id
+        JOIN disciplinas d ON d.id = bpt.disciplina_id
+        WHERE 1=1
+    """
+    params = []
+    if professor_id_int:
+        sql += " AND bpt.professor_id = ?"
+        params.append(professor_id_int)
+    if turma_id_int:
+        sql += " AND bpt.turma_id = ?"
+        params.append(turma_id_int)
+    sql += " ORDER BY p.nome, t.nome, d.nome"
+    vinculos = conn.execute(sql, params).fetchall()
+
+    professores_opts = conn.execute("SELECT id, nome FROM professores WHERE status='ativo' ORDER BY nome").fetchall()
+    turmas_opts = conn.execute("SELECT id, nome FROM turmas ORDER BY ano_letivo DESC, nome").fetchall()
+    conn.close()
+
+    filtro_prof_html = '<option value="">Todos</option>' + "".join(
+        f'<option value="{p["id"]}"{" selected" if professor_id_int==p["id"] else ""}>{p["nome"]}</option>' for p in professores_opts
+    )
+    filtro_turma_html = '<option value="">Todas</option>' + "".join(
+        f'<option value="{t["id"]}"{" selected" if turma_id_int==t["id"] else ""}>{t["nome"]}</option>' for t in turmas_opts
+    )
+
+    linhas = ""
+    for v in vinculos:
+        linhas += f"""<tr>
+            <td style="padding:8px;"><input type="checkbox" class="chk-vinculo" name="ids" value="{v['id']}" style="width:auto; margin:0;"></td>
+            <td style="padding:8px;">{v["professor_nome"]}</td>
+            <td style="padding:8px;">{v["turma_nome"]} <span style="color:var(--text-muted); font-size:11px;">({v["ano_letivo"]})</span></td>
+            <td style="padding:8px;">{v["disciplina_nome"]}</td>
+            <td style="padding:8px; white-space:nowrap;">
+                <a href="/admin/professor-turma/{v['id']}/editar" class="btn" style="padding:2px 8px; font-size:11px;">✏️</a>
+            </td>
+        </tr>"""
+    if not linhas:
+        linhas = '<tr><td colspan="5" style="padding:16px; text-align:center; color:var(--text-muted);">Nenhum vínculo encontrado com os filtros selecionados.</td></tr>'
+
+    content = f"""
+        <div class="page-header">
+            <h1>🔗 Professor × Turma</h1>
+            <p class="subtitle">Define quem leciona o quê — usado no Lançamento Manual de notas, dashboards e nos cards de acompanhamento de cada professor. {len(vinculos)} vínculo(s) encontrados.</p>
+        </div>
+        <div class="page-actions" style="margin-bottom:14px;">
+            <a href="/admin/professor-turma/novo" class="btn btn-primary">+ Novo vínculo</a>
+        </div>
+        <form method="get" style="display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end; background:var(--bg-subtle); padding:12px 14px; border-radius:8px; margin-bottom:16px;">
+            <label style="margin:0; flex:1 1 200px;">Professor<select name="professor_id" onchange="this.form.submit();">{filtro_prof_html}</select></label>
+            <label style="margin:0; flex:1 1 160px;">Turma<select name="turma_id" onchange="this.form.submit();">{filtro_turma_html}</select></label>
+            <a href="/admin/professor-turma" class="btn" style="margin:0;">Limpar</a>
+        </form>
+        <form method="post" action="/admin/professor-turma/excluir-varios"
+              onsubmit="if(!document.querySelector('.chk-vinculo:checked')){{alert('Selecione pelo menos um vínculo.'); return false;}} return confirm('Remover os vínculos selecionados? Os professores deixam de ver essas turmas/disciplinas em tudo que depende disso (lançamento de nota, dashboards etc.).');">
+        <table style="width:100%; border-collapse:collapse; font-size:13px;">
+            <thead><tr style="background:var(--bg-subtle);">
+                <th style="padding:8px;"><input type="checkbox" style="width:auto; margin:0;" onclick="document.querySelectorAll('.chk-vinculo').forEach(function(c){{c.checked=this.checked;}}, this)" title="Selecionar todos"></th>
+                <th style="padding:8px; text-align:left;">Professor</th>
+                <th style="padding:8px; text-align:left;">Turma</th>
+                <th style="padding:8px; text-align:left;">Disciplina</th>
+                <th style="padding:8px;"></th>
+            </tr></thead>
+            <tbody>{linhas}</tbody>
+        </table>
+        <div class="page-actions" style="margin-top:14px;">
+            <button type="submit" class="btn" style="color:var(--red); border-color:var(--red);">🗑️ Excluir selecionados</button>
+        </div>
+        </form>
+    """
+    return HTMLResponse(render_page("Professor × Turma", content, active="professor-turma"))
+
+
+def _form_professor_turma_html(action, professor_id="", turma_id="", disciplina_id="", erro=""):
+    conn = get_db()
+    professores_opts = conn.execute("SELECT id, nome FROM professores WHERE status='ativo' ORDER BY nome").fetchall()
+    turmas_opts = conn.execute("SELECT id, nome, ano_letivo FROM turmas ORDER BY ano_letivo DESC, nome").fetchall()
+    disciplinas_opts = conn.execute("SELECT id, nome FROM disciplinas ORDER BY nome").fetchall()
+    conn.close()
+
+    opts_prof = '<option value="">— selecione —</option>' + "".join(
+        f'<option value="{p["id"]}"{" selected" if str(professor_id)==str(p["id"]) else ""}>{p["nome"]}</option>' for p in professores_opts
+    )
+    opts_turma = '<option value="">— selecione —</option>' + "".join(
+        f'<option value="{t["id"]}"{" selected" if str(turma_id)==str(t["id"]) else ""}>{t["nome"]} ({t["ano_letivo"]})</option>' for t in turmas_opts
+    )
+    opts_disc = '<option value="">— selecione —</option>' + "".join(
+        f'<option value="{d["id"]}"{" selected" if str(disciplina_id)==str(d["id"]) else ""}>{d["nome"]}</option>' for d in disciplinas_opts
+    )
+    erro_html = f'<div class="tip" style="background:var(--red-bg); border-color:var(--red); color:var(--red); margin-bottom:14px;">{erro}</div>' if erro else ""
+
+    return f"""
+        {erro_html}
+        <form method="post" action="{action}">
+            <label>Professor<select name="professor_id" required>{opts_prof}</select></label>
+            <label>Turma<select name="turma_id" required>{opts_turma}</select></label>
+            <label>Disciplina<select name="disciplina_id" required>{opts_disc}</select></label>
+            <div class="page-actions">
+                <button type="submit" class="btn btn-primary">Salvar</button>
+                <a href="/admin/professor-turma" class="btn">Cancelar</a>
+            </div>
+        </form>
+    """
+
+
+@app.get("/admin/professor-turma/novo", response_class=HTMLResponse)
+def form_novo_professor_turma(request: Request):
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+    content = f"""
+        <div class="page-header"><h1>+ Novo vínculo Professor × Turma</h1></div>
+        {_form_professor_turma_html("/admin/professor-turma/novo")}
+    """
+    return HTMLResponse(render_page("Novo vínculo", content, active="professor-turma"))
+
+
+@app.post("/admin/professor-turma/novo")
+def criar_professor_turma(request: Request, professor_id: int = Form(...), turma_id: int = Form(...), disciplina_id: int = Form(...)):
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+    conn = get_db()
+    existe = conn.execute(
+        "SELECT 1 FROM boletim_professor_turma WHERE professor_id=? AND turma_id=? AND disciplina_id=?",
+        (professor_id, turma_id, disciplina_id)
+    ).fetchone()
+    if existe:
+        conn.close()
+        content = f"""
+            <div class="page-header"><h1>+ Novo vínculo Professor × Turma</h1></div>
+            {_form_professor_turma_html("/admin/professor-turma/novo", professor_id, turma_id, disciplina_id, erro="Esse vínculo já existe.")}
+        """
+        return HTMLResponse(render_page("Novo vínculo", content, active="professor-turma"))
+    conn.execute(
+        "INSERT INTO boletim_professor_turma (professor_id, turma_id, disciplina_id) VALUES (?, ?, ?)",
+        (professor_id, turma_id, disciplina_id)
+    )
+    conn.commit()
+    conn.close()
+    return RedirectResponse("/admin/professor-turma", status_code=303)
+
+
+@app.get("/admin/professor-turma/{vinculo_id}/editar", response_class=HTMLResponse)
+def form_editar_professor_turma(request: Request, vinculo_id: int):
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+    conn = get_db()
+    v = conn.execute("SELECT * FROM boletim_professor_turma WHERE id=?", (vinculo_id,)).fetchone()
+    conn.close()
+    if not v:
+        return HTMLResponse(render_page("Erro", '<div class="empty">Vínculo não encontrado.</div>', active="professor-turma"))
+    content = f"""
+        <div class="page-header"><h1>✏️ Editar vínculo</h1></div>
+        {_form_professor_turma_html(f"/admin/professor-turma/{vinculo_id}/editar", v["professor_id"], v["turma_id"], v["disciplina_id"])}
+    """
+    return HTMLResponse(render_page("Editar vínculo", content, active="professor-turma"))
+
+
+@app.post("/admin/professor-turma/{vinculo_id}/editar")
+def salvar_edicao_professor_turma(request: Request, vinculo_id: int, professor_id: int = Form(...), turma_id: int = Form(...), disciplina_id: int = Form(...)):
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+    conn = get_db()
+    existe = conn.execute(
+        "SELECT 1 FROM boletim_professor_turma WHERE professor_id=? AND turma_id=? AND disciplina_id=? AND id != ?",
+        (professor_id, turma_id, disciplina_id, vinculo_id)
+    ).fetchone()
+    if existe:
+        conn.close()
+        content = f"""
+            <div class="page-header"><h1>✏️ Editar vínculo</h1></div>
+            {_form_professor_turma_html(f"/admin/professor-turma/{vinculo_id}/editar", professor_id, turma_id, disciplina_id, erro="Já existe outro vínculo igual a esse.")}
+        """
+        return HTMLResponse(render_page("Editar vínculo", content, active="professor-turma"))
+    conn.execute(
+        "UPDATE boletim_professor_turma SET professor_id=?, turma_id=?, disciplina_id=? WHERE id=?",
+        (professor_id, turma_id, disciplina_id, vinculo_id)
+    )
+    conn.commit()
+    conn.close()
+    return RedirectResponse("/admin/professor-turma", status_code=303)
+
+
+@app.post("/admin/professor-turma/{vinculo_id}/excluir")
+def excluir_professor_turma(request: Request, vinculo_id: int):
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+    conn = get_db()
+    conn.execute("DELETE FROM boletim_professor_turma WHERE id=?", (vinculo_id,))
+    conn.commit()
+    conn.close()
+    return RedirectResponse("/admin/professor-turma", status_code=303)
+
+
+@app.post("/admin/professor-turma/excluir-varios")
+def excluir_varios_professor_turma(request: Request, ids: Optional[List[int]] = Form(None)):
+    """Exclusão em lote — pra tirar um professor de várias turmas de uma vez, em vez de
+    clicar excluir uma a uma (12/09/2026, a pedido de Felipe)."""
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+    if not ids:
+        return RedirectResponse("/admin/professor-turma", status_code=303)
+    conn = get_db()
+    for vid in ids:
+        conn.execute("DELETE FROM boletim_professor_turma WHERE id=?", (vid,))
+    conn.commit()
+    conn.close()
+    return RedirectResponse("/admin/professor-turma", status_code=303)
+
+
+# ==========================================
+#  BOLETIM / CONSELHO DE CLASSE
+# ==========================================
+
+BOLETIM_SUBJECT_MAP = {
+    'educacao fisica': 'Ed. Física', 'ed fisica': 'Ed. Física', 'ed. fisica': 'Ed. Física',
+    'ed digital': 'Educação Digital', 'educacao digital': 'Educação Digital', 'ed. digital': 'Educação Digital',
+    'ciencias': 'Ciências', 'historia': 'História', 'geografia': 'Geografia',
+    'ingles': 'Inglês', 'portugues': 'Português', 'matematica': 'Matemática', 'arte': 'Arte',
+    # Variações de nome que aparecem quando a disciplina é criada por outras telas
+    # (banco de questões, vínculo professor×turma) — 22/10/2026: faziam a nota lançada
+    # sumir do boletim (aparecia "—") porque o boletim só lê os nomes padrão.
+    'lingua portuguesa': 'Português', 'l. portuguesa': 'Português', 'lingua port.': 'Português',
+    'lingua inglesa': 'Inglês', 'l. inglesa': 'Inglês', 'ingles.': 'Inglês',
+    'artes': 'Arte', 'educacao artistica': 'Arte', 'arte e cultura': 'Arte',
+    'educacao fisica.': 'Ed. Física', 'ed.fisica': 'Ed. Física', 'edfisica': 'Ed. Física',
+    'ciencias da natureza': 'Ciências', 'ciencias naturais': 'Ciências',
+    'educacao digital.': 'Educação Digital', 'edu. digital': 'Educação Digital',
+    'informatica': 'Educação Digital', 'tecnologia': 'Educação Digital',
+}
+BOLETIM_CANONICAL_SUBJECTS = ['Português', 'Matemática', 'Ciências', 'História', 'Geografia',
+                              'Inglês', 'Arte', 'Ed. Física', 'Educação Digital', 'Geral']
+
+# Mapeamento das siglas do export oficial do e-cidade pra disciplina canônica.
+# Posições fixas no CSV (24/08/2026): colunas exportadas sempre nesta ordem.
+ECIDADE_COLUNAS_DISCIPLINA = [
+    ("LPOR", "Português"), ("EF", "Ed. Física"), ("A", "Arte"), ("MAT", "Matemática"),
+    ("CIE", "Ciências"), ("HIS", "História"), ("GEO", "Geografia"), ("LI", "Inglês"),
+    ("ED", "Educação Digital"),
+]
+ECIDADE_CAMPOS_MINIMOS = 4 + 3 + len(ECIDADE_COLUNAS_DISCIPLINA) * 2 + 1  # Nº,Nome,S,Código + 3 par + 9×(nota,falta) + TF
+
+
+def _ecidade_normalizar(s):
+    """Normalização pra comparação de PREFIXO de nome (o e-cidade trunca nomes em ~20
+    caracteres, e às vezes o corte cai no meio de uma palavra deixando um ponto solto,
+    tipo 'DA S.' em vez de 'DA SILVA' — removemos os pontos pra não travar esse caso)."""
+    return _boletim_normalizar(s).replace(".", "").strip()
+
+
+ECIDADE_CONECTIVOS_NOME = {"de", "da", "do", "dos", "das", "e"}
+
+
+def _ecidade_nome_reduzido(nome_completo):
+    """Reduz um nome completo (como cadastrado no sistema) pro MESMO formato que o
+    e-cidade usa na exportação: primeiro e último nome por extenso, conectivos
+    (de/da/do/dos/das/e) por extenso, e qualquer outro nome do meio vira só a inicial.
+    'Alice Bastos de Oliveira' -> 'alice b de oliveira'
+    'Analice de Jesus da Silva Machado' -> 'analice de j da s machado'
+    Descoberto em 24/08/2026 comparando a exportação real com o cadastro real: o
+    casamento por prefixo simples falhava porque o e-cidade abrevia nomes do meio pra
+    uma letra e o sistema guarda o nome completo — sem essa redução, quase nada batia."""
+    tokens = _ecidade_normalizar(nome_completo).split()
+    if len(tokens) <= 2:
+        return " ".join(tokens)
+    meio_reduzido = [t if t in ECIDADE_CONECTIVOS_NOME else t[0] for t in tokens[1:-1]]
+    return " ".join([tokens[0]] + meio_reduzido + [tokens[-1]])
+
+
+def _ecidade_nome_bate(nome_sistema, nome_csv):
+    """True se o nome do sistema (completo) é compatível com o nome truncado/abreviado
+    do e-cidade — comparando a forma REDUZIDA do nome do sistema com o nome do CSV,
+    tolerando o corte de ~20 caracteres do e-cidade (prefixo em qualquer direção como
+    reforço, pro caso de nomes que não seguem exatamente o padrão)."""
+    reduzido = _ecidade_nome_reduzido(nome_sistema)
+    csv_norm = _ecidade_normalizar(nome_csv)
+    if reduzido.startswith(csv_norm) or csv_norm.startswith(reduzido):
+        return True
+    bruto = _ecidade_normalizar(nome_sistema)
+    return bruto.startswith(csv_norm) or csv_norm.startswith(bruto)
+
+
+def _ecidade_fonetico(t):
+    """Forma "sonora" de um pedaço de nome, para tolerar grafias diferentes entre o e-cidade e o
+    cadastro: Akilla = Akylla, Kauã = Cauã, Thayná = Taina, Matheus = Mateus, Luiz = Luis."""
+    t = t.replace("y", "i").replace("ph", "f").replace("w", "v").replace("k", "c").replace("z", "s").replace("ç", "s")
+    t = re.sub(r"(?<![cln])h", "", t)  # mantém ch / lh / nh
+    t = re.sub(r"(.)\1+", r"\1", t)
+    return t
+
+
+def _ecidade_lev(a, b):
+    """Distância de edição (quantas letras trocar/incluir/tirar)."""
+    if a == b:
+        return 0
+    ant = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        atual = [i]
+        for j, cb in enumerate(b, 1):
+            atual.append(min(ant[j] + 1, atual[j - 1] + 1, ant[j - 1] + (ca != cb)))
+        ant = atual
+    return ant[-1]
+
+
+def _ecidade_token_igual(a, b):
+    fa, fb = _ecidade_fonetico(a), _ecidade_fonetico(b)
+    if fa == fb:
+        return True
+    return len(fa) >= 5 and len(fb) >= 5 and _ecidade_lev(fa, fb) <= 1
+
+
+def _ecidade_semelhanca(nome_sistema, nome_csv):
+    """0 a 1: fração dos nomes do arquivo encontrados no nome do sistema (com tolerância de grafia).
+    O PRIMEIRO nome precisa bater; nomes do meio abreviados ('A.') valem pela inicial; sobrenome a mais
+    no cadastro não atrapalha (09/12/2026)."""
+    ts = [t for t in _ecidade_normalizar(nome_sistema).split() if t not in ECIDADE_CONECTIVOS_NOME]
+    tc = [t for t in _ecidade_normalizar(nome_csv).split() if t not in ECIDADE_CONECTIVOS_NOME]
+    if not ts or not tc or not _ecidade_token_igual(ts[0], tc[0]):
+        return 0.0
+    usados = {0}
+    achados = 1
+    for t in tc[1:]:
+        for j, s_ in enumerate(ts):
+            if j in usados:
+                continue
+            if (len(t) == 1 and s_.startswith(t)) or _ecidade_token_igual(t, s_):
+                usados.add(j)
+                achados += 1
+                break
+    return achados / len(tc)
+
+
+def _ecidade_gravar_aluno(conn, aid, aluno_csv, trimestre, ano, disc_ids):
+    """Grava notas e faltas de um aluno do arquivo. Nota em branco no arquivo não apaga a do sistema.
+    Aluno de Educação Especial (AEE) não recebe nota numérica — só falta (12/09/2026). Retorna (n_notas, n_faltas)."""
+    n_medias = n_faltas = 0
+    aee = conn.execute("SELECT educacao_especial FROM alunos WHERE id=?", (aid,)).fetchone()
+    aee = bool(aee["educacao_especial"]) if aee else False
+    if not aee:
+        for disciplina, valor in aluno_csv["notas"].items():
+            did = disc_ids.get(disciplina)
+            if not did or valor is None:
+                continue
+            ext = 1 if disciplina in (aluno_csv.get("externas") or []) else 0
+            if isinstance(valor, (int, float)):
+                conn.execute("""INSERT INTO boletim_medias (aluno_id, disciplina_id, trimestre, ano, nota, nota_texto, externa)
+                                 VALUES (?,?,?,?,?,NULL,?)
+                                 ON CONFLICT(aluno_id, disciplina_id, trimestre, ano) DO UPDATE SET nota = excluded.nota,
+                                     nota_texto = NULL, externa = excluded.externa""",
+                             (aid, did, trimestre, ano, float(valor), ext))
+            else:
+                conn.execute("""INSERT INTO boletim_medias (aluno_id, disciplina_id, trimestre, ano, nota, nota_texto, externa)
+                                 VALUES (?,?,?,?,NULL,?,?)
+                                 ON CONFLICT(aluno_id, disciplina_id, trimestre, ano) DO UPDATE SET nota = NULL,
+                                     nota_texto = excluded.nota_texto, externa = excluded.externa""",
+                             (aid, did, trimestre, ano, str(valor).strip(), ext))
+            n_medias += 1
+    sig = str(aluno_csv.get("situacao") or "").strip().upper()[:5]
+    if sig:
+        conn.execute("""INSERT INTO ecidade_situacao (aluno_id, ano, trimestre, sigla, atualizado_em) VALUES (?,?,?,?,CURRENT_TIMESTAMP)
+                        ON CONFLICT(aluno_id, ano, trimestre) DO UPDATE SET sigla = excluded.sigla, atualizado_em = CURRENT_TIMESTAMP""",
+                     (aid, ano, trimestre, sig))
+    for disciplina, faltas_val in aluno_csv["faltas"].items():
+        did = disc_ids.get(disciplina)
+        if not did or faltas_val is None:
+            continue
+        conn.execute("""INSERT INTO boletim_faltas (aluno_id, disciplina_id, trimestre, ano, faltas)
+                         VALUES (?,?,?,?,?)
+                         ON CONFLICT(aluno_id, disciplina_id, trimestre, ano) DO UPDATE SET faltas = excluded.faltas""",
+                     (aid, did, trimestre, ano, faltas_val))
+        n_faltas += 1
+    return n_medias, n_faltas
+
+
+def _ecidade_disc_ids(conn):
+    disc_ids = {}
+    for s_ in BOLETIM_CANONICAL_SUBJECTS:
+        row = conn.execute("SELECT id FROM disciplinas WHERE nome = ?", (s_,)).fetchone()
+        disc_ids[s_] = row["id"] if row else conn.execute("INSERT INTO disciplinas (nome) VALUES (?)", (s_,)).lastrowid
+    return disc_ids
+
+
+def _ecidade_parse_csv(content_bytes):
+    """Lê o CSV "Conselho de Classe" exportado do e-cidade.
+    Retorna dict: {turma_detectada, periodo_detectado, alunos: [{num, nome, codigo_rede, situacao,
+    notas: {disciplina: valor_ou_None}, faltas: {disciplina: int_ou_None}, tf, pd}], avisos: [str]}.
+
+    09/12/2026: o e-cidade mudou o arquivo — agora vem em UTF-8, com campos entre aspas e SEM as
+    3 colunas que existiam entre "Código" e a primeira nota. A leitura passou a se guiar pelos
+    NOMES das colunas do cabeçalho ("LPOR NOTA", "LPOR Ft", ..., "ED NIVEL", "TF"), então funciona
+    com o formato novo e com o antigo (que continua tendo a leitura por posição como reserva).
+
+    ARMADILHA CONHECIDA: alunos com parecer descritivo (currículo adaptado / 'PD') podem ter o
+    parecer despejado no meio do CSV, ocupando várias linhas e quebrando a contagem de campos.
+    Isso é detectado pela linha ter menos campos que o esperado e tudo até a próxima linha válida
+    é tratado como parecer (descartado, só um aviso é gerado — decisão de 24/08/2026)."""
+    import re as _re_ecid
+    import csv as _csv_ecid
+
+    texto = None
+    for cod in ("utf-8-sig", "cp1252", "latin-1"):
+        try:
+            texto = content_bytes.decode(cod)
+            break
+        except Exception:
+            continue
+    if texto is None:
+        texto = content_bytes.decode("utf-8", errors="replace")
+
+    def _campos(linha):
+        try:
+            return next(_csv_ecid.reader([linha], delimiter=";", quotechar='"'))
+        except Exception:
+            return linha.split(";")
+
+    def _norm(x):
+        return " ".join(str(x or "").replace('"', "").split()).upper()
+
+    import html as _html_ec
+    linhas = texto.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    avisos = []
+
+    # metadados (turma e período), nas primeiras linhas
+    turma_detectada = None
+    periodo_detectado = None
+    for l in linhas[:15]:
+        junto = " ; ".join(c.strip() for c in _campos(l))
+        if turma_detectada is None:
+            m = _re_ecid.search(r"Turma:\s*([^;]+)", junto)
+            if m:
+                bruto = m.group(1).strip()
+                m2 = _re_ecid.search(r"(\d+)\s*$", bruto)
+                turma_detectada = m2.group(1) if m2 else bruto
+        if periodo_detectado is None:
+            m = _re_ecid.search(r"Per[ií]odo:\s*(\d)", junto, _re_ecid.IGNORECASE)
+            if m:
+                periodo_detectado = int(m.group(1))
+
+    # cabeçalho: linha cuja 1ª coluna é "Nº" e que tem colunas "... NOTA"
+    col = None
+    for l in linhas:
+        cs = [_norm(c) for c in _campos(l)]
+        if cs and cs[0] in ("Nº", "N°", "NO", "N", "NUM") and any(c.endswith(" NOTA") or c.endswith(" NIVEL") for c in cs):
+            col = {"codigo": None, "situacao": None, "tf": None, "disc": {}}
+            for i, c in enumerate(cs):
+                if c in ("CÓDIGO", "CODIGO"):
+                    col["codigo"] = i
+                elif c == "S":
+                    col["situacao"] = i
+                elif c == "TF":
+                    col["tf"] = i
+            for sigla, canon in ECIDADE_COLUNAS_DISCIPLINA:
+                i_nota = next((i for i, c in enumerate(cs) if c in (f"{sigla} NOTA", f"{sigla} NIVEL", f"{sigla} NÍVEL", f"{sigla} CONCEITO")), None)
+                i_falta = next((i for i, c in enumerate(cs) if c in (f"{sigla} FT", f"{sigla} FT.", f"{sigla} FALTAS")), None)
+                col["disc"][canon] = (i_nota, i_falta)
+            break
+
+    if col is not None:
+        usados = [i for par in col["disc"].values() for i in par if i is not None]
+        minimo = (max(usados) + 1) if usados else 4
+        faltando = [canon for canon, (i_n, _) in col["disc"].items() if i_n is None]
+        if faltando:
+            avisos.append("O arquivo não tem coluna de nota para: " + ", ".join(faltando) + " — essas disciplinas não foram importadas.")
+    else:
+        # formato antigo: Nº;Nome;S;Código;3 colunas;LPOR nota;falta;...;TF (por posição)
+        minimo = ECIDADE_CAMPOS_MINIMOS
+        col = {"codigo": 3, "situacao": 2, "tf": 7 + 2 * len(ECIDADE_COLUNAS_DISCIPLINA), "disc": {}}
+        for k, (sigla, canon) in enumerate(ECIDADE_COLUNAS_DISCIPLINA):
+            col["disc"][canon] = (7 + 2 * k, 8 + 2 * k)
+
+    def _pega(cs, i):
+        return cs[i].strip() if i is not None and i < len(cs) else ""
+
+    alunos = []
+    i = 0
+    while i < len(linhas):
+        linha = linhas[i]
+        i += 1
+        if not linha.strip():
+            continue
+        if linha.strip() in ("<script>", "</script>") or "window.close()" in linha:
+            continue
+        campos = _campos(linha)
+        if not campos or not campos[0].strip().isdigit():
+            continue
+        num_aluno = campos[0].strip()
+        nome = " ".join(campos[1].split()) if len(campos) > 1 else "(nome não recuperado)"
+        codigo_rede = _pega(campos, col["codigo"])
+        situacao = _pega(campos, col["situacao"]).upper()
+
+        if len(campos) >= minimo:
+            notas, faltas, externas = {}, {}, []
+            for canon, (i_n, i_f) in col["disc"].items():
+                nota_raw = _pega(campos, i_n)
+                falta_raw = _pega(campos, i_f)
+                if nota_raw.endswith("*") or nota_raw.startswith("*"):
+                    # "*: NOTA EXTERNA" — nota de outra escola/rede lançada no e-cidade
+                    nota_raw = nota_raw.strip("* ").strip()
+                    externas.append(canon)
+                if i_n is None or not nota_raw:
+                    notas[canon] = None
+                else:
+                    try:
+                        notas[canon] = float(nota_raw.replace(",", "."))
+                    except ValueError:
+                        notas[canon] = nota_raw  # categórico (PS/PA/PI/PD solto)
+                if i_f is None:
+                    faltas[canon] = None
+                else:
+                    try:
+                        faltas[canon] = int(falta_raw) if falta_raw else 0
+                    except ValueError:
+                        faltas[canon] = None
+            tf_raw = _pega(campos, col["tf"])
+            try:
+                tf = int(tf_raw) if tf_raw else None
+            except ValueError:
+                tf = None
+            alunos.append({"num": num_aluno, "nome": nome, "codigo_rede": codigo_rede, "situacao": situacao,
+                           "notas": notas, "faltas": faltas, "tf": tf, "pd": False, "externas": externas})
+        else:
+            n_linhas_parecer = 1
+            while i < len(linhas):
+                prox_campos = _campos(linhas[i])
+                if prox_campos and prox_campos[0].strip().isdigit() and len(prox_campos) >= minimo:
+                    break
+                i += 1
+                n_linhas_parecer += 1
+            avisos.append(
+                f"Aluno {num_aluno} ({nome}) tem parecer descritivo no lugar das notas — "
+                f"gravado como 'PD' em todas as disciplinas; o texto do parecer ({n_linhas_parecer} "
+                f"linha(s)) NÃO foi importado (não há campo pra isso no sistema hoje)."
+            )
+            alunos.append({"num": num_aluno, "nome": nome, "codigo_rede": codigo_rede, "situacao": situacao,
+                           "notas": {canon: "PD" for _, canon in ECIDADE_COLUNAS_DISCIPLINA},
+                           "faltas": {canon: None for _, canon in ECIDADE_COLUNAS_DISCIPLINA}, "tf": None, "pd": True})
+
+    # notas em branco por disciplina (o professor ainda não lançou no e-cidade) — sempre com o nome de cada aluno (14/12/2026).
+    # Não entram na conta: parecer descritivo (PD) e quem saiu (TR, TF…) sem nenhuma nota no arquivo (esses são ignorados na importação).
+    if alunos:
+        def _saiu_sem_nota(a):
+            return (a["situacao"] or "") not in ("MA", "") and all(v is None for v in a["notas"].values())
+        avaliaveis = [a for a in alunos if not a["pd"] and not _saiu_sem_nota(a)]
+        for _, canon in ECIDADE_COLUNAS_DISCIPLINA:
+            sem = [a for a in avaliaveis if a["notas"].get(canon) is None]
+            if not sem:
+                continue
+            if len(sem) == len(avaliaveis):
+                avisos.append(f"{canon}: nenhuma nota veio no arquivo (só as faltas). As notas que já estavam no sistema foram mantidas.")
+            else:
+                nomes = ", ".join(f"<strong>{_html_ec.escape(a['nome'])}</strong> (nº{a['num']})" for a in sem)
+                avisos.append(f"{canon}: {len(sem)} aluno(s) sem nota no arquivo — {nomes}. As notas que já estavam no sistema foram mantidas.")
+    fora = [f"{a['nome']} ({a['situacao']})" for a in alunos if a["situacao"] and a["situacao"] not in ("MA", "")]
+    if fora:
+        avisos.append("Alunos com situação diferente de MATRICULADO no e-cidade: " + "; ".join(fora) + ".")
+
+    return {"turma_detectada": turma_detectada, "periodo_detectado": periodo_detectado, "alunos": alunos, "avisos": avisos}
+
+
+def _boletim_normalizar(s):
+    """Remove acentos, baixa caixa, colapsa espaços — mesma ideia do clean() do
+    Google Apps Script original, pra casar nomes mesmo com pequenas diferenças
+    de acentuação/espaçamento entre a planilha e o banco."""
+    s = str(s or "").strip().lower()
+    s = unicodedata.normalize("NFKD", s)
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return " ".join(s.split())
+
+
+def _boletim_normalizar_disciplina(nome):
+    return BOLETIM_SUBJECT_MAP.get(_boletim_normalizar(nome), str(nome or "").strip())
+
+
+def _boletim_disc_id_canonico(conn, disciplina_id):
+    """Dado o id de uma disciplina (do vínculo professor×turma, por exemplo), devolve o id
+    da disciplina PADRÃO do boletim (a que o boletim lê). Cria a padrão se não existir.
+    Se o nome já é o padrão (ou não tem equivalente), devolve o próprio id."""
+    row = conn.execute("SELECT nome FROM disciplinas WHERE id=?", (disciplina_id,)).fetchone()
+    if not row:
+        return disciplina_id
+    canon = _boletim_normalizar_disciplina(row["nome"])
+    if canon == row["nome"] or canon not in BOLETIM_CANONICAL_SUBJECTS:
+        return disciplina_id
+    r = conn.execute("SELECT id FROM disciplinas WHERE nome = ?", (canon,)).fetchone()
+    if r:
+        return r["id"]
+    return conn.execute("INSERT INTO disciplinas (nome) VALUES (?)", (canon,)).lastrowid
+
+
+def _boletim_unificar_disciplinas(conn):
+    """Migração (idempotente, roda no startup): notas e faltas gravadas em disciplinas com
+    nome fora do padrão (ex.: 'Língua Portuguesa', 'Artes', 'Matemática ' com espaço) são
+    movidas para a disciplina padrão que o boletim lê. Se já existir registro na padrão
+    para o mesmo aluno/trimestre/ano, o da padrão é mantido, a menos que esteja vazio.
+    Retorna quantos registros foram movidos."""
+    movidos = 0
+    discs = conn.execute("SELECT id, nome FROM disciplinas WHERE nome NOT LIKE '% | %'").fetchall()
+    for d in discs:
+        canon = _boletim_normalizar_disciplina(d["nome"])
+        if canon == d["nome"] or canon not in BOLETIM_CANONICAL_SUBJECTS:
+            continue
+        destino = _boletim_disc_id_canonico(conn, d["id"])
+        if destino == d["id"]:
+            continue
+        for r in conn.execute("SELECT * FROM boletim_medias WHERE disciplina_id=?", (d["id"],)).fetchall():
+            ex = conn.execute(
+                "SELECT id, nota, nota_texto FROM boletim_medias WHERE aluno_id=? AND disciplina_id=? AND trimestre=? AND ano=?",
+                (r["aluno_id"], destino, r["trimestre"], r["ano"])).fetchone()
+            if ex is None:
+                conn.execute("UPDATE boletim_medias SET disciplina_id=? WHERE id=?", (destino, r["id"]))
+                movidos += 1
+            else:
+                if ex["nota"] is None and not ex["nota_texto"] and (r["nota"] is not None or r["nota_texto"]):
+                    conn.execute("UPDATE boletim_medias SET nota=?, nota_texto=? WHERE id=?", (r["nota"], r["nota_texto"], ex["id"]))
+                    movidos += 1
+                conn.execute("DELETE FROM boletim_medias WHERE id=?", (r["id"],))
+        for r in conn.execute("SELECT * FROM boletim_faltas WHERE disciplina_id=?", (d["id"],)).fetchall():
+            ex = conn.execute(
+                "SELECT id FROM boletim_faltas WHERE aluno_id=? AND disciplina_id=? AND trimestre=? AND ano=?",
+                (r["aluno_id"], destino, r["trimestre"], r["ano"])).fetchone()
+            if ex is None:
+                conn.execute("UPDATE boletim_faltas SET disciplina_id=? WHERE id=?", (destino, r["id"]))
+                movidos += 1
+            else:
+                conn.execute("DELETE FROM boletim_faltas WHERE id=?", (r["id"],))
+    return movidos
+
+
+@app.get("/boletim/diagnostico-aluno", response_class=HTMLResponse)
+def diagnostico_nota_aluno(request: Request, q: str = "", aluno_id: int = 0):
+    """Ferramenta da gestão pra descobrir POR QUE uma nota aparece como '—' no boletim
+    (22/10/2026): mostra o cadastro do aluno e TODAS as notas gravadas pra ele, com o nome
+    bruto da disciplina, trimestre e ano, e aponta o que está faltando."""
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+    conn = get_db()
+    q_norm = _boletim_normalizar(q)
+    achados = []
+    if q_norm and not aluno_id:
+        for a in conn.execute("""SELECT a.id, a.nome, t.nome AS turma, t.ano_letivo FROM alunos a
+                                 LEFT JOIN turmas t ON t.id=a.turma_id ORDER BY a.nome""").fetchall():
+            if q_norm in _boletim_normalizar(a["nome"]):
+                achados.append(a)
+    corpo = ""
+    if achados:
+        itens = "".join(
+            f'<li><a href="/boletim/diagnostico-aluno?aluno_id={a["id"]}">{html.escape(a["nome"])}</a> — turma {html.escape(str(a["turma"] or "?"))} ({a["ano_letivo"]})</li>'
+            for a in achados[:40])
+        corpo += f"<h3>Alunos encontrados</h3><ul>{itens}</ul>"
+    elif q_norm and not aluno_id:
+        corpo += '<div class="tip">Nenhum aluno encontrado com esse nome.</div>'
+    if aluno_id:
+        a = conn.execute("""SELECT a.*, t.nome AS turma_nome, t.ano_letivo FROM alunos a
+                            LEFT JOIN turmas t ON t.id=a.turma_id WHERE a.id=?""", (aluno_id,)).fetchone()
+        if not a:
+            corpo += '<div class="tip">Aluno não encontrado.</div>'
+        else:
+            avisos = []
+            if (a["status"] or "") != "ativo":
+                avisos.append(f"O aluno está com status <strong>{html.escape(str(a['status']))}</strong>: a tela de lançamento manual só mostra alunos <strong>ativos</strong>.")
+            if a["educacao_especial"]:
+                avisos.append("O aluno está marcado como <strong>Educação Especial (AEE)</strong>: a importação do e-cidade <strong>não grava nota</strong> pra ele e o lançamento manual bloqueia o campo de nota enquanto não houver nota. Se ele deve ter nota, desmarque AEE no cadastro do aluno e lance/importe de novo.")
+            rows = conn.execute("""SELECT bm.id, bm.disciplina_id, d.nome AS disc, bm.trimestre, bm.ano, bm.nota, bm.nota_texto
+                                   FROM boletim_medias bm JOIN disciplinas d ON d.id=bm.disciplina_id
+                                   WHERE bm.aluno_id=? ORDER BY bm.ano, bm.trimestre, d.nome""", (aluno_id,)).fetchall()
+            tem = {(_boletim_normalizar_disciplina(r["disc"]), r["trimestre"], r["ano"]) for r in rows
+                   if r["nota"] is not None or (r["nota_texto"] or "").strip()}
+            ano = a["ano_letivo"]
+            faltando = []
+            for disc in BOLETIM_ORDEM_DISCIPLINAS:
+                for t in (1, 2):
+                    if (disc, t, ano) not in tem:
+                        faltando.append(f"{disc} — {t}º tri")
+            if faltando:
+                avisos.append("Sem nota gravada (ano " + str(ano) + "): " + ", ".join(faltando) + ".")
+            anos_notas = sorted({r["ano"] for r in rows})
+            if anos_notas and ano not in anos_notas:
+                avisos.append(f"As notas dele estão no(s) ano(s) {anos_notas}, mas a turma é de {ano}.")
+            linhas = "".join(
+                f'<tr><td style="padding:6px;">{html.escape(r["disc"])} <span style="color:var(--text-muted);">(id {r["disciplina_id"]})</span></td>'
+                f'<td style="padding:6px;text-align:center;">{r["trimestre"]}º</td><td style="padding:6px;text-align:center;">{r["ano"]}</td>'
+                f'<td style="padding:6px;text-align:center;">{"" if r["nota"] is None else r["nota"]}</td>'
+                f'<td style="padding:6px;text-align:center;">{html.escape(r["nota_texto"] or "")}</td></tr>' for r in rows
+            ) or '<tr><td colspan="5" style="padding:10px;">Nenhuma nota gravada para este aluno.</td></tr>'
+            lanc = ""
+            if a["turma_id"]:
+                lanc = " ".join(
+                    f'<a class="btn" style="padding:3px 10px;font-size:11px;" href="/boletim/lancamento-manual/{a["turma_id"]}/{d["id"]}?trimestre=1">{html.escape(d["nome"])} — 1º tri</a>'
+                    for d in conn.execute("SELECT id, nome FROM disciplinas WHERE nome IN (" + ",".join("?"*len(BOLETIM_ORDEM_DISCIPLINAS)) + ")", BOLETIM_ORDEM_DISCIPLINAS).fetchall())
+            avisos_html = "".join(f"<li>{x}</li>" for x in avisos) or "<li>Nada de errado encontrado no cadastro.</li>"
+            corpo += f"""
+            <div class="card" style="padding:16px;margin-bottom:14px;">
+              <h3 style="margin-top:0;">{html.escape(a["nome"])}</h3>
+              <p>Turma {html.escape(str(a["turma_nome"] or "?"))} ({ano}) · status: {html.escape(str(a["status"]))} · AEE: {"sim" if a["educacao_especial"] else "não"} · código da rede: {html.escape(str(a["codigo_rede"] or "—"))}</p>
+              <ul style="line-height:1.7;">{avisos_html}</ul>
+            </div>
+            <table style="width:100%;border-collapse:collapse;font-size:13px;">
+              <thead><tr style="background:var(--bg-subtle);"><th style="padding:6px;text-align:left;">Disciplina (nome gravado)</th><th>Trimestre</th><th>Ano</th><th>Nota</th><th>Conceito</th></tr></thead>
+              <tbody>{linhas}</tbody></table>
+            <p style="margin-top:14px;"><strong>Lançar manualmente (1º trimestre):</strong> {lanc}</p>"""
+    conn.close()
+    content = f"""
+        <div class="page-header"><h1>🔎 Diagnóstico de notas do aluno</h1>
+        <p class="subtitle">Descubra por que uma nota aparece como "—" no boletim.</p></div>
+        <form method="get" style="display:flex;gap:8px;margin-bottom:16px;">
+            <input type="text" name="q" value="{html.escape(q)}" placeholder="Parte do nome do aluno" style="flex:1;">
+            <button class="btn btn-primary" type="submit">Buscar</button>
+        </form>
+        {corpo}"""
+    return HTMLResponse(render_page("Diagnóstico de notas", content, active="lancamento-manual"))
+
+
+def _trimestre_de_lancamento() -> int:
+    """Trimestre que costuma estar sendo lançado nesta época do ano (o lançamento acontece no fim
+    de cada trimestre: até junho → 1º; julho a setembro → 2º; outubro em diante → 3º)."""
+    m = date.today().month
+    return 1 if m <= 6 else 2 if m <= 9 else 3
+
+
+@app.get("/boletim/lancamento-manual", response_class=HTMLResponse)
+def lancamento_manual_lista(request: Request):
+    """Lista as combinações turma+disciplina que o professor pode lançar nota/falta
+    manualmente. Criado em 11/09/2026, URGENTE: o sistema oficial da rede (e-cidade)
+    está fora do ar e os professores precisam de um jeito de registrar a nota final e
+    as faltas do 2º trimestre sem depender dele — escreve direto em boletim_medias e
+    boletim_faltas, as MESMAS tabelas que já alimentam todos os dashboards, o card de
+    'possíveis repetentes' (regra: média T1+T2 < 5,0) e o Conselho de Classe. Por isso
+    não precisa de nenhuma outra tela nova: assim que a nota é salva aqui, já aparece
+    em tudo o mais automaticamente."""
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    sou_gestao = bool(prof.get("is_admin") or prof.get("is_gestor"))
+
+    conn = get_db()
+    if sou_gestao:
+        combos = conn.execute("""
+            SELECT bpt.professor_id, p.nome AS professor_nome, bpt.turma_id, t.nome AS turma_nome,
+                   bpt.disciplina_id, d.nome AS disciplina_nome
+            FROM boletim_professor_turma bpt
+            JOIN professores p ON p.id = bpt.professor_id
+            JOIN turmas t ON t.id = bpt.turma_id
+            JOIN disciplinas d ON d.id = bpt.disciplina_id
+            WHERE d.nome NOT LIKE '% | %'
+            ORDER BY t.nome, d.nome, p.nome
+        """).fetchall()
+    else:
+        combos = conn.execute("""
+            SELECT bpt.professor_id, bpt.turma_id, t.nome AS turma_nome,
+                   bpt.disciplina_id, d.nome AS disciplina_nome
+            FROM boletim_professor_turma bpt
+            JOIN turmas t ON t.id = bpt.turma_id
+            JOIN disciplinas d ON d.id = bpt.disciplina_id
+            WHERE bpt.professor_id = ? AND d.nome NOT LIKE '% | %'
+            ORDER BY t.nome, d.nome
+        """, (prof["id"],)).fetchall()
+    conn.close()
+
+    linhas = ""
+    tri_atual = _trimestre_de_lancamento()
+    for c in combos:
+        extra_nome = f' <span style="color:var(--text-muted); font-size:12px;">— {c["professor_nome"]}</span>' if sou_gestao else ""
+        linhas += f"""
+        <a href="/boletim/lancamento-manual/{c['turma_id']}/{c['disciplina_id']}?trimestre={tri_atual}" class="painel-item painel-item-link">
+            <div class="painel-item-texto"><strong>{c["turma_nome"]}</strong> — {c["disciplina_nome"]}{extra_nome}</div>
+            <div class="painel-item-badge">Lançar {tri_atual}º trim.</div>
+        </a>"""
+    if not linhas:
+        linhas = '<div class="empty" style="padding:14px;">Nenhuma turma/disciplina vinculada a você ainda. Fale com a gestão pra vincular no cadastro de professor×turma.</div>'
+
+    content = f"""
+    <style>
+        .painel-item {{ display:flex; justify-content:space-between; align-items:center; gap:10px;
+            padding:10px 12px; border:1px solid var(--border); border-radius:8px; margin-bottom:6px;
+            background:var(--card); font-size:13px; }}
+        .painel-item-link {{ text-decoration:none; color:inherit; }}
+        .painel-item-badge {{ background:var(--accent-bg); color:var(--accent); padding:2px 8px;
+            border-radius:12px; font-size:11px; font-weight:600; white-space:nowrap; }}
+    </style>
+    <div class="page-header">
+        <h1>📝 Lançamento Manual — Nota Final e Faltas</h1>
+        <p class="subtitle">Escolha a turma/disciplina para lançar ou corrigir a nota do trimestre (dentro da tela dá para trocar o trimestre).</p>
+    </div>
+    {('<p><a href="/boletim/diagnostico-aluno" class="btn">🔎 Diagnóstico: por que a nota de um aluno aparece como —?</a></p>' if sou_gestao else '')}
+    <div class="tip">Isso grava direto no Boletim do sistema — assim que você salvar, já atualiza os dashboards, o risco de repetência e o Conselho de Classe. Dá pra voltar aqui e corrigir quantas vezes precisar.</div>
+    <div style="margin-top:16px;">{linhas}</div>
+    """
+    return HTMLResponse(render_page("Lançamento Manual", content, active="lancamento-manual"))
+
+
+@app.get("/boletim/lancamento-manual/{turma_id}/{disciplina_id}", response_class=HTMLResponse)
+def lancamento_manual_form(request: Request, turma_id: int, disciplina_id: int, trimestre: int = 0, salvo: int = 0):
+    if trimestre not in (1, 2, 3):
+        trimestre = _trimestre_de_lancamento()
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    sou_gestao = bool(prof.get("is_admin") or prof.get("is_gestor"))
+
+    conn = get_db()
+    if not sou_gestao:
+        vinculo = conn.execute(
+            "SELECT 1 FROM boletim_professor_turma WHERE professor_id=? AND turma_id=? AND disciplina_id=?",
+            (prof["id"], turma_id, disciplina_id)
+        ).fetchone()
+        if not vinculo:
+            conn.close()
+            return HTMLResponse(render_page("Sem acesso", '<div class="empty">Você não está vinculado a essa turma/disciplina.</div><a href="/boletim/lancamento-manual" class="btn">Voltar</a>', active="lancamento-manual"))
+
+    turma = conn.execute("SELECT * FROM turmas WHERE id=?", (turma_id,)).fetchone()
+    disciplina = conn.execute("SELECT * FROM disciplinas WHERE id=?", (disciplina_id,)).fetchone()
+    if not turma or not disciplina:
+        conn.close()
+        return HTMLResponse(render_page("Erro", '<div class="empty">Turma ou disciplina não encontrada.</div>', active="lancamento-manual"))
+    if " | " in disciplina["nome"]:
+        # Subdisciplina (ex: "Matemática | Álgebra") — existe só pra organizar o banco de
+        # questões/simulados por sub-área, não é uma disciplina com nota própria no
+        # boletim (11/09/2026, a pedido de Felipe).
+        conn.close()
+        return HTMLResponse(render_page("Sem lançamento aqui", '<div class="empty">Essa é uma subdisciplina usada só pra organizar o banco de questões — não se lança nota nela. A nota vai na disciplina principal.</div><a href="/boletim/lancamento-manual" class="btn">Voltar</a>', active="lancamento-manual"))
+
+    disciplina_id = _boletim_disc_id_canonico(conn, disciplina_id)
+    alunos = conn.execute(
+        "SELECT * FROM alunos WHERE turma_id=? AND status='ativo' ORDER BY numero, nome", (turma_id,)
+    ).fetchall()
+    notas = {r["aluno_id"]: (r["nota"], r["nota_texto"]) for r in conn.execute(
+        "SELECT aluno_id, nota, nota_texto FROM boletim_medias WHERE disciplina_id=? AND trimestre=? AND ano=? AND aluno_id IN (SELECT id FROM alunos WHERE turma_id=?)",
+        (disciplina_id, trimestre, turma["ano_letivo"], turma_id)
+    ).fetchall()}
+    faltas = {r["aluno_id"]: r["faltas"] for r in conn.execute(
+        "SELECT aluno_id, faltas FROM boletim_faltas WHERE disciplina_id=? AND trimestre=? AND ano=? AND aluno_id IN (SELECT id FROM alunos WHERE turma_id=?)",
+        (disciplina_id, trimestre, turma["ano_letivo"], turma_id)
+    ).fetchall()}
+    conn.close()
+
+    # Educação Digital não tem nota numérica — é um CONCEITO (PA/PS/PI), igual já é
+    # tratado na importação do e-cidade. Nesse caso mostra um seletor em vez de campo
+    # numérico, gravando em nota_texto (11/09/2026, a pedido de Felipe).
+    eh_conceito = _boletim_normalizar_disciplina(disciplina["nome"]) == "Educação Digital"
+    opcoes_conceito = ["PA", "PS", "PI"]
+
+    linhas = ""
+    for a in alunos:
+        nota_val, nota_texto_val = notas.get(a["id"], (None, None))
+        faltas_val = faltas.get(a["id"])
+        faltas_str = "" if faltas_val is None else str(faltas_val)
+        # Aluno de Educação Especial (AEE) sem nota lançada ainda pro trimestre: bloqueia
+        # o campo de nota nesse lançamento rápido (a avaliação dele não é numérica aqui)
+        # — 11/09/2026, a pedido de Felipe. Se já existe uma nota registrada (de antes
+        # dessa marcação, por exemplo), mostra normalmente em vez de esconder o dado.
+        bloqueado_aee = bool(a["educacao_especial"]) and nota_val is None and not nota_texto_val
+        if bloqueado_aee:
+            campo_nota_html = '<input type="text" disabled value="Educação Especial — sem nota aqui" style="width:220px; margin:0; color:var(--text-muted); font-size:12px;">'
+        elif eh_conceito:
+            opts = '<option value="">— selecione —</option>' + "".join(
+                f'<option value="{o}"{" selected" if nota_texto_val == o else ""}>{o}</option>' for o in opcoes_conceito
+            )
+            campo_nota_html = f'<select name="nota_{a["id"]}" style="width:110px; margin:0;">{opts}</select>'
+        else:
+            nota_str = "" if nota_val is None else (str(int(nota_val)) if float(nota_val).is_integer() else str(nota_val))
+            campo_nota_html = f'<input type="number" name="nota_{a["id"]}" step="0.1" min="0" max="10" value="{nota_str}" style="width:80px; margin:0;" placeholder="0,0">'
+        selo_aee = ' <span style="background:var(--purple-bg); color:var(--purple); font-size:10px; padding:1px 6px; border-radius:8px; font-weight:600;">AEE</span>' if a["educacao_especial"] else ""
+        linhas += f"""
+        <tr>
+            <td style="padding:8px; font-weight:600;">{a["numero"] or "—"}</td>
+            <td style="padding:8px;">{a["nome"]}{selo_aee}</td>
+            <td style="padding:8px;">{campo_nota_html}</td>
+            <td style="padding:8px;"><input type="number" name="faltas_{a['id']}" step="1" min="0" value="{faltas_str}" style="width:80px; margin:0;" placeholder="0"></td>
+        </tr>"""
+    if not linhas:
+        linhas = '<tr><td colspan="4" style="padding:16px; text-align:center; color:var(--text-muted);">Nenhum aluno ativo cadastrado nessa turma.</td></tr>'
+
+    opts_trimestre = "".join(f'<option value="{t}"{" selected" if t==trimestre else ""}>{t}º Trimestre</option>' for t in (1, 2, 3))
+    aviso_salvo = '<div class="tip" style="background:var(--green-bg); border-color:var(--green); margin-bottom:14px;">✓ Salvo com sucesso.</div>' if salvo else ""
+    coluna_nota_label = "Conceito (PA/PS/PI)" if eh_conceito else "Nota Final"
+    texto_ajuda = "Preencha só o Conceito e as Faltas do trimestre" if eh_conceito else "Preencha só a Nota Final e as Faltas do trimestre"
+
+    content = f"""
+        <div class="page-header">
+            <h1>📝 {turma["nome"]} — {disciplina["nome"]}</h1>
+            <p class="subtitle">Ano letivo {turma["ano_letivo"]}. {texto_ajuda} — pode deixar em branco quem você ainda não for lançar agora.</p>
+        </div>
+        {aviso_salvo}
+        <form method="get" action="/boletim/lancamento-manual/{turma_id}/{disciplina_id}" style="margin-bottom:14px;">
+            <label style="max-width:220px;">Trimestre
+                <select name="trimestre" onchange="this.form.submit();">{opts_trimestre}</select>
+            </label>
+        </form>
+        <form method="post" action="/boletim/lancamento-manual/{turma_id}/{disciplina_id}">
+            <input type="hidden" name="trimestre" value="{trimestre}">
+            <div style="overflow-x:auto;">
+            <table style="width:100%; border-collapse:collapse; font-size:13px;">
+                <thead><tr style="background:var(--bg-subtle);">
+                    <th style="padding:8px; text-align:left;">Nº</th>
+                    <th style="padding:8px; text-align:left;">Aluno</th>
+                    <th style="padding:8px; text-align:left;">{coluna_nota_label}</th>
+                    <th style="padding:8px; text-align:left;">Faltas</th>
+                </tr></thead>
+                <tbody>{linhas}</tbody>
+            </table>
+            </div>
+            <div class="page-actions" style="margin-top:16px;">
+                <button type="submit" class="btn btn-primary">💾 Salvar</button>
+                <a href="/boletim/lancamento-manual" class="btn">Voltar</a>
+            </div>
+        </form>
+    """
+    return HTMLResponse(render_page(f"{turma['nome']} — {disciplina['nome']}", content, active="lancamento-manual"))
+
+
+@app.post("/boletim/lancamento-manual/{turma_id}/{disciplina_id}")
+async def lancamento_manual_salvar(request: Request, turma_id: int, disciplina_id: int):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    sou_gestao = bool(prof.get("is_admin") or prof.get("is_gestor"))
+
+    conn = get_db()
+    if not sou_gestao:
+        vinculo = conn.execute(
+            "SELECT 1 FROM boletim_professor_turma WHERE professor_id=? AND turma_id=? AND disciplina_id=?",
+            (prof["id"], turma_id, disciplina_id)
+        ).fetchone()
+        if not vinculo:
+            conn.close()
+            return RedirectResponse("/boletim/lancamento-manual", status_code=303)
+
+    turma = conn.execute("SELECT ano_letivo FROM turmas WHERE id=?", (turma_id,)).fetchone()
+    disciplina = conn.execute("SELECT nome FROM disciplinas WHERE id=?", (disciplina_id,)).fetchone()
+    if not turma or not disciplina or " | " in disciplina["nome"]:
+        conn.close()
+        return RedirectResponse("/boletim/lancamento-manual", status_code=303)
+    ano_letivo = turma["ano_letivo"]
+    disciplina_id = _boletim_disc_id_canonico(conn, disciplina_id)
+    eh_conceito = _boletim_normalizar_disciplina(disciplina["nome"]) == "Educação Digital"
+
+    form = await request.form()
+    trimestre = int(form.get("trimestre") or 2)
+    alunos = conn.execute("SELECT id, educacao_especial FROM alunos WHERE turma_id=? AND status='ativo'", (turma_id,)).fetchall()
+
+    for a in alunos:
+        aluno_id = a["id"]
+        nota_raw = (form.get(f"nota_{aluno_id}") or "").strip()
+
+        if nota_raw and a["educacao_especial"]:
+            # Defesa em profundidade: o campo vem desabilitado na tela pra aluno AEE sem
+            # nota ainda, mas confere de novo aqui — se por algum motivo o valor chegou
+            # (campo manipulado), ignora e não regrava por cima do que já pode existir.
+            existe_nota = conn.execute(
+                "SELECT 1 FROM boletim_medias WHERE aluno_id=? AND disciplina_id=? AND trimestre=? AND ano=?",
+                (aluno_id, disciplina_id, trimestre, ano_letivo)
+            ).fetchone()
+            if not existe_nota:
+                nota_raw = ""
+
+        if nota_raw and eh_conceito:
+            # Educação Digital é conceito (PA/PS/PI), não número — grava em nota_texto,
+            # igual já é feito na importação do e-cidade (11/09/2026).
+            conn.execute("""
+                INSERT INTO boletim_medias (aluno_id, disciplina_id, trimestre, ano, nota, nota_texto)
+                VALUES (?, ?, ?, ?, NULL, ?)
+                ON CONFLICT(aluno_id, disciplina_id, trimestre, ano) DO UPDATE SET nota=NULL, nota_texto=excluded.nota_texto
+            """, (aluno_id, disciplina_id, trimestre, ano_letivo, nota_raw))
+        elif nota_raw:
+            nota_raw_num = nota_raw.replace(",", ".")
+            try:
+                nota_val = float(nota_raw_num)
+            except ValueError:
+                nota_val = None
+            if nota_val is not None:
+                conn.execute("""
+                    INSERT INTO boletim_medias (aluno_id, disciplina_id, trimestre, ano, nota, nota_texto)
+                    VALUES (?, ?, ?, ?, ?, NULL)
+                    ON CONFLICT(aluno_id, disciplina_id, trimestre, ano) DO UPDATE SET nota=excluded.nota, nota_texto=NULL
+                """, (aluno_id, disciplina_id, trimestre, ano_letivo, nota_val))
+
+        faltas_raw = (form.get(f"faltas_{aluno_id}") or "").strip()
+        if faltas_raw:
+            try:
+                faltas_val = int(faltas_raw)
+            except ValueError:
+                faltas_val = None
+            if faltas_val is not None:
+                conn.execute("""
+                    INSERT INTO boletim_faltas (aluno_id, disciplina_id, trimestre, ano, faltas)
+                    VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(aluno_id, disciplina_id, trimestre, ano) DO UPDATE SET faltas=excluded.faltas
+                """, (aluno_id, disciplina_id, trimestre, ano_letivo, faltas_val))
+
+    conn.commit()
+    conn.close()
+    return RedirectResponse(f"/boletim/lancamento-manual/{turma_id}/{disciplina_id}?trimestre={trimestre}&salvo=1", status_code=303)
+
+
+@app.get("/boletim/painel-lancamentos", response_class=HTMLResponse)
+def painel_lancamentos(request: Request, trimestre: int = 2):
+    """Painel de acompanhamento pra gestão/admin: % de turma×disciplina com nota
+    completamente lançada, e quais faltam — não entra subdisciplina (11/09/2026, a
+    pedido de Felipe, junto com a urgência do lançamento manual)."""
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+
+    conn = get_db()
+    combos_raw = conn.execute("""
+        SELECT bpt.turma_id, t.nome AS turma_nome, t.ano_letivo,
+               bpt.disciplina_id, d.nome AS disciplina_nome,
+               p.nome AS professor_nome
+        FROM boletim_professor_turma bpt
+        JOIN turmas t ON t.id = bpt.turma_id
+        JOIN disciplinas d ON d.id = bpt.disciplina_id
+        LEFT JOIN professores p ON p.id = bpt.professor_id
+        WHERE d.nome NOT LIKE '% | %'
+        ORDER BY t.nome, d.nome
+    """).fetchall()
+
+    agrupado = {}
+    for c in combos_raw:
+        chave = (c["turma_id"], c["disciplina_id"])
+        if chave not in agrupado:
+            agrupado[chave] = {
+                "turma_id": c["turma_id"], "turma_nome": c["turma_nome"], "ano_letivo": c["ano_letivo"],
+                "disciplina_id": c["disciplina_id"], "disciplina_nome": c["disciplina_nome"], "professores": [],
+            }
+        if c["professor_nome"] and c["professor_nome"] not in agrupado[chave]["professores"]:
+            agrupado[chave]["professores"].append(c["professor_nome"])
+
+    resultado = []
+    for combo in agrupado.values():
+        total_alunos = conn.execute(
+            "SELECT COUNT(*) c FROM alunos WHERE turma_id=? AND status='ativo'", (combo["turma_id"],)
+        ).fetchone()["c"]
+        if total_alunos == 0:
+            continue
+        did_canon = _boletim_disc_id_canonico(conn, combo["disciplina_id"])
+        lancados = conn.execute("""
+            SELECT COUNT(*) c FROM boletim_medias bm
+            JOIN alunos a ON a.id = bm.aluno_id
+            WHERE a.turma_id=? AND a.status='ativo' AND bm.disciplina_id=? AND bm.trimestre=? AND bm.ano=?
+            AND (bm.nota IS NOT NULL OR bm.nota_texto IS NOT NULL)
+        """, (combo["turma_id"], did_canon, trimestre, combo["ano_letivo"])).fetchone()["c"]
+        # Alunos de Educação Especial (AEE) ainda sem nota não entram no total esperado —
+        # eles não são avaliados por nota numérica aqui, então não devem contar como
+        # "pendente" (11/09/2026, a pedido de Felipe).
+        aee_sem_nota = conn.execute("""
+            SELECT COUNT(*) c FROM alunos a
+            WHERE a.turma_id=? AND a.status='ativo' AND a.educacao_especial=1
+            AND NOT EXISTS (
+                SELECT 1 FROM boletim_medias bm WHERE bm.aluno_id=a.id AND bm.disciplina_id=? AND bm.trimestre=? AND bm.ano=?
+                AND (bm.nota IS NOT NULL OR bm.nota_texto IS NOT NULL)
+            )
+        """, (combo["turma_id"], did_canon, trimestre, combo["ano_letivo"])).fetchone()["c"]
+        total_esperado = max(total_alunos - aee_sem_nota, 0)
+        combo["lancados"] = lancados
+        combo["total"] = total_esperado
+        combo["total_turma"] = total_alunos
+        # Regra combinada: 100% do esperado (já sem contar AEE sem nota) é completo. Como
+        # rede de segurança pra quando ainda sobra 1-2 nota de aluno não avaliado por
+        # outro motivo que não ficou marcado como AEE, mais de 50% lançado também conta
+        # como completo (11/09/2026, a pedido de Felipe — evita ficar "pendente" pra
+        # sempre por causa de 1-2 alunos que realmente não serão avaliados).
+        combo["completo"] = total_esperado > 0 and (lancados >= total_esperado or lancados / total_esperado > 0.5)
+        resultado.append(combo)
+    conn.close()
+
+    resultado.sort(key=lambda c: (c["completo"], c["turma_nome"], c["disciplina_nome"]))
+    total_combos = len(resultado)
+    completos = sum(1 for c in resultado if c["completo"])
+    percentual = round(100 * completos / total_combos) if total_combos else 0
+    cor_barra = "var(--red)" if percentual < 34 else ("var(--orange)" if percentual < 90 else "var(--green)")
+
+    linhas = ""
+    for c in resultado:
+        profs = ", ".join(c["professores"]) or "— sem professor vinculado —"
+        status_label = "✅ Completo" if c["completo"] else "⚠️ Pendente"
+        status_cor = "var(--green)" if c["completo"] else "var(--orange)"
+        nota_aee = f' <span style="color:var(--purple); font-size:11px;" title="Alunos AEE sem nota, não contam no total">({c["total_turma"] - c["total"]} AEE)</span>' if c["total_turma"] > c["total"] else ""
+        linhas += f"""
+        <tr>
+            <td style="padding:8px;">{c["turma_nome"]}</td>
+            <td style="padding:8px;">{c["disciplina_nome"]}</td>
+            <td style="padding:8px; font-size:12px; color:var(--text-muted);">{profs}</td>
+            <td style="padding:8px; text-align:center;">{c["lancados"]}/{c["total"]}{nota_aee}</td>
+            <td style="padding:8px; color:{status_cor}; font-weight:600;">{status_label}</td>
+            <td style="padding:8px;"><a href="/boletim/lancamento-manual/{c['turma_id']}/{c['disciplina_id']}?trimestre={trimestre}" class="btn" style="padding:3px 10px; font-size:11px;">Abrir</a></td>
+        </tr>"""
+    if not linhas:
+        linhas = '<tr><td colspan="6" style="padding:16px; text-align:center; color:var(--text-muted);">Nenhuma turma/disciplina vinculada ainda em Professor×Turma.</td></tr>'
+
+    opts_trimestre = "".join(f'<option value="{t}"{" selected" if t==trimestre else ""}>{t}º Trimestre</option>' for t in (1, 2, 3))
+
+    content = f"""
+        <div class="page-header">
+            <h1>📊 Painel de Lançamentos — Nota e Falta</h1>
+            <p class="subtitle">Acompanhe quais turmas/disciplinas já lançaram o trimestre e quais ainda faltam.</p>
+        </div>
+        <form method="get" style="max-width:220px; margin-bottom:16px;">
+            <label>Trimestre<select name="trimestre" onchange="this.form.submit();">{opts_trimestre}</select></label>
+        </form>
+        <div class="card" style="padding:16px; margin-bottom:20px;">
+            <div style="display:flex; align-items:center; gap:12px; margin-bottom:6px;">
+                <div style="flex:1; background:var(--bg-subtle); border-radius:6px; height:18px; overflow:hidden;">
+                    <div style="width:{percentual}%; background:{cor_barra}; height:100%;"></div>
+                </div>
+                <strong style="white-space:nowrap; font-size:16px;">{percentual}%</strong>
+            </div>
+            <p style="font-size:13px; color:var(--text-muted); margin:0;">{completos} de {total_combos} turma(s)×disciplina(s) com o {trimestre}º trimestre 100% lançado.</p>
+        </div>
+        <table style="width:100%; border-collapse:collapse; font-size:13px;">
+            <thead><tr style="background:var(--bg-subtle);">
+                <th style="padding:8px; text-align:left;">Turma</th>
+                <th style="padding:8px; text-align:left;">Disciplina</th>
+                <th style="padding:8px; text-align:left;">Professor(es)</th>
+                <th style="padding:8px;">Alunos lançados</th>
+                <th style="padding:8px; text-align:left;">Status</th>
+                <th style="padding:8px;"></th>
+            </tr></thead>
+            <tbody>{linhas}</tbody>
+        </table>
+    """
+    return HTMLResponse(render_page("Painel de Lançamentos", content, active="painel-lancamentos"))
+
+
+@app.get("/boletim/importar-ecidade", response_class=HTMLResponse)
+def form_importar_ecidade(request: Request):
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+    conn = get_db()
+    turmas = conn.execute("SELECT id, nome, ano_letivo FROM turmas ORDER BY ano_letivo DESC, nome").fetchall()
+    conn.close()
+    opts_turmas = "".join(f'<option value="{t["id"]}">{t["nome"]} ({t["ano_letivo"]})</option>' for t in turmas)
+    content = f"""
+        <div class="page-header">
+            <h1>📥 Importar CSV do e-cidade (Conselho de Classe)</h1>
+            <p class="subtitle">Sobe o CSV exportado direto da plataforma oficial da rede (e-cidade) — o mesmo arquivo que vem com as notas lançadas pelos professores.</p>
+        </div>
+        <div class="tip">
+            <strong>Como funciona:</strong> o arquivo já traz a turma no cabeçalho — o sistema tenta detectar
+            automaticamente, mas confirme abaixo antes de importar. Os alunos são casados com os que
+            <strong>já existem</strong> no sistema — nenhum aluno novo é criado aqui. Na primeira importação de
+            cada turma, o casamento é feito por nome (o e-cidade trunca nomes longos, então usamos
+            correspondência por início do nome); o código oficial do aluno é gravado automaticamente pra que as
+            próximas importações dessa turma casem direto por ele, sem depender do nome de novo. Alunos com
+            parecer descritivo (currículo adaptado) entram como "PD" em todas as disciplinas — o texto do
+            parecer não é importado. Rodar de novo pra mesma turma/trimestre <strong>atualiza</strong> os
+            valores (não duplica).
+        </div>
+        <form action="/boletim/importar-ecidade" method="post" enctype="multipart/form-data">
+            <div style="display:flex; flex-wrap:wrap; gap:14px; align-items:flex-end;">
+                <label style="margin:0; flex:1 1 160px;">Trimestre
+                    <select name="trimestre" required>
+                        <option value="1">1º Trimestre</option>
+                        <option value="2">2º Trimestre</option>
+                        <option value="3">3º Trimestre</option>
+                    </select>
+                </label>
+                <label style="margin:0; flex:1 1 120px;">Ano
+                    <input type="number" name="ano" value="2026" required>
+                </label>
+                <label style="margin:0; flex:1 1 220px;">Turma
+                    <select name="turma_id" required>
+                        <option value="">— selecione —</option>
+                        {opts_turmas}
+                    </select>
+                </label>
+                <label style="margin:0; flex:1 1 220px;">Arquivo CSV do e-cidade
+                    <input type="file" name="arquivo" accept=".csv" required>
+                </label>
+            </div>
+            <div class="page-actions">
+                <button type="submit" class="btn btn-primary">Importar</button>
+                <a href="/painel-gestao" class="btn">Cancelar</a>
+            </div>
+        </form>
+    """
+    return render_page("Importar e-cidade", content, active="boletim-importar")
+
+
+@app.post("/boletim/importar-ecidade", response_class=HTMLResponse)
+async def importar_ecidade(request: Request, trimestre: int = Form(...), ano: int = Form(...), turma_id: int = Form(...), arquivo: UploadFile = File(...)):
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+    if not arquivo.filename.lower().endswith(".csv"):
+        content = '<div class="page-header"><h1>Erro</h1></div><div class="tip">O arquivo precisa ser .csv (o export direto do e-cidade).</div><p><a href="/boletim/importar-ecidade" class="btn">Voltar</a></p>'
+        return HTMLResponse(render_page("Erro", content, active=""))
+
+    content_bytes = await arquivo.read()
+    resultado = _ecidade_parse_csv(content_bytes)
+    avisos = list(resultado["avisos"])
+
+    conn = get_db()
+    turma = conn.execute("SELECT * FROM turmas WHERE id = ?", (turma_id,)).fetchone()
+    if not turma:
+        conn.close()
+        return RedirectResponse("/boletim/importar-ecidade", status_code=303)
+
+    # Trava (14/12/2026): arquivo de outro trimestre NÃO é aceito — nada é gravado.
+    bloqueio = ""
+    per = resultado.get("periodo_detectado")
+    if per and per != trimestre:
+        bloqueio = (f"O arquivo enviado é do <strong>{per}º trimestre</strong> (está escrito no cabeçalho do arquivo do e-cidade), "
+                    f"mas você escolheu importar o <strong>{trimestre}º trimestre</strong>."
+                    + (" Parece um arquivo de <strong>trimestre anterior</strong>." if per < trimestre else ""))
+    elif not per and trimestre > 1:
+        # arquivo sem a linha "Período": compara com as notas do trimestre anterior já gravadas
+        cod_ec = {a["codigo_rede"]: a["id"] for a in conn.execute("SELECT id, codigo_rede FROM alunos WHERE turma_id = ? AND codigo_rede IS NOT NULL AND codigo_rede != ''", (turma_id,))}
+        nom_ec = {_loc_chave(a["nome"]): a["id"] for a in conn.execute("SELECT id, nome FROM alunos WHERE turma_id = ?", (turma_id,))}
+        disc_ec = _ecidade_disc_ids(conn)
+        iguais = total_cmp = 0
+        for a in resultado["alunos"]:
+            aid_ec = cod_ec.get(a["codigo_rede"]) if a["codigo_rede"] else None
+            aid_ec = aid_ec or nom_ec.get(_loc_chave(a["nome"]))
+            if not aid_ec:
+                continue
+            for canon, valor in a["notas"].items():
+                if not isinstance(valor, (int, float)) or canon not in disc_ec:
+                    continue
+                r_ant = conn.execute("SELECT nota FROM boletim_medias WHERE aluno_id=? AND disciplina_id=? AND trimestre=? AND ano=?",
+                                     (aid_ec, disc_ec[canon], trimestre - 1, ano)).fetchone()
+                if r_ant and r_ant["nota"] is not None:
+                    total_cmp += 1
+                    iguais += 1 if abs(float(r_ant["nota"]) - float(valor)) < 0.001 else 0
+        if total_cmp >= 10 and iguais / total_cmp >= 0.9:
+            bloqueio = (f"O arquivo não diz de qual trimestre é, mas <strong>{iguais} de {total_cmp} notas são idênticas às do {trimestre - 1}º trimestre</strong> "
+                        f"já gravadas no sistema. Parece um arquivo de <strong>trimestre anterior</strong>.")
+    if bloqueio:
+        conn.close()
+        content = f"""<div class="page-header"><h1>❌ Importação não realizada</h1></div>
+            <div class="tip" style="background:var(--red-bg, #fef2f2); border-color:var(--red, #dc2626); font-size:14px; line-height:1.6;">
+              <strong>Turma {html.escape(str(turma['nome']))} — nada foi gravado.</strong><br>{bloqueio}<br><br>
+              Confira no e-cidade se exportou o relatório do trimestre certo (campo “Período”) e importe de novo.
+              Se o arquivo estiver certo, volte e escolha o trimestre correspondente.</div>
+            <p style="margin-top:14px;"><a href="/boletim/importar-ecidade" class="btn btn-primary">↩️ Voltar para a importação</a></p>"""
+        return HTMLResponse(render_page("Importação não realizada", content, active="boletim-importar"))
+    if resultado["turma_detectada"] and str(resultado["turma_detectada"]) != str(turma["nome"]):
+        avisos.append(
+            f"O arquivo indica turma '{resultado['turma_detectada']}', mas você selecionou "
+            f"'{turma['nome']}'. Conferido? Segui com a turma que você selecionou."
+        )
+
+    disc_ids = _ecidade_disc_ids(conn)
+
+    # Casamento: 1) código da rede  2) nome (forma reduzida/prefixo, como o e-cidade antigo)
+    # 3) nome parecido (tolerante a grafia: Akilla = Akylla, sobrenome a mais) — 09/12/2026
+    alunos_turma = conn.execute("""SELECT id, nome, codigo_rede FROM alunos WHERE turma_id = ?
+                                   AND COALESCE(remanejado,0) = 0""", (turma_id,)).fetchall()
+    por_codigo_rede = {a["codigo_rede"]: a["id"] for a in alunos_turma if a["codigo_rede"]}
+    candidatos_nome = [(a["id"], a["nome"]) for a in alunos_turma]
+    nome_por_id = {a["id"]: a["nome"] for a in alunos_turma}
+
+    n_medias = n_faltas = n_pd = n_codigo_gravado = 0
+    nao_casados = []
+    pendentes = []        # alunos do arquivo sem par no sistema (a gestão liga na hora)
+    parecidos = []        # casados pelo nome parecido (para conferência)
+    ja_usados = set()
+    ordem = []
+
+    for aluno_csv in resultado["alunos"]:
+        aid = por_codigo_rede.get(aluno_csv["codigo_rede"]) if aluno_csv["codigo_rede"] else None
+        ordem.append([aluno_csv, aid, "codigo" if aid else None])
+        if aid:
+            ja_usados.add(aid)
+    for item in ordem:
+        aluno_csv, aid, _ = item
+        if aid:
+            continue
+        matches = [cid for cid, nome_sistema in candidatos_nome
+                   if cid not in ja_usados and _ecidade_nome_bate(nome_sistema, aluno_csv["nome"])]
+        if len(matches) == 1:
+            item[1], item[2] = matches[0], "nome"
+            ja_usados.add(matches[0])
+    for item in ordem:
+        aluno_csv, aid, _ = item
+        if aid:
+            continue
+        notas_ = sorted(((_ecidade_semelhanca(nome_sistema, aluno_csv["nome"]), cid) for cid, nome_sistema in candidatos_nome
+                         if cid not in ja_usados), reverse=True)
+        if notas_ and notas_[0][0] >= 0.75 and (len(notas_) == 1 or notas_[1][0] < notas_[0][0]):
+            item[1], item[2] = notas_[0][1], "parecido"
+            ja_usados.add(notas_[0][1])
+            parecidos.append(f"{aluno_csv['nome']} (arquivo) → {nome_por_id[notas_[0][1]]} (sistema)")
+
+    for aluno_csv, aid, como in ordem:
+        if not aid:
+            sit = (aluno_csv.get("situacao") or "").upper()
+            if sit and sit != "MA" and not any(v is not None and v != "PD" for v in aluno_csv["notas"].values()):
+                nao_casados.append(f"{aluno_csv['nome']} (nº{aluno_csv['num']}) — situação {sit} no e-cidade e sem notas, ignorado")
+                continue
+            pendentes.append(aluno_csv)
+            continue
+        if como in ("nome", "parecido") and aluno_csv["codigo_rede"]:
+            conn.execute("UPDATE alunos SET codigo_rede = ? WHERE id = ?", (aluno_csv["codigo_rede"], aid))
+            n_codigo_gravado += 1
+        if aluno_csv["pd"]:
+            n_pd += 1
+        a_, f_ = _ecidade_gravar_aluno(conn, aid, aluno_csv, trimestre, ano, disc_ids)
+        n_medias += a_
+        n_faltas += f_
+
+    if parecidos:
+        avisos.append(f"{len(parecidos)} aluno(s) casados pelo nome parecido (grafia diferente entre o e-cidade e o sistema) — confira: "
+                      + "; ".join(parecidos))
+    livres = [(a["id"], a["nome"]) for a in alunos_turma if a["id"] not in ja_usados]
+    form_pend = ""
+    if pendentes:
+        import json as _json_ec
+        linhas_p = ""
+        for k, a in enumerate(pendentes):
+            import difflib as _dl_ec
+            sug = sorted(((max(_ecidade_semelhanca(n, a["nome"]),
+                                _dl_ec.SequenceMatcher(None, _ecidade_normalizar(n), _ecidade_normalizar(a["nome"])).ratio()), i_)
+                          for i_, n in livres), reverse=True)
+            sug_id = sug[0][1] if sug and sug[0][0] >= 0.7 else None
+            opts = '<option value="">— não importar —</option>' + "".join(
+                f'<option value="{i_}"{" selected" if i_ == sug_id else ""}>{html.escape(n)}</option>' for i_, n in sorted(livres, key=lambda x: x[1]))
+            dados = html.escape(_json_ec.dumps(a, ensure_ascii=False))
+            linhas_p += (f'<tr><td style="padding:6px;">{html.escape(a["num"])}</td><td style="padding:6px;"><strong>{html.escape(a["nome"])}</strong>'
+                         f'<div style="font-size:11px;color:var(--text-muted);">código {html.escape(a["codigo_rede"] or "—")}</div></td>'
+                         f'<td style="padding:6px;"><select name="liga_{k}" style="margin:0;">{opts}</select>'
+                         f'<input type="hidden" name="dados_{k}" value="{dados}"></td></tr>')
+        form_pend = f"""
+        <form method="post" action="/boletim/importar-ecidade/ligar" class="card" style="padding:14px 16px;margin-top:16px;border:2px solid var(--orange);">
+          <div style="font-weight:700;margin-bottom:4px;">🔗 {len(pendentes)} aluno(s) do arquivo não foram encontrados na turma — ligue cada um ao aluno certo</div>
+          <div style="font-size:12px;color:var(--text-muted);margin-bottom:8px;">O sistema já sugere o nome mais parecido. Ao salvar, as notas e faltas desses alunos
+            são gravadas agora e o código da rede fica guardado — nas próximas importações eles casam sozinhos.</div>
+          <input type="hidden" name="trimestre" value="{trimestre}"><input type="hidden" name="ano" value="{ano}">
+          <input type="hidden" name="turma_id" value="{turma_id}"><input type="hidden" name="n" value="{len(pendentes)}">
+          <table style="width:100%;border-collapse:collapse;font-size:13px;"><thead><tr><th style="padding:6px;">Nº</th>
+            <th style="padding:6px;text-align:left;">No arquivo do e-cidade</th><th style="padding:6px;text-align:left;">Aluno no sistema</th></tr></thead>
+            <tbody>{linhas_p}</tbody></table>
+          <div class="page-actions" style="margin-top:10px;"><button type="submit" class="btn btn-primary">💾 Ligar e importar estes alunos</button></div>
+        </form>"""
+
+    conn.commit()
+    conn.close()
+
+    if nao_casados:
+        avisos.append(f"{len(nao_casados)} aluno(s) do arquivo não foram importados:")
+        avisos.extend(nao_casados)
+
+    resumo_html = f"""
+        <li>{len(resultado["alunos"])} aluno(s) lidos do arquivo (turma detectada no arquivo: {resultado["turma_detectada"] or "não identificada"})</li>
+        <li>{n_medias} notas gravadas/atualizadas</li>
+        <li>{n_faltas} registros de falta gravados/atualizados</li>
+        <li>{n_codigo_gravado} aluno(s) tiveram o código da rede gravado agora (próximas importações casam direto por ele)</li>
+        <li>{n_pd} aluno(s) com parecer descritivo (PD) — gravados como PD em todas as disciplinas, texto do parecer não importado</li>
+        {f'<li style="color:var(--orange);font-weight:700;">{len(pendentes)} aluno(s) ainda sem par no sistema — veja abaixo</li>' if pendentes else ''}
+    """
+    avisos_html = ""
+    if avisos:
+        itens = "".join(f'<li>{a}</li>' for a in avisos)
+        avisos_html = f'<div class="tip" style="background:var(--orange-bg); border-color:var(--orange); margin-top:14px;"><strong>Avisos:</strong><ul style="margin:8px 0 0 18px;">{itens}</ul></div>'
+
+    content = f"""
+        <div class="page-header">
+            <h1>✅ Importação e-cidade concluída — {trimestre}º Trimestre {ano} · Turma {turma["nome"]}</h1>
+        </div>
+        <ul style="line-height:1.9;">{resumo_html}</ul>
+        {avisos_html}
+        {form_pend}
+        <div class="page-actions" style="margin-top:18px;">
+            <a href="/boletim/importar-ecidade" class="btn">Importar outro arquivo</a>
+            <a href="/painel-gestao" class="btn btn-primary">Voltar ao painel</a>
+        </div>
+    """
+    return HTMLResponse(render_page("Importação concluída", content, active="boletim-importar"))
+
+
+@app.post("/boletim/importar-ecidade/ligar", response_class=HTMLResponse)
+async def importar_ecidade_ligar(request: Request):
+    """Liga alunos do arquivo do e-cidade que não casaram sozinhos aos alunos certos da turma,
+    grava as notas/faltas deles e guarda o código da rede (09/12/2026)."""
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+    import json as _json_ec
+    form = await request.form()
+    trimestre = int(form.get("trimestre") or 0)
+    ano = int(form.get("ano") or 0)
+    turma_id = int(form.get("turma_id") or 0)
+    n = int(form.get("n") or 0)
+    conn = get_db()
+    ids_turma = {r["id"]: r["nome"] for r in conn.execute("SELECT id, nome FROM alunos WHERE turma_id = ?", (turma_id,))}
+    disc_ids = _ecidade_disc_ids(conn)
+    feitos = []
+    for k in range(n):
+        alvo = str(form.get(f"liga_{k}") or "")
+        if not alvo.isdigit() or int(alvo) not in ids_turma:
+            continue
+        try:
+            a = _json_ec.loads(form.get(f"dados_{k}") or "{}")
+        except ValueError:
+            continue
+        if not isinstance(a.get("notas"), dict) or not isinstance(a.get("faltas"), dict):
+            continue
+        aid = int(alvo)
+        if a.get("codigo_rede"):
+            conn.execute("UPDATE alunos SET codigo_rede = ? WHERE id = ?", (str(a["codigo_rede"])[:30], aid))
+        _ecidade_gravar_aluno(conn, aid, a, trimestre, ano, disc_ids)
+        feitos.append(f"{a.get('nome', '?')} → {ids_turma[aid]}")
+    conn.commit()
+    conn.close()
+    itens = "".join(f"<li>{html.escape(f)}</li>" for f in feitos) or "<li>Nenhum aluno foi ligado.</li>"
+    content = f"""
+        <div class="page-header"><h1>🔗 Alunos ligados — {trimestre}º Trimestre {ano}</h1></div>
+        <p>Notas e faltas gravadas e código da rede guardado para:</p><ul style="line-height:1.8;">{itens}</ul>
+        <div class="page-actions"><a href="/boletim/importar-ecidade" class="btn btn-primary">Importar outro arquivo</a></div>"""
+    return HTMLResponse(render_page("Alunos ligados", content, active="boletim-importar"))
+
+
+@app.get("/boletim/importar", response_class=HTMLResponse)
+def form_importar_boletim(request: Request):
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+    content = """
+        <div class="page-header">
+            <h1>📊 Importar dados do Boletim / Conselho de Classe</h1>
+            <p class="subtitle">Sobe a planilha exportada do Conselho de Classe (Google Sheets) e grava as notas, faltas, raça/etnia e observações dos professores pro trimestre selecionado.</p>
+        </div>
+        <div class="tip">
+            <strong>Como funciona:</strong> a planilha precisa ter as abas <code>Estudantes</code>, <code>RacaEtnia</code>,
+            <code>Faltas</code>, <code>Medias</code>, <code>Analise</code> (os nomes exatos, sem acento). Os alunos são
+            casados com os que <strong>já existem</strong> no sistema (por turma + nome, ignorando acentuação) — nenhum
+            aluno novo é criado aqui. Se algum não casar, ele aparece na lista de avisos no final, sem interromper o
+            restante da importação. Rodar a importação de novo com a mesma planilha/trimestre <strong>atualiza</strong>
+            os valores anteriores (não duplica).
+        </div>
+        <form action="/boletim/importar" method="post" enctype="multipart/form-data">
+            <div style="display:flex; flex-wrap:wrap; gap:14px; align-items:flex-end;">
+                <label style="margin:0; flex:1 1 160px;">Trimestre
+                    <select name="trimestre" required>
+                        <option value="1">1º Trimestre</option>
+                        <option value="2">2º Trimestre</option>
+                        <option value="3">3º Trimestre</option>
+                    </select>
+                </label>
+                <label style="margin:0; flex:1 1 120px;">Ano
+                    <input type="number" name="ano" value="2026" required>
+                </label>
+                <label style="margin:0; flex:1 1 220px;">Planilha (.xlsx)
+                    <input type="file" name="arquivo" accept=".xlsx" required>
+                </label>
+            </div>
+            <div class="page-actions">
+                <button type="submit" class="btn btn-primary">Importar</button>
+                <a href="/painel-gestao" class="btn">Cancelar</a>
+            </div>
+        </form>
+    """
+    return render_page("Importar Boletim", content, active="boletim-importar")
+
+
+@app.post("/boletim/importar", response_class=HTMLResponse)
+async def importar_boletim(request: Request, trimestre: int = Form(...), ano: int = Form(...), arquivo: UploadFile = File(...)):
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+    if not arquivo.filename.lower().endswith(".xlsx"):
+        content = '<div class="page-header"><h1>Erro</h1></div><div class="tip">O arquivo precisa ser .xlsx.</div><p><a href="/boletim/importar" class="btn">Voltar</a></p>'
+        return HTMLResponse(render_page("Erro", content, active=""))
+
+    content_bytes = await arquivo.read()
+    try:
+        wb = load_workbook(BytesIO(content_bytes), read_only=True, data_only=True)
+    except Exception as e:
+        content = f'<div class="page-header"><h1>Erro ao ler a planilha</h1></div><div class="tip">{str(e)}</div><p><a href="/boletim/importar" class="btn">Voltar</a></p>'
+        return HTMLResponse(render_page("Erro", content, active=""))
+
+    abas_esperadas = ["Estudantes", "RacaEtnia", "Faltas", "Medias", "Analise"]
+    faltando_abas = [a for a in abas_esperadas if a not in wb.sheetnames]
+    if faltando_abas:
+        content = f'<div class="page-header"><h1>Planilha incompleta</h1></div><div class="tip">Faltam as abas: {", ".join(faltando_abas)}. Abas encontradas: {", ".join(wb.sheetnames)}</div><p><a href="/boletim/importar" class="btn">Voltar</a></p>'
+        return HTMLResponse(render_page("Erro", content, active=""))
+
+    conn = get_db()
+
+    # Garante que as 9 disciplinas canônicas existem
+    disc_ids = {}
+    for s in BOLETIM_CANONICAL_SUBJECTS:
+        row = conn.execute("SELECT id FROM disciplinas WHERE nome = ?", (s,)).fetchone()
+        if row:
+            disc_ids[s] = row["id"]
+        else:
+            cur = conn.execute("INSERT INTO disciplinas (nome) VALUES (?)", (s,))
+            disc_ids[s] = cur.lastrowid
+
+    def disciplina_id_por_nome(nome):
+        return disc_ids.get(_boletim_normalizar_disciplina(nome))
+
+    # Monta o índice (turma, nome_normalizado) -> aluno_id a partir do que JÁ EXISTE
+    # no banco (não cria aluno novo — só casa com o cadastro atual).
+    alunos_existentes = conn.execute("""
+        SELECT a.id, a.nome, t.id AS turma_id, t.nome AS turma_nome FROM alunos a JOIN turmas t ON t.id = a.turma_id
+        WHERE t.ano_letivo = ?
+    """, (ano,)).fetchall()
+    indice_alunos = {}
+    ambiguos_nome_only = {}
+    turma_id_por_aluno = {}
+    for a in alunos_existentes:
+        chave = (a["turma_nome"], _boletim_normalizar(a["nome"]))
+        indice_alunos[chave] = a["id"]
+        ambiguos_nome_only.setdefault(_boletim_normalizar(a["nome"]), []).append(a["id"])
+        turma_id_por_aluno[a["id"]] = a["turma_id"]
+
+    def buscar_aluno_id(nome, turma_raw):
+        try:
+            turma_str = str(int(float(turma_raw)))
+        except (TypeError, ValueError):
+            turma_str = str(turma_raw).strip()
+        return indice_alunos.get((turma_str, _boletim_normalizar(nome)))
+
+    avisos = []
+    resumo = {}
+
+    # ---------- ESTUDANTES: só usado pra relatar quantos batem, não grava nada ----------
+    ws_e = wb["Estudantes"]
+    total_planilha = matched_e = n_sexo = 0
+    for row in ws_e.iter_rows(min_row=2, values_only=True):
+        if not row or not row[0]:
+            continue
+        total_planilha += 1
+        aid_e = buscar_aluno_id(row[0], row[1])
+        if aid_e:
+            matched_e += 1
+            sexo_raw = row[2] if len(row) > 2 else None
+            if sexo_raw:
+                sx = _boletim_normalizar(sexo_raw)
+                sexo_norm = "M" if sx in ("m", "masculino", "masc") else ("F" if sx in ("f", "feminino", "fem") else None)
+                if sexo_norm:
+                    conn.execute("UPDATE alunos SET sexo = ? WHERE id = ?", (sexo_norm, aid_e))
+                    n_sexo += 1
+    resumo["estudantes"] = f"{matched_e}/{total_planilha} alunos da planilha já cadastrados no sistema ({n_sexo} com sexo atualizado)"
+    if matched_e < total_planilha:
+        avisos.append(f"{total_planilha - matched_e} aluno(s) da planilha não foram encontrados no cadastro atual (turma+nome) — não tiveram nenhum dado importado.")
+
+    # ---------- MEDIAS ----------
+    ws_m = wb["Medias"]
+    header_m = [str(c or "").strip() for c in next(ws_m.iter_rows(max_row=1, values_only=True))]
+    n_medias = 0
+    for row in ws_m.iter_rows(min_row=2, values_only=True):
+        if not row or not row[0]:
+            continue
+        aid = buscar_aluno_id(row[0], row[1])
+        if not aid:
+            continue
+        aluno_eh_aee = conn.execute("SELECT educacao_especial FROM alunos WHERE id=?", (aid,)).fetchone()
+        aluno_eh_aee = bool(aluno_eh_aee["educacao_especial"]) if aluno_eh_aee else False
+        if aluno_eh_aee:
+            # Aluno de Educação Especial (AEE) não recebe nota numérica — só falta —
+            # mesmo que a planilha traga um valor pra ele (12/09/2026, a pedido de Felipe).
+            continue
+        for col_idx in range(2, min(len(header_m), len(row))):
+            valor = row[col_idx]
+            if valor is None or (isinstance(valor, str) and not valor.strip()):
+                continue  # célula vazia
+            did = disciplina_id_por_nome(header_m[col_idx])
+            if not did:
+                continue
+            if isinstance(valor, (int, float)):
+                conn.execute("""INSERT INTO boletim_medias (aluno_id, disciplina_id, trimestre, ano, nota, nota_texto)
+                                 VALUES (?,?,?,?,?,NULL)
+                                 ON CONFLICT(aluno_id, disciplina_id, trimestre, ano) DO UPDATE SET nota = excluded.nota, nota_texto = NULL""",
+                             (aid, did, trimestre, ano, float(valor)))
+            else:
+                # Nota categórica (ex: Educação Digital = PA/PS/PI) — não é número, mas
+                # ainda precisa aparecer no boletim impresso.
+                conn.execute("""INSERT INTO boletim_medias (aluno_id, disciplina_id, trimestre, ano, nota, nota_texto)
+                                 VALUES (?,?,?,?,NULL,?)
+                                 ON CONFLICT(aluno_id, disciplina_id, trimestre, ano) DO UPDATE SET nota = NULL, nota_texto = excluded.nota_texto""",
+                             (aid, did, trimestre, ano, str(valor).strip()))
+            n_medias += 1
+    resumo["medias"] = f"{n_medias} notas gravadas/atualizadas"
+
+    # ---------- FALTAS ----------
+    ws_f = wb["Faltas"]
+    header_f = [str(c or "").strip() for c in next(ws_f.iter_rows(max_row=1, values_only=True))]
+    n_faltas = 0
+    for row in ws_f.iter_rows(min_row=2, values_only=True):
+        if not row or not row[0]:
+            continue
+        aid = buscar_aluno_id(row[0], row[1])
+        if not aid:
+            continue
+        for col_idx in range(2, min(len(header_f), len(row))):
+            valor = row[col_idx]
+            if valor is None:
+                continue
+            try:
+                faltas_int = int(valor)
+            except (TypeError, ValueError):
+                continue
+            did = disciplina_id_por_nome(header_f[col_idx])
+            if not did:
+                continue
+            conn.execute("""INSERT INTO boletim_faltas (aluno_id, disciplina_id, trimestre, ano, faltas)
+                             VALUES (?,?,?,?,?)
+                             ON CONFLICT(aluno_id, disciplina_id, trimestre, ano) DO UPDATE SET faltas = excluded.faltas""",
+                         (aid, did, trimestre, ano, faltas_int))
+            n_faltas += 1
+    resumo["faltas"] = f"{n_faltas} registros de falta gravados/atualizados"
+
+    # ---------- RACA/ETNIA (atualiza alunos.raca — só quando o nome bate único) ----------
+    ws_r = wb["RacaEtnia"]
+    n_raca = 0
+    for row in ws_r.iter_rows(min_row=2, values_only=True):
+        if not row or not row[0]:
+            continue
+        nome = row[0]
+        raca = row[1] if len(row) > 1 else None
+        if not raca:
+            continue
+        candidatos = ambiguos_nome_only.get(_boletim_normalizar(nome), [])
+        if len(candidatos) == 1:
+            conn.execute("UPDATE alunos SET raca = ? WHERE id = ?", (str(raca).strip(), candidatos[0]))
+            n_raca += 1
+    resumo["raca"] = f"{n_raca} alunos com raça/etnia atualizada"
+
+    # ---------- ANALISE (observações dos professores) ----------
+    ws_a = wb["Analise"]
+    n_analise = 0
+    profs_criados = 0
+    for row in ws_a.iter_rows(min_row=2, values_only=True):
+        if not row or not row[0]:
+            continue
+        row = list(row) + [None] * (12 - len(row))
+        _sid, nome, turma, disc_raw, professor_nome, email, emocional, apoio, alfab, faltoso_json, obs, _ts = row[:12]
+        if not nome or not turma:
+            continue
+        aid = buscar_aluno_id(nome, turma)
+        if not aid:
+            continue
+        if disc_raw and str(disc_raw).strip() not in ("_geral_", "__geral__", ""):
+            did = disciplina_id_por_nome(disc_raw)
+        else:
+            did = disc_ids["Geral"]  # sentinela real em vez de NULL — NULL nunca "colide" numa
+            # constraint UNIQUE no SQLite, então cada observação "geral" viraria uma linha nova
+            # a cada reimportação em vez de atualizar a existente (bug encontrado e corrigido
+            # em teste antes de publicar).
+
+        prof_id = None
+        if email:
+            email_clean = str(email).strip().lower()
+            prof_row = conn.execute("SELECT id FROM professores WHERE email = ?", (email_clean,)).fetchone()
+            if prof_row:
+                prof_id = prof_row["id"]
+            else:
+                cur = conn.execute(
+                    "INSERT INTO professores (email, nome, status) VALUES (?, ?, 'pendente')",
+                    (email_clean, str(professor_nome or email_clean).strip())
+                )
+                prof_id = cur.lastrowid
+                profs_criados += 1
+
+        # Deriva o mapeamento professor↔turma↔disciplina a partir dessa mesma linha
+        # (a aba "Professores" da planilha não tem e-mail, só primeiro nome — arriscado
+        # de casar; aqui reaproveitamos o e-mail já validado da própria aba Análise).
+        if prof_id and did:
+            aluno_turma_id = turma_id_por_aluno.get(aid)
+            if aluno_turma_id:
+                conn.execute("""INSERT OR IGNORE INTO boletim_professor_turma (professor_id, turma_id, disciplina_id)
+                                 VALUES (?,?,?)""", (prof_id, aluno_turma_id, did))
+
+        conn.execute("""
+            INSERT INTO boletim_analise
+                (aluno_id, disciplina_id, professor_id, trimestre, ano, emocional, apoio, alfabetizacao, faltoso, faltoso_json, observacao, atualizado_em)
+            VALUES (?,?,?,?,?,?,?,?,0,?,?, CURRENT_TIMESTAMP)
+            ON CONFLICT(aluno_id, disciplina_id, trimestre, ano) DO UPDATE SET
+                professor_id = excluded.professor_id, emocional = excluded.emocional,
+                apoio = excluded.apoio, alfabetizacao = excluded.alfabetizacao,
+                faltoso_json = excluded.faltoso_json, observacao = excluded.observacao,
+                atualizado_em = CURRENT_TIMESTAMP
+        """, (aid, did, prof_id, trimestre, ano, emocional, bool(apoio), bool(alfab), faltoso_json, obs))
+        # Nota: "faltoso" (o novo campo simples por disciplina) NÃO é sobrescrito aqui de
+        # propósito — o faltoso_json legado da planilha lista as OUTRAS disciplinas em que
+        # o aluno falta muito (não a desta própria linha), então não dá pra derivar com
+        # segurança o valor certo pra "faltoso nesta disciplina" a partir dele. Fica 0 em
+        # linhas novas, e uma reimportação nunca apaga o que um professor já marcou pela
+        # tela de Análise.
+        n_analise += 1
+    resumo["analise"] = f"{n_analise} observações de professores gravadas/atualizadas"
+    if profs_criados:
+        avisos.append(f"{profs_criados} professor(es) novo(s) criado(s) como 'pendente' (email da planilha não estava cadastrado) — aprove em Usuários se for o caso.")
+
+    conn.commit()
+    conn.close()
+
+    resumo_html = "".join(f'<li>{v}</li>' for v in resumo.values())
+    avisos_html = ""
+    if avisos:
+        itens = "".join(f'<li>{a}</li>' for a in avisos)
+        avisos_html = f'<div class="tip" style="background:var(--orange-bg); border-color:var(--orange); margin-top:14px;"><strong>Avisos:</strong><ul style="margin:8px 0 0 18px;">{itens}</ul></div>'
+
+    content = f"""
+        <div class="page-header">
+            <h1>✅ Importação concluída — {trimestre}º Trimestre {ano}</h1>
+        </div>
+        <ul style="line-height:1.9;">{resumo_html}</ul>
+        {avisos_html}
+        <div class="page-actions" style="margin-top:18px;">
+            <a href="/boletim/importar" class="btn">Importar outra planilha</a>
+            <a href="/painel-gestao" class="btn btn-primary">Voltar ao painel</a>
+        </div>
+    """
+    return render_page("Importação concluída", content, active="boletim-importar")
+
+
+@app.get("/boletim", response_class=HTMLResponse)
+def boletim_hub(request: Request, trimestre: Optional[int] = None, ano: Optional[int] = None):
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+    conn = get_db()
+
+    combinacoes = conn.execute("""
+        SELECT trimestre, ano, COUNT(DISTINCT aluno_id) AS n_alunos, COUNT(*) AS n_notas
+        FROM boletim_medias GROUP BY trimestre, ano ORDER BY ano DESC, trimestre DESC
+    """).fetchall()
+
+    if not combinacoes:
+        content = """
+            <div class="page-header"><h1>📊 Boletim / Conselho de Classe</h1></div>
+            <div class="empty">Nenhum dado importado ainda. <a href="/boletim/importar">Importar planilha</a></div>
+        """
+        return render_page("Boletim", content, active="boletim-dashboard")
+
+    if trimestre is None or ano is None:
+        trimestre, ano = combinacoes[0]["trimestre"], combinacoes[0]["ano"]
+
+    seletor_opts = "".join(
+        f'<option value="{c["trimestre"]}:{c["ano"]}"{" selected" if c["trimestre"]==trimestre and c["ano"]==ano else ""}>'
+        f'{c["trimestre"]}º Trimestre {c["ano"]} — {c["n_alunos"]} aluno(s), {c["n_notas"]} nota(s)</option>'
+        for c in combinacoes
+    )
+
+    resumo = conn.execute("""
+        SELECT
+            (SELECT COUNT(*) FROM boletim_medias WHERE trimestre=? AND ano=?) AS n_medias,
+            (SELECT COUNT(DISTINCT aluno_id) FROM boletim_medias WHERE trimestre=? AND ano=?) AS n_alunos_medias,
+            (SELECT COUNT(*) FROM boletim_faltas WHERE trimestre=? AND ano=?) AS n_faltas,
+            (SELECT COUNT(*) FROM boletim_analise WHERE trimestre=? AND ano=? AND trimestre < 3) AS n_analise
+    """, (trimestre, ano, trimestre, ano, trimestre, ano, trimestre, ano)).fetchone()
+
+    turmas = conn.execute("""
+        SELECT t.id, t.nome, COUNT(DISTINCT bm.aluno_id) AS n_alunos_com_nota
+        FROM turmas t
+        JOIN alunos a ON a.turma_id = t.id
+        JOIN boletim_medias bm ON bm.aluno_id = a.id AND bm.trimestre = ? AND bm.ano = ?
+        GROUP BY t.id ORDER BY t.nome
+    """, (trimestre, ano)).fetchall()
+    conn.close()
+
+    turmas_html = "".join(
+        f'<a href="/boletim/turma?trimestre={trimestre}&ano={ano}&turma_id={t["id"]}" class="card card-link">'
+        f'<div class="card-title">Turma {t["nome"]}</div>'
+        f'<div class="card-meta">{t["n_alunos_com_nota"]} aluno(s) com nota lançada</div>'
+        f'</a>'
+        for t in turmas
+    ) or '<div class="empty">Nenhuma turma com dados nesse trimestre.</div>'
+
+    content = f"""
+        <div class="page-header">
+            <h1>📊 Boletim / Conselho de Classe</h1>
+            <p class="subtitle">Conferência dos dados importados — clique numa turma pra ver o detalhe.</p>
+        </div>
+        <form method="get" action="/boletim" style="background:var(--bg-subtle); padding:12px 16px; border-radius:8px; margin-bottom:18px;">
+            <label style="margin:0; max-width:420px;">Trimestre
+                <select name="trimestre_ano" onchange="var v=this.value.split(':'); window.location='/boletim?trimestre='+v[0]+'&ano='+v[1];">
+                    {seletor_opts}
+                </select>
+            </label>
+        </form>
+        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(140px, 1fr)); gap:10px; margin-bottom:20px;">
+            <div class="metric"><div class="metric-label">Alunos com nota</div><div class="metric-value">{resumo["n_alunos_medias"]}</div></div>
+            <div class="metric"><div class="metric-label">Notas lançadas</div><div class="metric-value">{resumo["n_medias"]}</div></div>
+            <div class="metric"><div class="metric-label">Registros de falta</div><div class="metric-value">{resumo["n_faltas"]}</div></div>
+            <div class="metric"><div class="metric-label">Observações de professores</div><div class="metric-value">{resumo["n_analise"]}</div></div>
+        </div>
+        <h3>Turmas</h3>
+        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(200px, 1fr)); gap:12px;">
+            {turmas_html}
+        </div>
+    """
+    return render_page("Boletim", content, active="boletim-dashboard")
+
+
+@app.get("/boletim/turma", response_class=HTMLResponse)
+def boletim_ver_turma(request: Request, trimestre: int, ano: int, turma_id: int):
+    _r = _require_admin_or_403(request)
+    if _r is not None: return _r
+    conn = get_db()
+    turma = conn.execute("SELECT * FROM turmas WHERE id = ?", (turma_id,)).fetchone()
+    if not turma:
+        conn.close()
+        return RedirectResponse("/boletim", status_code=303)
+
+    disciplinas = conn.execute("""
+        SELECT DISTINCT d.id, d.nome FROM disciplinas d
+        JOIN boletim_medias bm ON bm.disciplina_id = d.id
+        WHERE bm.trimestre = ? AND bm.ano = ?
+        ORDER BY CASE d.nome
+            WHEN 'Português' THEN 1 WHEN 'Matemática' THEN 2 WHEN 'Ciências' THEN 3
+            WHEN 'História' THEN 4 WHEN 'Geografia' THEN 5 WHEN 'Inglês' THEN 6
+            WHEN 'Arte' THEN 7 WHEN 'Ed. Física' THEN 8 WHEN 'Educação Digital' THEN 9
+            ELSE 10 END
+    """, (trimestre, ano)).fetchall()
+
+    alunos = conn.execute("""
+        SELECT id, nome, numero FROM alunos WHERE turma_id = ? AND COALESCE(status,'ativo')='ativo' AND COALESCE(remanejado,0)=0 ORDER BY numero, nome
+    """, (turma_id,)).fetchall()
+
+    notas_map = {}
+    for row in conn.execute("""
+        SELECT aluno_id, disciplina_id, nota FROM boletim_medias
+        WHERE trimestre = ? AND ano = ? AND aluno_id IN (SELECT id FROM alunos WHERE turma_id = ?)
+    """, (trimestre, ano, turma_id)).fetchall():
+        notas_map[(row["aluno_id"], row["disciplina_id"])] = row["nota"]
+
+    faltas_map = {}
+    for row in conn.execute("""
+        SELECT aluno_id, SUM(faltas) AS total FROM boletim_faltas
+        WHERE trimestre = ? AND ano = ? AND aluno_id IN (SELECT id FROM alunos WHERE turma_id = ?)
+        GROUP BY aluno_id
+    """, (trimestre, ano, turma_id)).fetchall():
+        faltas_map[row["aluno_id"]] = row["total"]
+
+    analise_count = {}
+    for row in conn.execute("""
+        SELECT aluno_id, COUNT(*) AS n FROM boletim_analise
+        WHERE trimestre = ? AND ano = ? AND trimestre < 3 AND aluno_id IN (SELECT id FROM alunos WHERE turma_id = ?)
+        GROUP BY aluno_id
+    """, (trimestre, ano, turma_id)).fetchall():
+        analise_count[row["aluno_id"]] = row["n"]
+    conn.close()
+
+    cabecalho_disc = "".join(f'<th style="padding:6px 8px; text-align:center;">{d["nome"]}</th>' for d in disciplinas)
+    linhas = ""
+    for a in alunos:
+        celulas = ""
+        for d in disciplinas:
+            nota = notas_map.get((a["id"], d["id"]))
+            celulas += f'<td style="padding:6px 8px; text-align:center;">{nota if nota is not None else "—"}</td>'
+        faltas_total = faltas_map.get(a["id"], 0)
+        n_obs = analise_count.get(a["id"], 0)
+        linhas += f"""<tr>
+            <td style="padding:6px 8px;">{a["numero"] or "—"}</td>
+            <td style="padding:6px 8px;">{a["nome"]}</td>
+            {celulas}
+            <td style="padding:6px 8px; text-align:center;">{faltas_total}</td>
+            <td style="padding:6px 8px; text-align:center;">{n_obs if n_obs else "—"}</td>
+        </tr>"""
+
+    if not disciplinas:
+        body = '<div class="empty">Nenhuma nota lançada pra essa turma nesse trimestre.</div>'
+    else:
+        body = f"""
+        <table style="width:100%; border-collapse:collapse; font-size:13px;">
+            <thead><tr style="background:var(--bg-subtle);">
+                <th style="padding:6px 8px; text-align:left;">Nº</th>
+                <th style="padding:6px 8px; text-align:left;">Aluno</th>
+                {cabecalho_disc}
+                <th style="padding:6px 8px;">Faltas (total)</th>
+                <th style="padding:6px 8px;">Observações</th>
+            </tr></thead>
+            <tbody>{linhas}</tbody>
+        </table>
+        """
+
+    content = f"""
+        <div class="page-header">
+            <h1>Turma {turma["nome"]} — {trimestre}º Trimestre {ano}</h1>
+            <p class="subtitle">{len(alunos)} aluno(s) na turma</p>
+        </div>
+        {body}
+        <div style="margin-top:16px; display:flex; gap:8px; flex-wrap:wrap;">
+            <a href="/boletim?trimestre={trimestre}&ano={ano}" class="btn">← Voltar</a>
+            <a href="/boletim/relatorio-turma?ano={ano}&turma_id={turma_id}" class="btn btn-primary" target="_blank">🖨️ Gerar Boletim (todos os trimestres)</a>
+        </div>
+    """
+    return render_page(f"Turma {turma['nome']}", content, active="")
+
+
+BOLETIM_DISC_NUMERICAS = ['Português', 'Matemática', 'Ciências', 'História', 'Geografia', 'Inglês', 'Arte', 'Ed. Física']
+BOLETIM_PRIORIDADE_EMOCIONAL = {"fragilizado": 3, "oscilando": 2, "bem": 1}
+
+
+def _boletim_ano_da_turma(turma_nome):
+    t = str(turma_nome or "")
+    return {"6": "6°", "7": "7°", "8": "8°", "9": "9°"}.get(t[:1], "Outro")
+
+
+def _boletim_saeb_nivel(media):
+    """Escala SAEB padronizada em todo o sistema (24/08/2026) — mesmos cortes e linguagem
+    do Boletim Individual oficial: N1 Insuficiente 0-4,9 | N2 Básico 5,0-6,9 |
+    N3 Adequado 7,0-8,4 | N4 Avançado 8,5-10. Antes dashboard/comparativo usavam uma escala
+    diferente (5,0/6,5/8,0, sem numeração N1-N4) — unificado a pedido, pra não ter duas
+    linguagens de proficiência diferentes dentro do mesmo sistema."""
+    if media is None:
+        return None
+    if media < 5:
+        return {"key": "n1", "label": "N1 — Insuficiente", "color": "#dc2626"}
+    if media < 7:
+        return {"key": "n2", "label": "N2 — Básico", "color": "#ea580c"}
+    if media < 8.5:
+        return {"key": "n3", "label": "N3 — Adequado", "color": "#16a34a"}
+    return {"key": "n4", "label": "N4 — Avançado", "color": "#6366f1"}
+
+
+def _home_alunos_atencao(conn, prof):
+    """Monta o card 'Alunos que precisam de atenção' da tela inicial (24/08/2026):
+    combina risco de repetência (mesma regra do dashboard: qualquer disciplina com média
+    T1+T2 < 5,0) e maiores faltas. Admin/gestão vê a escola toda; docente só vê o que
+    está vinculado a ele em boletim_professor_turma (disciplina+turma específicas).
+    Retorna dict {risco: [...], faltas: [...], ano: int} ou None se não há dado ainda."""
+    combinacoes = conn.execute("SELECT ano FROM boletim_medias GROUP BY ano ORDER BY ano DESC LIMIT 1").fetchone()
+    if not combinacoes:
+        return None
+    ano = combinacoes["ano"]
+
+    eh_docente_restrito = not prof.get("is_admin") and prof.get("papel") == "docente"
+    turma_ids_permitidas = None
+    pares_permitidos = None  # set de (turma_nome, disciplina_nome) — só pra docente
+    if eh_docente_restrito:
+        vinculos = conn.execute("""
+            SELECT t.id AS turma_id, t.nome AS turma_nome, d.nome AS disciplina_nome
+            FROM boletim_professor_turma bpt
+            JOIN turmas t ON t.id = bpt.turma_id
+            JOIN disciplinas d ON d.id = bpt.disciplina_id
+            WHERE bpt.professor_id = ?
+        """, (prof["id"],)).fetchall()
+        if not vinculos:
+            return {"risco": [], "faltas": [], "ano": ano}
+        turma_ids_permitidas = {v["turma_id"] for v in vinculos}
+        pares_permitidos = {(v["turma_nome"], v["disciplina_nome"]) for v in vinculos}
+
+    # --- Risco de repetência ---
+    risco_bruto = _boletim_possiveis_repetentes(conn, ano, turma_id=None)
+    if eh_docente_restrito:
+        risco_filtrado = []
+        for aluno in risco_bruto:
+            discs_ok = [d for d in aluno["disciplinas"] if (aluno["turma_nome"], d["nome"]) in pares_permitidos]
+            if discs_ok:
+                risco_filtrado.append({**aluno, "disciplinas": discs_ok})
+        risco_bruto = risco_filtrado
+    risco = risco_bruto[:5]
+
+    # --- Maiores faltas ---
+    if eh_docente_restrito:
+        placeholders = ",".join("?" * len(turma_ids_permitidas))
+        faltas_rows = conn.execute(f"""
+            SELECT a.id, a.nome, t.nome AS turma_nome, SUM(bf.faltas) AS total
+            FROM boletim_faltas bf
+            JOIN alunos a ON a.id = bf.aluno_id
+            JOIN turmas t ON t.id = a.turma_id
+            JOIN disciplinas d ON d.id = bf.disciplina_id
+            WHERE bf.ano = ? AND bf.aluno_id IN (
+                SELECT id FROM alunos WHERE turma_id IN ({placeholders})
+            )
+            GROUP BY a.id ORDER BY total DESC LIMIT 5
+        """, [ano] + list(turma_ids_permitidas)).fetchall()
+    else:
+        faltas_rows = conn.execute("""
+            SELECT a.id, a.nome, t.nome AS turma_nome, SUM(bf.faltas) AS total
+            FROM boletim_faltas bf
+            JOIN alunos a ON a.id = bf.aluno_id
+            JOIN turmas t ON t.id = a.turma_id
+            WHERE bf.ano = ?
+            GROUP BY a.id ORDER BY total DESC LIMIT 5
+        """, (ano,)).fetchall()
+    faltas = [dict(r) for r in faltas_rows if r["total"]]
+
+    return {"risco": risco, "faltas": faltas, "ano": ano}
+
+
+def _boletim_possiveis_repetentes(conn, ano, turma_id=None):
+    """Lista alunos em risco: QUALQUER disciplina com média dos trimestres já lançados abaixo
+    de 5,0, considerando a partir de 2 trimestres (1º+2º → média parcial; 1º+2º+3º → média
+    anual, que leva à Recuperação Final). Só disciplinas com nota NUMÉRICA (Educação Digital e
+    'PD' ficam de fora). Atualizado em 08/12/2026 para contar o 3º trimestre — antes era só
+    (T1+T2)/2. Retorna [{aluno_id, nome, turma_nome, disciplinas: [{nome, t1, t2, t3, media, n_tri}]}]."""
+    where_turma = "AND a.turma_id = ?" if turma_id else ""
+    params = [ano, ano] + ([turma_id] if turma_id else [])
+    rows = conn.execute(f"""
+        SELECT a.id AS aluno_id, a.nome AS aluno_nome, t.nome AS turma_nome, d.nome AS disciplina_nome,
+               bm.trimestre, bm.nota
+        FROM alunos a
+        JOIN turmas t ON t.id = a.turma_id AND t.ano_letivo = ?
+        JOIN boletim_medias bm ON bm.aluno_id = a.id AND bm.ano = ? AND bm.nota IS NOT NULL AND bm.trimestre IN (1, 2, 3)
+        JOIN disciplinas d ON d.id = bm.disciplina_id
+        WHERE d.nome != 'Educação Digital' AND COALESCE(a.status,'ativo')='ativo' AND COALESCE(a.remanejado,0)=0 {where_turma}
+        ORDER BY a.nome, d.nome
+    """, params).fetchall()
+    notas = {}
+    info = {}
+    for r in rows:
+        disc = _boletim_normalizar_disciplina(r["disciplina_nome"])
+        notas.setdefault((r["aluno_id"], disc), {})[r["trimestre"]] = r["nota"]
+        info[r["aluno_id"]] = (r["aluno_nome"], r["turma_nome"])
+    por_aluno = {}
+    for (aid, disc), tris in notas.items():
+        presentes = [t for t in (1, 2) if t in tris]
+        if len(presentes) < 2:
+            continue  # precisa ao menos do 1º e do 2º trimestre
+        usados = [t for t in (1, 2, 3) if t in tris]
+        soma = sum(tris[t] for t in usados)
+        if soma >= 5.0 * len(usados) - 1e-9:
+            continue
+        nome, turma_nome = info[aid]
+        por_aluno.setdefault(aid, {"aluno_id": aid, "nome": nome, "turma_nome": turma_nome, "disciplinas": []})
+        por_aluno[aid]["disciplinas"].append({"nome": disc, "t1": tris.get(1), "t2": tris.get(2), "t3": tris.get(3),
+                                              "media": math.floor(soma / len(usados) * 10 + 1e-6) / 10, "n_tri": len(usados)})
+    for a in por_aluno.values():
+        a["disciplinas"].sort(key=lambda d: d["nome"])
+    return sorted(por_aluno.values(), key=lambda x: x["nome"])
+
+
+def _boletim_enriquecer_alunos(conn, trimestre, ano, turma_id=None):
+    """Monta, por aluno, a média (das 8 disciplinas numéricas — Educação Digital é
+    categórica PA/PS/PI e não entra na média), nível SAEB, risco de retenção (4+
+    disciplinas abaixo de 5,0), se precisa de apoio/tem dificuldade de alfabetização,
+    e o estado emocional mais grave relatado entre as disciplinas."""
+    sql = """
+        SELECT a.id, a.nome, a.numero, a.raca, a.sexo, a.data_nascimento, t.nome AS turma_nome
+        FROM alunos a JOIN turmas t ON t.id = a.turma_id
+        WHERE t.ano_letivo = ? AND COALESCE(a.status,'ativo')='ativo' AND COALESCE(a.remanejado,0)=0
+    """
+    params = [ano]
+    if turma_id:
+        sql += " AND t.id = ?"
+        params.append(turma_id)
+    alunos = conn.execute(sql, params).fetchall()
+
+    notas_rows = conn.execute("""
+        SELECT bm.aluno_id, d.nome AS disc_nome, bm.nota, bm.nota_texto FROM boletim_medias bm
+        JOIN disciplinas d ON d.id = bm.disciplina_id
+        WHERE bm.trimestre = ? AND bm.ano = ?
+    """, (trimestre, ano)).fetchall()
+    notas_por_aluno = {}
+    notas_texto_por_aluno = {}
+    for r in notas_rows:
+        notas_por_aluno.setdefault(r["aluno_id"], {})[r["disc_nome"]] = r["nota"]
+        if r["nota_texto"]:
+            notas_texto_por_aluno.setdefault(r["aluno_id"], {})[r["disc_nome"]] = r["nota_texto"]
+
+    analise_rows = conn.execute("""
+        SELECT aluno_id, emocional, apoio, alfabetizacao, faltoso, observacao FROM boletim_analise
+        WHERE trimestre = ? AND ano = ? AND trimestre < 3
+    """, (trimestre, ano)).fetchall()
+    analise_por_aluno = {}
+    for r in analise_rows:
+        analise_por_aluno.setdefault(r["aluno_id"], []).append(r)
+
+    faltas_rows = conn.execute("""
+        SELECT aluno_id, SUM(faltas) AS total FROM boletim_faltas
+        WHERE trimestre = ? AND ano = ? GROUP BY aluno_id
+    """, (trimestre, ano)).fetchall()
+    faltas_por_aluno = {r["aluno_id"]: r["total"] for r in faltas_rows}
+
+    resultado = []
+    for a in alunos:
+        notas = notas_por_aluno.get(a["id"], {})
+        vals = [notas[d] for d in BOLETIM_DISC_NUMERICAS if notas.get(d) is not None]
+        media = sum(vals) / len(vals) if vals else None
+        red_count = sum(1 for v in vals if v < 5)
+
+        analises = analise_por_aluno.get(a["id"], [])
+        emocional = None
+        for r in analises:
+            if r["emocional"] and BOLETIM_PRIORIDADE_EMOCIONAL.get(r["emocional"], 0) > BOLETIM_PRIORIDADE_EMOCIONAL.get(emocional, 0):
+                emocional = r["emocional"]
+        apoio = any(r["apoio"] for r in analises)
+        alfab = any(r["alfabetizacao"] for r in analises)
+        faltoso_disc = any(r["faltoso"] for r in analises)
+        observacoes = " | ".join(r["observacao"] for r in analises if r["observacao"])
+
+        resultado.append({
+            "id": a["id"], "nome": a["nome"], "numero": a["numero"], "turma": a["turma_nome"], "raca": a["raca"], "sexo": a["sexo"],
+            "data_nascimento": a["data_nascimento"],
+            "notas": notas, "notas_texto": notas_texto_por_aluno.get(a["id"], {}),
+            "media": media, "saeb": _boletim_saeb_nivel(media),
+            "risco_retencao": red_count >= 4,
+            "apoio": apoio, "alfab": alfab, "faltoso": faltoso_disc, "emocional": emocional, "observacoes": observacoes,
+            "faltas_total": faltas_por_aluno.get(a["id"], 0),
+        })
+    return resultado
+
+
+@app.get("/carometro", response_class=HTMLResponse)
+def pagina_carometro(request: Request):
+    """Lista todas as turmas em bullets clicáveis, cada uma levando pro carômetro da
+    turma no Canva (27/08/2026)."""
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+
+    conn = get_db()
+    turmas = conn.execute("SELECT id, nome, ano_letivo FROM turmas ORDER BY ano_letivo DESC, nome").fetchall()
+    conn.close()
+
+    itens_html = ""
+    for t in turmas:
+        link = CAROMETRO_LINKS.get(t["nome"])
+        if link:
+            itens_html += (
+                f'<a href="{link}" target="_blank" rel="noopener" class="mobile-badge" style="--badge-accent:#0891b2;">'
+                f'<span class="mobile-badge-icon">🖼️</span><span class="mobile-badge-label">Turma {t["nome"]}</span></a>'
+            )
+        else:
+            itens_html += (
+                f'<div class="mobile-badge" style="opacity:0.4; cursor:not-allowed;" title="Sem carômetro cadastrado ainda">'
+                f'<span class="mobile-badge-icon">🖼️</span><span class="mobile-badge-label">Turma {t["nome"]}</span></div>'
+            )
+
+    content = f"""
+        <div class="page-header">
+            <h1>🖼️ Carômetro</h1>
+            <p class="subtitle">Clique numa turma pra abrir o carômetro dela no Canva.</p>
+        </div>
+        <div style="display:grid; grid-template-columns:repeat(auto-fill, minmax(130px, 1fr)); gap:12px; max-width:900px;">
+            {itens_html}
+        </div>
+        <style>
+        .mobile-badge {{
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 8px;
+            padding: 20px 10px;
+            background: var(--bg-subtle);
+            border: 1px solid var(--border);
+            border-top: 3px solid var(--badge-accent, var(--border));
+            border-radius: 12px;
+            text-decoration: none;
+            color: inherit;
+            text-align: center;
+            transition: transform 0.12s ease, box-shadow 0.12s ease;
+        }}
+        .mobile-badge:hover {{
+            transform: translateY(-2px);
+            box-shadow: 0 4px 12px rgba(0,0,0,0.08);
+        }}
+        .mobile-badge-icon {{ font-size: 28px; line-height: 1; }}
+        .mobile-badge-label {{ font-size: 13px; font-weight: 600; line-height: 1.25; }}
+        </style>
+    """
+    return HTMLResponse(render_page("Carômetro", content, active="carometro"))
+
+
+
+
+# ============ DASHBOARD DO 3º TRIMESTRE: RESULTADO DO ANO (09/12/2026) ============
+# No 3º trimestre não há mais socioemocional/encaminhamentos na Análise COC: o Dashboard
+# passa a mostrar o resultado consolidado do ano (pela média anual), quem está aprovado e quem
+# está em Recuperação Final (com a nota que precisa tirar), o quadro de proficiência por
+# disciplina e — no 8º ano — Português e Matemática em destaque com as habilidades dos
+# Simulados consolidadas e pendentes (recomposição no ano seguinte).
+
+DASH_HAB_CONSOLIDADA = 60.0   # % de acerto a partir do qual a habilidade é considerada consolidada
+DASH_HAB_CRITICA = 40.0
+
+
+def _dash_turmas_escopo(conn, ano, turma_id, ano_esc):
+    turmas = conn.execute("SELECT id, nome FROM turmas WHERE ano_letivo = ? ORDER BY nome", (ano,)).fetchall()
+    if turma_id:
+        return [t for t in turmas if t["id"] == turma_id]
+    if ano_esc:
+        return [t for t in turmas if _boletim_ano_da_turma(t["nome"]) == ano_esc]
+    return list(turmas)
+
+
+def _dash_niveis_vazios():
+    return {"n1": 0, "n2": 0, "n3": 0, "n4": 0}
+
+
+def _dash_quadro_proficiencia(alunos, discs, titulo="📐 Proficiência por disciplina — média anual"):
+    """Quadro N1–N4 (escala SAEB do sistema) por disciplina, a partir da média anual."""
+    linhas = ""
+    for disc in discs:
+        niveis = _dash_niveis_vazios()
+        mas = []
+        for a in alunos:
+            d = next((x for x in a["discs"] if x["disc"] == disc), None)
+            if not d or d["ma_original"] is None:
+                continue
+            mas.append(d["ma_original"])
+            niveis[_boletim_saeb_nivel(d["ma_original"])["key"]] += 1
+        n = len(mas)
+        if not n:
+            continue
+        media = sum(mas) / n
+        sae = _boletim_saeb_nivel(media)
+        barra = "".join(f'<div title="{k.upper()}: {niveis[k]}" style="width:{niveis[k] / n * 100:.1f}%;background:{c};height:100%;"></div>'
+                        for k, c in (("n1", "#dc2626"), ("n2", "#ea580c"), ("n3", "#16a34a"), ("n4", "#6366f1")))
+        celulas = "".join(f'<td style="padding:6px 8px;text-align:center;">{niveis[k]} <span style="font-size:10.5px;color:var(--text-muted);">'
+                          f'({round(niveis[k] / n * 100)}%)</span></td>' for k in ("n1", "n2", "n3", "n4"))
+        pct_adeq = round((niveis["n3"] + niveis["n4"]) / n * 100)
+        linhas += (f'<tr><td style="padding:6px 8px;"><strong>{COC_NOME_COMPLETO.get(disc, disc)}</strong></td>'
+                   f'<td style="padding:6px 8px;text-align:center;font-weight:700;color:{sae["color"]};">{_rf_fmt(media)}</td>{celulas}'
+                   f'<td style="padding:6px 8px;min-width:150px;"><div style="display:flex;height:12px;border-radius:4px;overflow:hidden;background:var(--border);">{barra}</div></td>'
+                   f'<td style="padding:6px 8px;text-align:center;font-weight:700;color:{"#16a34a" if pct_adeq >= 50 else "var(--red)"};">{pct_adeq}%</td></tr>')
+    if not linhas:
+        return ""
+    return f"""
+    <div class="card" style="padding:0;overflow-x:auto;margin-bottom:14px;">
+      <div style="padding:12px 16px;font-weight:700;">{titulo}</div>
+      <table style="width:100%;border-collapse:collapse;font-size:13px;">
+        <thead><tr style="background:var(--bg-subtle);"><th style="padding:6px 8px;text-align:left;">Disciplina</th><th style="padding:6px 8px;">Média anual</th>
+          <th style="padding:6px 8px;color:#dc2626;">N1 Insuf.</th><th style="padding:6px 8px;color:#ea580c;">N2 Básico</th>
+          <th style="padding:6px 8px;color:#16a34a;">N3 Adequado</th><th style="padding:6px 8px;color:#6366f1;">N4 Avançado</th>
+          <th style="padding:6px 8px;">Distribuição</th><th style="padding:6px 8px;">% Adequado + Avançado</th></tr></thead>
+        <tbody>{linhas}</tbody></table>
+      <div style="padding:8px 16px;font-size:11.5px;color:var(--text-muted);">Escala do sistema: N1 abaixo de 5,0 · N2 5,0 a 6,9 · N3 7,0 a 8,4 · N4 8,5 a 10 —
+        aplicada à média anual de cada aluno (1 casa decimal cortada).</div>
+    </div>"""
+
+
+def _dash_habilidades_simulados(conn, ano, turmas_8):
+    """Habilidades BNCC de Português e Matemática nos Simulados do 8º ano, por turma:
+    % de acerto de cada habilidade somando todos os simulados do ano.
+    Retorna {turma_id: {"Português": [hab...], "Matemática": [...]}} com hab = {codigo, descricao, pct, acertos, total, n_q}."""
+    if not turmas_8:
+        return {}
+    ids_turmas = [t["id"] for t in turmas_8]
+    hab_por_q = {}
+    for r in conn.execute("""SELECT qh.questao_id, h.codigo, COALESCE(h.descricao, '') AS descricao
+                             FROM questao_habilidades qh JOIN habilidades_bncc h ON h.id = qh.habilidade_id"""):
+        hab_por_q.setdefault(r["questao_id"], []).append((r["codigo"], r["descricao"]))
+    agreg = {}
+    questoes_por_hab = {}
+    for s in conn.execute("SELECT id FROM simulados WHERE ano = ? AND ano_escolaridade = 8", (ano,)).fetchall():
+        base = _relnotas_base_simulado(conn, s["id"])
+        if not base:
+            continue
+        _prova_id, aplic_ids, _tot, _v = base
+        ph_a = ",".join("?" * len(aplic_ids))
+        ph_t = ",".join("?" * len(ids_turmas))
+        vistos = set()
+        for r in conn.execute(f"""SELECT a.turma_id, r.aluno_id, r.questao_id, d.nome AS disc, COALESCE(alt.correta, 0) AS correta
+                                  FROM respostas r JOIN alunos a ON a.id = r.aluno_id
+                                  JOIN questoes q ON q.id = r.questao_id JOIN disciplinas d ON d.id = q.disciplina_id
+                                  LEFT JOIN alternativas alt ON alt.questao_id = r.questao_id AND alt.letra = r.alternativa_letra
+                                  WHERE r.aplicacao_id IN ({ph_a}) AND a.turma_id IN ({ph_t})
+                                    AND COALESCE(a.status,'ativo')='ativo' AND COALESCE(a.remanejado,0)=0
+                                    AND COALESCE(a.educacao_especial,0)=0""", list(aplic_ids) + ids_turmas):
+            chave = (r["aluno_id"], r["questao_id"])
+            if chave in vistos:
+                continue
+            vistos.add(chave)
+            disc = _boletim_normalizar_disciplina(r["disc"])
+            if disc not in ("Português", "Matemática"):
+                continue
+            for cod, desc in hab_por_q.get(r["questao_id"], []):
+                k = (r["turma_id"], disc, cod)
+                ac = agreg.setdefault(k, [0, 0, desc])
+                ac[1] += 1
+                if r["correta"]:
+                    ac[0] += 1
+                questoes_por_hab.setdefault(k, set()).add(r["questao_id"])
+    saida = {}
+    for (tid, disc, cod), (ac, tot, desc) in agreg.items():
+        if not tot:
+            continue
+        saida.setdefault(tid, {}).setdefault(disc, []).append(
+            {"codigo": cod, "descricao": desc, "pct": ac / tot * 100, "acertos": ac, "total": tot, "n_q": len(questoes_por_hab[(tid, disc, cod)])})
+    for tid in saida:
+        for disc in saida[tid]:
+            saida[tid][disc].sort(key=lambda h: h["pct"])
+    return saida
+
+
+def _dash_hab_lista_html(habs):
+    if not habs:
+        return ('<div style="font-size:12px;color:var(--text-muted);">Sem habilidades BNCC cadastradas nas questões dos simulados deste ano '
+                '(cadastre as habilidades nas questões para esta análise aparecer).</div>')
+    pend = [h for h in habs if h["pct"] < DASH_HAB_CONSOLIDADA]
+    cons = [h for h in habs if h["pct"] >= DASH_HAB_CONSOLIDADA]
+
+    def item(h):
+        cor = "#dc2626" if h["pct"] < DASH_HAB_CRITICA else ("#ea580c" if h["pct"] < DASH_HAB_CONSOLIDADA else "#16a34a")
+        return (f'<li style="margin-bottom:4px;"><strong style="color:{cor};">{html.escape(h["codigo"])} — {_rf_fmt(h["pct"], 1)}%</strong>'
+                f' <span style="font-size:11px;color:var(--text-muted);">({h["acertos"]}/{h["total"]} respostas, {h["n_q"]} questão(ões))</span>'
+                + (f'<div style="font-size:11.5px;color:var(--text-muted);">{html.escape(h["descricao"][:220])}</div>' if h["descricao"] else "") + '</li>')
+    return f"""
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;">
+        <div><div style="font-weight:700;color:#dc2626;font-size:13px;margin-bottom:4px;">⏳ Pendentes para recomposição ({len(pend)})</div>
+          <ul style="margin:0;padding-left:18px;font-size:12.5px;">{"".join(item(h) for h in pend) or '<li style="color:var(--text-muted);">Nenhuma.</li>'}</ul></div>
+        <div><div style="font-weight:700;color:#16a34a;font-size:13px;margin-bottom:4px;">✅ Consolidadas ({len(cons)})</div>
+          <ul style="margin:0;padding-left:18px;font-size:12.5px;">{"".join(item(h) for h in sorted(cons, key=lambda h: -h["pct"])) or '<li style="color:var(--text-muted);">Nenhuma.</li>'}</ul></div>
+      </div>"""
+
+
+def _dash_resultado_ano_html(conn, ano, turma_id, ano_esc):
+    """Bloco do Dashboard no 3º trimestre: resultado do ano, recuperação, proficiência e 8º ano."""
+    turmas = _dash_turmas_escopo(conn, ano, turma_id, ano_esc)
+    if not turmas:
+        return ""
+    por_turma = []
+    todos = []
+    for t in turmas:
+        calc = _rf_calcular_turma(conn, ano, t["id"])
+        al = [a for a in calc["alunos"] if a["resultado"] not in ("saida",)]
+        por_turma.append((t, al, calc["disciplinas"]))
+        todos += [dict(a, turma_nome=str(t["nome"]), turma_id=t["id"]) for a in al]
+    if not todos:
+        return ""
+    cont = {k: sum(1 for a in todos if a["resultado"] == k) for k in RF_RESULTADOS}
+    aprov_direto = sum(1 for a in todos if a["resultado"] in ("aprovado", "aprovado_conselho", "aprovado_rf", "aprovado_dep", "fora") and not a["teve_pf"])
+    em_rec = [a for a in todos if a["resultado"] != "fora" and (a["resultado"] == "recuperacao" or any(d["sit"] == "rf_pendente" for d in a["discs"]))]
+    aprov_total = cont["aprovado"] + cont["aprovado_rf"] + cont["aprovado_conselho"] + cont["aprovado_dep"] + cont["fora"]  # AEE/parecer = aprovados
+    freq_baixa = sum(1 for a in todos if a.get("freq_baixa"))
+    avaliados = len(todos) or 1
+    cards = [
+        ("👥", "Alunos avaliados", len(todos), "var(--accent)"),
+        ("✅", "Aprovados direto (sem Prova Final)", aprov_direto, "#16a34a"),
+        ("📝", "Em Recuperação Final", len(em_rec), "#b45309"),
+        ("🎓", "Aprovados no total", aprov_total, "#15803d"),
+        ("🟦", "Aprovados c/ Dependência", cont["aprovado_dep"], "#1d4ed8"),
+        ("⚖️", "Aguardando Conselho", cont["conselho"], "#7c3aed"),
+        ("❌", "Reprovados", cont["retido"], "#b91c1c"),
+        ("🗓️", "Frequência < 75%", freq_baixa, "var(--red)"),
+    ]
+    if cont["incompleto"]:
+        cards.append(("⏳", "Notas incompletas", cont["incompleto"], "#475569"))
+    cards_html = "".join(f'<div class="metric"><div class="metric-label">{e} {l}</div><div class="metric-value" style="color:{c};">{v}</div>'
+                         + (f'<div style="font-size:11px;color:var(--text-muted);">{round(v / avaliados * 100)}% dos avaliados</div>' if l not in ("Alunos avaliados",) else "")
+                         + '</div>' for e, l, v, c in cards)
+
+    # por turma (escola toda / ano de escolaridade)
+    tab_turmas = ""
+    if len(por_turma) > 1:
+        linhas = ""
+        for t, al, _d in por_turma:
+            if not al:
+                continue
+            ap_d = sum(1 for a in al if a["resultado"] in ("aprovado", "aprovado_conselho", "aprovado_rf", "aprovado_dep", "fora") and not a["teve_pf"])
+            rec = sum(1 for a in al if a["resultado"] != "fora" and (a["resultado"] == "recuperacao" or any(d["sit"] == "rf_pendente" for d in a["discs"])))
+            mas = [d["ma_original"] for a in al for d in a["discs"] if d["ma_original"] is not None]
+            media = sum(mas) / len(mas) if mas else None
+            sae = _boletim_saeb_nivel(media)
+            linhas += (f'<tr><td style="padding:6px 8px;"><strong>{html.escape(str(t["nome"]))}</strong></td><td style="padding:6px 8px;text-align:center;">{len(al)}</td>'
+                       f'<td style="padding:6px 8px;text-align:center;color:#16a34a;font-weight:700;">{ap_d} <span style="font-size:11px;color:var(--text-muted);">({round(ap_d / len(al) * 100)}%)</span></td>'
+                       f'<td style="padding:6px 8px;text-align:center;color:#b45309;font-weight:700;">{rec}</td>'
+                       f'<td style="padding:6px 8px;text-align:center;color:#b91c1c;font-weight:700;">{sum(1 for a in al if a["resultado"] == "retido") or "—"}</td>'
+                       f'<td style="padding:6px 8px;text-align:center;font-weight:700;color:{sae["color"] if sae else "inherit"};">{_rf_fmt(media) if media is not None else "—"}</td>'
+                       f'<td style="padding:6px 8px;"><a href="/boletim/resultado-final?ano={ano}&turma_id={t["id"]}">Resultado Final</a></td></tr>')
+        tab_turmas = f"""
+        <div class="card" style="padding:0;overflow-x:auto;margin-bottom:14px;">
+          <div style="padding:12px 16px;font-weight:700;">🏫 Resultado por turma</div>
+          <table style="width:100%;border-collapse:collapse;font-size:13px;"><thead><tr style="background:var(--bg-subtle);">
+            <th style="padding:6px 8px;text-align:left;">Turma</th><th style="padding:6px 8px;">Alunos</th><th style="padding:6px 8px;">Aprovados direto</th>
+            <th style="padding:6px 8px;">Em Recuperação Final</th><th style="padding:6px 8px;">Reprovados</th><th style="padding:6px 8px;">Média anual da turma</th><th></th></tr></thead>
+            <tbody>{linhas}</tbody></table></div>"""
+
+    # quem está em recuperação (com a nota que precisa)
+    rec_html = ""
+    por_t = {}
+    for a in em_rec:
+        por_t.setdefault(a["turma_nome"], []).append(a)
+    blocos = ""
+    for tn in sorted(por_t):
+        lis = ""
+        for a in sorted(por_t[tn], key=lambda a: (a["numero"] or 0, a["nome"])):
+            ds = [d for d in a["discs"] if d["sit"] in ("rf_pendente", "aprovado_rf", "reprovado_rf")]
+            itens = " · ".join(
+                f'<span style="white-space:nowrap;"><strong>{COC_ATA_ABREV.get(d["disc"], d["disc"])}</strong> {_rf_fmt(d["ma"])} → '
+                + (f'<span style="color:#b45309;font-weight:700;">precisa {_rf_fmt(d["precisa"])}</span>' if d["rf"] is None
+                   else f'PF {_rf_fmt(d["rf"])} ({"✅" if d["sit"] == "aprovado_rf" else "❌"})') + '</span>' for d in ds)
+            lis += (f'<li style="margin-bottom:3px;"><strong>{html.escape(a["nome"])}</strong> '
+                    f'<span style="font-size:11px;color:var(--text-muted);">nº {a["numero"] if a["numero"] is not None else "—"} · {len(ds)} disciplina(s)</span><br>'
+                    f'<span style="font-size:12.5px;">{itens}</span></li>')
+        blocos += (f'<details{" open" if len(por_t) == 1 else ""} style="margin-bottom:6px;"><summary style="cursor:pointer;font-weight:700;">Turma {html.escape(tn)} — '
+                   f'{len(por_t[tn])} aluno(s) em Recuperação Final</summary><ul style="margin:6px 0 0;padding-left:18px;">{lis}</ul></details>')
+    if blocos:
+        rec_html = f"""
+        <div class="card" style="padding:12px 16px;margin-bottom:14px;border:1px solid #f59e0b;">
+          <div style="font-weight:700;margin-bottom:4px;">📝 Alunos em Recuperação Final — média anual e nota necessária</div>
+          <div style="font-size:12px;color:var(--text-muted);margin-bottom:8px;">Nota necessária na Prova Final = 10 − média anual (média final = (MA + PF) ÷ 2 ≥ 5,0, sem arredondar).
+            Também sai junto com a Ata do Conselho (Atas do Conselho → Imprimir).</div>
+          {blocos}
+        </div>"""
+
+    # disciplinas presentes
+    discs = []
+    for _t, _al, ds in por_turma:
+        for d in ds:
+            if d not in discs:
+                discs.append(d)
+    discs = [d for d in COC_ATA_ORDEM if d in discs]
+    quadro = _dash_quadro_proficiencia(todos, discs)
+
+    # 8º ano: Português e Matemática em destaque + habilidades dos simulados
+    bloco_8 = ""
+    turmas_8 = [t for t, _al, _d in por_turma if _boletim_ano_da_turma(t["nome"]) == "8°"]
+    if turmas_8:
+        habs = _dash_habilidades_simulados(conn, ano, turmas_8)
+        cards8 = ""
+        for t in turmas_8:
+            al = next(x[1] for x in por_turma if x[0]["id"] == t["id"])
+            quad = _dash_quadro_proficiencia(al, ["Português", "Matemática"], titulo=f"Turma {html.escape(str(t['nome']))} — proficiência pela média anual")
+            hab_t = habs.get(t["id"], {})
+            cards8 += f"""
+            <div class="card" style="padding:12px 16px;margin-bottom:12px;">
+              <div style="font-weight:800;font-size:15px;margin-bottom:8px;">Turma {html.escape(str(t["nome"]))}</div>
+              {quad}
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:14px;">
+                <div><div style="font-weight:700;margin-bottom:6px;">📖 Língua Portuguesa — habilidades nos Simulados {ano}</div>{_dash_hab_lista_html(hab_t.get("Português"))}</div>
+                <div><div style="font-weight:700;margin-bottom:6px;">🔢 Matemática — habilidades nos Simulados {ano}</div>{_dash_hab_lista_html(hab_t.get("Matemática"))}</div>
+              </div>
+            </div>"""
+        bloco_8 = f"""
+        <div style="margin:18px 0 6px;"><h2 style="font-size:18px;margin:0;">🎯 8º ano — Português e Matemática em destaque</h2>
+          <div style="font-size:12.5px;color:var(--text-muted);">Proficiência pela média anual e habilidades BNCC dos Simulados de {ano} (todas as aplicações do ano somadas).
+            Consolidada = {DASH_HAB_CONSOLIDADA:.0f}% de acerto ou mais; pendente (recomposição em {ano + 1}) = abaixo disso; em vermelho, abaixo de {DASH_HAB_CRITICA:.0f}%.</div></div>
+        {cards8}"""
+
+    return f"""
+    <div style="margin:4px 0 10px;"><h2 style="font-size:19px;margin:0;">🎓 Resultado do ano {ano} — pela média anual</h2>
+      <div style="font-size:12.5px;color:var(--text-muted);">No 3º trimestre a análise passa a ser o resultado final do ano (a Análise COC fica só com a enturmação).
+        Média anual = (1º + 2º + 3º) ÷ 3, cortada em 1 casa decimal.</div></div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:14px;">{cards_html}</div>
+    {tab_turmas}
+    {quadro}
+    {rec_html}
+    {bloco_8}"""
+
+
+@app.get("/boletim/dashboard", response_class=HTMLResponse)
+def boletim_dashboard(request: Request, trimestre: Optional[int] = None, ano: Optional[int] = None,
+                       turma_id: Optional[str] = None, ano_esc: Optional[str] = None):
+    # Liberado pra todos os docentes (antes só admin) — 25/08/2026
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    # turma_id chega como "" quando o filtro é "todas as turmas" — Optional[int] quebrava
+    # aqui com erro 422 (25/08/2026). Aceita como string e converte manualmente.
+    turma_id = int(turma_id) if turma_id and turma_id.strip().isdigit() else None
+    conn = get_db()
+
+    combinacoes = conn.execute("""
+        SELECT trimestre, ano FROM boletim_medias GROUP BY trimestre, ano ORDER BY ano DESC, trimestre DESC
+    """).fetchall()
+    if not combinacoes:
+        conn.close()
+        content = '<div class="page-header"><h1>📈 Dashboard Pedagógico</h1></div><div class="empty">Nenhum dado importado ainda. <a href="/boletim/importar">Importar planilha</a></div>'
+        return render_page("Dashboard Pedagógico", content, active="boletim-dashboard")
+    if trimestre is None or ano is None:
+        trimestre, ano = combinacoes[0]["trimestre"], combinacoes[0]["ano"]
+
+    turmas = conn.execute("SELECT id, nome FROM turmas WHERE ano_letivo = ? ORDER BY nome", (ano,)).fetchall()
+
+    # Carômetro: se uma turma específica estiver selecionada no filtro, vai direto pro
+    # link dela no Canva; senão, vai pra lista geral de turmas (27/08/2026).
+    carometro_link = "/carometro"
+    carometro_label_extra = ""
+    if turma_id:
+        turma_sel = next((t for t in turmas if t["id"] == turma_id), None)
+        if turma_sel and CAROMETRO_LINKS.get(turma_sel["nome"]):
+            carometro_link = CAROMETRO_LINKS[turma_sel["nome"]]
+            carometro_label_extra = f' — {turma_sel["nome"]}'
+
+    enriquecidos = _boletim_enriquecer_alunos(conn, trimestre, ano, turma_id=turma_id)
+    # 3º trimestre: resultado do ano no lugar do socioemocional/encaminhamentos (09/12/2026)
+    bloco_t3 = _dash_resultado_ano_html(conn, ano, turma_id, ano_esc if not turma_id else None) if trimestre == 3 else ""
+    conn.close()
+
+    if ano_esc and not turma_id:
+        enriquecidos = [e for e in enriquecidos if _boletim_ano_da_turma(e["turma"]) == ano_esc]
+
+    total = len(enriquecidos)
+    medias_validas = [e["media"] for e in enriquecidos if e["media"] is not None]
+    media_geral = sum(medias_validas) / len(medias_validas) if medias_validas else None
+    saeb_geral = _boletim_saeb_nivel(media_geral)
+    n_retencao = sum(1 for e in enriquecidos if e["risco_retencao"])
+    n_apoio = sum(1 for e in enriquecidos if e["apoio"])
+    n_alfab = sum(1 for e in enriquecidos if e["alfab"])
+
+    emo_count = {"bem": 0, "oscilando": 0, "fragilizado": 0}
+    for e in enriquecidos:
+        if e["emocional"]:
+            emo_count[e["emocional"]] += 1
+
+    # --- seletor de trimestre/turma/ano de escolaridade ---
+    trimestre_opts = "".join(
+        f'<option value="{c["trimestre"]}:{c["ano"]}"{" selected" if c["trimestre"]==trimestre and c["ano"]==ano else ""}>{c["trimestre"]}º Trimestre {c["ano"]}</option>'
+        for c in combinacoes
+    )
+    turma_opts = '<option value="">Escola toda</option>' + "".join(
+        f'<option value="{t["id"]}"{" selected" if turma_id==t["id"] else ""}>Turma {t["nome"]}</option>' for t in turmas
+    )
+    ano_esc_opts = '<option value="">Todos os anos</option>' + "".join(
+        f'<option value="{a}"{" selected" if ano_esc==a else ""}>{a} Ano</option>' for a in ["6°", "7°", "8°", "9°"]
+    )
+
+    # --- cards de estatística ---
+    stat_cards = [
+        ("👥", "Total de Estudantes", total, "var(--accent)", None),
+        ("🎯", "Média Geral", f"{media_geral:.1f}" if media_geral is not None else "—", "var(--green)", saeb_geral["label"] if saeb_geral else None),
+        ("⚠️", "Risco de Retenção (4+ notas vermelhas)", n_retencao, "var(--red)", None),
+        ("🤝", "Precisam de Apoio", n_apoio, "var(--orange)", None),
+        ("📖", "Dif. de Alfabetização", n_alfab, "var(--purple)", None),
+    ]
+    if trimestre == 3:
+        stat_cards = stat_cards[:3]
+    stat_cards_html = "".join(
+        f'<div class="metric"><div class="metric-label">{lbl}</div><div class="metric-value" style="color:{cor};">{val}</div>'
+        + (f'<div style="font-size:11px; color:{cor}; font-weight:600; margin-top:2px;">{sub}</div>' if sub else '')
+        + '</div>'
+        for ico, lbl, val, cor, sub in stat_cards
+    )
+
+    # --- panorama por ano de escolaridade (só quando "escola toda") ---
+    panorama_html = ""
+    if not turma_id:
+        from collections import defaultdict
+        por_ano = defaultdict(list)
+        for e in enriquecidos:
+            por_ano[_boletim_ano_da_turma(e["turma"])].append(e)
+        linhas_panorama = ""
+        for label in ["6°", "7°", "8°", "9°"]:
+            grupo = por_ano.get(label, [])
+            if not grupo:
+                continue
+            medias_g = [e["media"] for e in grupo if e["media"] is not None]
+            media_g = sum(medias_g) / len(medias_g) if medias_g else None
+            saeb_g = _boletim_saeb_nivel(media_g)
+            n_adeq_avanc = sum(1 for e in grupo if e["saeb"] and e["saeb"]["key"] in ("n3", "n4"))
+            pct = round(n_adeq_avanc / len(grupo) * 100) if grupo else 0
+            n_ret_g = sum(1 for e in grupo if e["risco_retencao"])
+            n_apoio_g = sum(1 for e in grupo if e["apoio"])
+            cor_g = saeb_g["color"] if saeb_g else "var(--text-muted)"
+            linhas_panorama += f"""<tr>
+                <td style="padding:8px 10px;"><strong>{label} Ano</strong> <span style="font-size:11px; color:var(--text-muted);">{len(grupo)} alunos</span></td>
+                <td style="padding:8px 10px; text-align:center; font-weight:700; color:{cor_g};">{(f"{media_g:.1f}" if media_g is not None else "—")}</td>
+                <td style="padding:8px 10px; text-align:center;">{f'<span class="badge" style="background:{cor_g}22; color:{cor_g};">{saeb_g["label"]}</span>' if saeb_g else "—"}</td>
+                <td style="padding:8px 10px;">
+                    <div style="display:flex; align-items:center; gap:6px;">
+                        <div style="flex:1; background:var(--border); border-radius:3px; height:10px; overflow:hidden;"><div style="width:{pct}%; background:{cor_g}; height:100%;"></div></div>
+                        <span style="font-size:11px; color:{cor_g}; font-weight:700; width:34px;">{pct}%</span>
+                    </div>
+                </td>
+                <td style="padding:8px 10px; text-align:center; color:var(--red); font-weight:700;">{n_ret_g}</td>
+                <td style="padding:8px 10px; text-align:center; color:var(--orange); font-weight:700;">{n_apoio_g}</td>
+            </tr>"""
+        panorama_html = f"""
+        <div class="card" style="margin-bottom:18px; padding:0; overflow:hidden;">
+            <div style="padding:14px 16px; border-bottom:1px solid var(--border); font-weight:700; font-size:14px;">📊 Panorama por Ano de Escolaridade</div>
+            <table style="width:100%; border-collapse:collapse; font-size:13px;">
+                <thead><tr style="background:var(--bg-subtle);">
+                    <th style="padding:8px 10px; text-align:left;">Ano</th><th style="padding:8px 10px;">Média</th>
+                    <th style="padding:8px 10px;">SAEB</th><th style="padding:8px 10px;">% Adequado+Avançado</th>
+                    <th style="padding:8px 10px;">Risco Retenção</th><th style="padding:8px 10px;">Apoio</th>
+                </tr></thead>
+                <tbody>{linhas_panorama}</tbody>
+            </table>
+        </div>"""
+
+    # --- Panorama por Turma (individual, não agrupado por ano) — com soma das médias
+    # dos alunos marcados como faltosos, pra dar uma ideia de gravidade além da simples
+    # contagem (12/09/2026, a pedido de Felipe).
+    panorama_turma_html = ""
+    if not turma_id:
+        from collections import defaultdict as _dd_turma
+        por_turma_ind = _dd_turma(list)
+        for e in enriquecidos:
+            por_turma_ind[e["turma"]].append(e)
+        linhas_pt = ""
+        for nome_turma in sorted(por_turma_ind.keys()):
+            grupo = por_turma_ind[nome_turma]
+            medias_g = [e["media"] for e in grupo if e["media"] is not None]
+            media_g = sum(medias_g) / len(medias_g) if medias_g else None
+            saeb_g = _boletim_saeb_nivel(media_g)
+            cor_g = saeb_g["color"] if saeb_g else "var(--text-muted)"
+            faltosos_g = [e for e in grupo if e["faltoso"]]
+            soma_faltas_faltosos = sum(e.get("faltas_total") or 0 for e in faltosos_g)
+            linhas_pt += f"""<tr>
+                <td style="padding:8px 10px;"><strong>Turma {nome_turma}</strong> <span style="font-size:11px; color:var(--text-muted);">{len(grupo)} alunos</span></td>
+                <td style="padding:8px 10px; text-align:center; font-weight:700; color:{cor_g};">{(f"{media_g:.1f}" if media_g is not None else "—")}</td>
+                <td style="padding:8px 10px; text-align:center; color:var(--orange); font-weight:700;">{len(faltosos_g)}</td>
+                <td style="padding:8px 10px; text-align:center; font-weight:700;">{soma_faltas_faltosos}</td>
+            </tr>"""
+        panorama_turma_html = f"""
+        <div class="card" style="margin-bottom:18px; padding:0; overflow:hidden;">
+            <div style="padding:14px 16px; border-bottom:1px solid var(--border); font-weight:700; font-size:14px;">📊 Panorama por Turma</div>
+            <table style="width:100%; border-collapse:collapse; font-size:13px;">
+                <thead><tr style="background:var(--bg-subtle);">
+                    <th style="padding:8px 10px; text-align:left;">Turma</th>
+                    <th style="padding:8px 10px;">Média</th>
+                    <th style="padding:8px 10px;">Faltosos</th>
+                    <th style="padding:8px 10px;" title="Soma do total de faltas (todas as disciplinas) dos alunos marcados como faltosos pelos professores no Conselho de Classe">Soma de faltas dos faltosos</th>
+                </tr></thead>
+                <tbody>{linhas_pt if linhas_pt else '<tr><td colspan="4" style="padding:12px; text-align:center; color:var(--text-muted);">Sem dados.</td></tr>'}</tbody>
+            </table>
+        </div>"""
+
+    # --- 10 Mais Faltosos / 10 Mais Frequentes (12/09/2026, a pedido de Felipe —
+    # reproduz uma visualização que existia no Dashboard antigo). Respeita o filtro de
+    # turma já existente: mostra da escola toda quando "Todas as turmas" está
+    # selecionado, ou só daquela turma quando uma específica é escolhida.
+    conn_freq = get_db()
+    ranking_freq = _boletim_ranking_frequencia(conn_freq, ano, turma_id=turma_id)
+    conn_freq.close()
+    mais_faltosos = ranking_freq[:10]
+    mais_frequentes = sorted(ranking_freq, key=lambda r: r["total_faltas"])[:10]
+
+    def _linha_ranking_freq(r, i, cor_bg, cor_texto):
+        return (
+            f'<div style="display:flex; justify-content:space-between; align-items:center; padding:6px 10px; '
+            f'background:var(--bg-subtle); border-radius:6px; margin-bottom:4px; font-size:12px;">'
+            f'<span>{i+1}. {r["nome"]} <span style="color:var(--text-muted);">· {r["turma_nome"]}</span></span>'
+            f'<span class="badge" style="background:{cor_bg}; color:{cor_texto};">{r["total_faltas"]} falta(s)</span></div>'
+        )
+
+    mais_faltosos_html = "".join(
+        _linha_ranking_freq(r, i, "var(--red-bg)", "var(--red)") for i, r in enumerate(mais_faltosos)
+    ) if mais_faltosos else '<p style="font-size:12px; color:var(--text-muted);">Sem dados.</p>'
+    mais_frequentes_html = "".join(
+        _linha_ranking_freq(r, i, "var(--green-bg)", "var(--green)") for i, r in enumerate(mais_frequentes)
+    ) if mais_frequentes else '<p style="font-size:12px; color:var(--text-muted);">Sem dados.</p>'
+
+    ranking_frequencia_html = f"""
+    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:16px; margin-bottom:18px;">
+        <div class="card">
+            <h3 style="margin-top:0;">🚫 10 Mais Faltosos</h3>
+            <p style="font-size:11px; color:var(--text-muted); margin-top:-6px;">Soma de faltas do 1º ao 3º trimestre de {ano}</p>
+            {mais_faltosos_html}
+        </div>
+        <div class="card">
+            <h3 style="margin-top:0;">✅ 10 Mais Frequentes</h3>
+            <p style="font-size:11px; color:var(--text-muted); margin-top:-6px;">Soma de faltas do 1º ao 3º trimestre de {ano}</p>
+            {mais_frequentes_html}
+        </div>
+    </div>"""
+
+    # --- Possíveis repetentes: qualquer disciplina com média dos trimestres lançados < 5,0 ---
+    # Só faz sentido ver isso a partir do 2º trimestre (24/08/2026; 3º tri incluído em 08/12/2026).
+    repetentes_html = ""
+    if trimestre >= 2:
+        conn2 = get_db()
+        repetentes = _boletim_possiveis_repetentes(conn2, ano, turma_id=turma_id)
+        conn2.close()
+        if repetentes:
+            linhas_rep = ""
+            for r in repetentes:
+                discs_html = "".join(
+                    f'<span class="badge" style="background:var(--red-bg); color:var(--red); margin-right:4px;" '
+                    f'title="T1: {d["t1"]:.1f} · T2: {d["t2"]:.1f}{(" · T3: " + format(d["t3"], ".1f")) if d["t3"] is not None else ""}">{d["nome"]} ({_rf_fmt(d["media"])})</span>'
+                    for d in r["disciplinas"]
+                )
+                linhas_rep += f"""<tr>
+                    <td style="padding:8px 10px;"><strong>{r["nome"]}</strong></td>
+                    <td style="padding:8px 10px; color:var(--text-muted);">{r["turma_nome"]}</td>
+                    <td style="padding:8px 10px;">{discs_html}</td>
+                </tr>"""
+            repetentes_html = f"""
+            <div class="card" style="margin-bottom:18px; padding:0; overflow:hidden; border-color:var(--red);">
+                <div style="padding:14px 16px; border-bottom:1px solid var(--border); font-weight:700; font-size:14px; color:var(--red);">
+                    ⚠️ Possíveis Repetentes — {len(repetentes)} aluno(s)
+                    <span style="font-weight:400; font-size:12px; color:var(--text-muted); display:block; margin-top:2px;">
+                        Média dos trimestres já lançados abaixo de 5,0 em pelo menos uma disciplina (com o 3º trimestre = média anual → Recuperação Final). <a href="/boletim/resultado-final{('?turma_id=' + str(turma_id)) if turma_id else ''}">🎓 Ver Resultado Final</a>
+                    </span>
+                </div>
+                <table style="width:100%; border-collapse:collapse; font-size:13px;">
+                    <thead><tr style="background:var(--bg-subtle);">
+                        <th style="padding:8px 10px; text-align:left;">Aluno</th>
+                        <th style="padding:8px 10px; text-align:left;">Turma</th>
+                        <th style="padding:8px 10px; text-align:left;">Disciplina(s) abaixo de 5,0 (média)</th>
+                    </tr></thead>
+                    <tbody>{linhas_rep}</tbody>
+                </table>
+            </div>"""
+        else:
+            repetentes_html = """
+            <div class="card" style="margin-bottom:18px; padding:14px 16px; border-color:var(--green);">
+                <strong style="color:var(--green);">✅ Nenhum possível repetente</strong>
+                <span style="font-size:12px; color:var(--text-muted);"> — nenhum aluno com média dos trimestres lançados abaixo de 5,0 em alguma disciplina, considerando os dados já importados.</span>
+            </div>"""
+
+    # --- distribuição SAEB por disciplina (Português e Matemática) ---
+    def dist_saeb_disciplina(disc):
+        dist = {"n1": 0, "n2": 0, "n3": 0, "n4": 0}
+        abaixo_lista = []
+        for e in enriquecidos:
+            v = e["notas"].get(disc)
+            lvl = _boletim_saeb_nivel(v)
+            if lvl:
+                dist[lvl["key"]] += 1
+                if lvl["key"] == "n1":
+                    abaixo_lista.append((e["nome"], e["turma"], v))
+        abaixo_lista.sort(key=lambda x: x[2])
+        return dist, abaixo_lista
+
+    dist_pt, abaixo_pt = dist_saeb_disciplina("Português")
+    dist_mt, abaixo_mt = dist_saeb_disciplina("Matemática")
+
+    def abaixo_html(lista):
+        if not lista:
+            return '<p style="font-size:12px; color:var(--text-muted);">Nenhum aluno abaixo do básico. 🎉</p>'
+        itens = "".join(
+            f'<div style="display:flex; justify-content:space-between; padding:3px 8px; font-size:12px; background:var(--red-bg); border-radius:4px; margin-bottom:3px;">'
+            f'<span>{nome} <span style="color:var(--text-muted);">· {turma}</span></span><strong style="color:var(--red);">{v:.1f}</strong></div>'
+            for nome, turma, v in lista[:15]
+        )
+        extra = f'<p style="font-size:11px; color:var(--text-muted); margin-top:4px;">+{len(lista)-15} outro(s)</p>' if len(lista) > 15 else ""
+        return itens + extra
+
+    # --- Desempenho por Disciplina (ranking de todas as disciplinas numéricas) ---
+    ranking_disc = []
+    for d in BOLETIM_DISC_NUMERICAS:
+        vals = [e["notas"].get(d) for e in enriquecidos if e["notas"].get(d) is not None]
+        if vals:
+            media_d = sum(vals) / len(vals)
+            ranking_disc.append((d, media_d, _boletim_saeb_nivel(media_d)))
+    ranking_disc.sort(key=lambda x: x[1], reverse=True)
+    disc_labels_js = "[" + ",".join(f'"{d[:4]}."' for d, _, _ in ranking_disc) + "]"
+    disc_valores_js = "[" + ",".join(f"{m:.2f}" for _, m, _ in ranking_disc) + "]"
+    disc_cores_js = "[" + ",".join(f'"{lvl["color"]}"' if lvl else '"#94a3b8"' for _, _, lvl in ranking_disc) + "]"
+    ranking_disc_html = "".join(
+        f'<div style="display:flex; justify-content:space-between; align-items:center; padding:4px 8px; background:var(--bg-subtle); border-radius:5px; margin-bottom:3px;">'
+        f'<span style="font-size:12px; font-weight:600;">{d}</span>'
+        f'<span><strong style="color:{lvl["color"] if lvl else "var(--text-muted)"};">{m:.1f}</strong>'
+        + (f' <span class="badge" style="background:{lvl["color"]}22; color:{lvl["color"]};">{lvl["label"]}</span>' if lvl else '')
+        + '</span></div>'
+        for d, m, lvl in ranking_disc
+    )
+
+    # --- Painéis de Faltosos, Alfabetização e Raça/Etnia ---
+    def lista_alunos_html(criterio):
+        alunos_filtrados = [e for e in enriquecidos if criterio(e)]
+        if not alunos_filtrados:
+            return '<p style="font-size:12px; color:var(--text-muted);">Nenhum aluno.</p>', 0
+        itens = "".join(
+            f'<div style="padding:3px 8px; font-size:12px; background:var(--bg-subtle); border-radius:4px; margin-bottom:3px;">{e["nome"]} <span style="color:var(--text-muted);">· {e["turma"]}</span></div>'
+            for e in alunos_filtrados[:20]
+        )
+        extra = f'<p style="font-size:11px; color:var(--text-muted); margin-top:4px;">+{len(alunos_filtrados)-20} outro(s)</p>' if len(alunos_filtrados) > 20 else ""
+        return itens + extra, len(alunos_filtrados)
+
+    faltosos_html, n_faltosos_lista = lista_alunos_html(lambda e: e["faltoso"])
+    alfab_html, n_alfab_lista = lista_alunos_html(lambda e: e["alfab"])
+
+    raca_count = {}
+    for e in enriquecidos:
+        r = e["raca"] or "Não informado"
+        raca_count[r] = raca_count.get(r, 0) + 1
+    raca_ordenado = sorted(raca_count.items(), key=lambda x: -x[1])
+    raca_html = "".join(
+        f'<div style="display:flex; justify-content:space-between; padding:3px 8px; font-size:12px; background:var(--bg-subtle); border-radius:4px; margin-bottom:3px;">'
+        f'<span>{r}</span><strong>{c}</strong></div>'
+        for r, c in raca_ordenado
+    ) or '<p style="font-size:12px; color:var(--text-muted);">Sem dados de raça/etnia.</p>'
+
+    # --- Estudantes que Precisam de Atenção ---
+    alertas_alunos = []
+    for e in enriquecidos:
+        motivos = []
+        if e["risco_retencao"]:
+            motivos.append(f'<span class="badge" style="background:var(--red-bg); color:var(--red);">⚠️ {sum(1 for v in e["notas"].values() if isinstance(v,(int,float)) and v<5)} vermelhas</span>')
+        if e["apoio"]:
+            motivos.append('<span class="badge" style="background:var(--orange-bg); color:var(--orange);">🤝 Apoio</span>')
+        if e["alfab"]:
+            motivos.append('<span class="badge" style="background:var(--purple-bg); color:var(--purple);">📖 Alfabetização</span>')
+        if e["emocional"] == "fragilizado":
+            motivos.append('<span class="badge" style="background:var(--red-bg); color:var(--red);">😟 Fragilizado</span>')
+        if e["faltoso"]:
+            motivos.append('<span class="badge" style="background:var(--orange-bg); color:var(--orange);">🚫 Faltoso</span>')
+        if motivos:
+            alertas_alunos.append((e, motivos))
+    alertas_alunos.sort(key=lambda x: -len(x[1]))
+
+    alertas_html = "".join(
+        f'<div style="background:var(--card); border:1px solid var(--border); border-radius:8px; padding:10px 12px;">'
+        f'<div style="font-weight:600; font-size:13px;">{e["nome"]}</div>'
+        f'<div style="font-size:11px; color:var(--text-muted); margin-bottom:6px;">{e["turma"]} · Média: {_rf_fmt(e["media"])}</div>'
+        f'<div style="display:flex; flex-wrap:wrap; gap:4px;">{"".join(motivos)}</div>'
+        f'</div>'
+        for e, motivos in alertas_alunos[:60]
+    ) if alertas_alunos else '<p style="color:var(--text-muted);">Nenhum estudante com alertas nesse recorte. 🎉</p>'
+    extra_alertas = f'<p style="font-size:12px; color:var(--text-muted); margin-top:8px;">+{len(alertas_alunos)-60} outro(s) — refine o filtro pra ver todos.</p>' if len(alertas_alunos) > 60 else ""
+
+    # --- Comentários dos professores no Conselho de Classe (12/09/2026, a pedido de
+    # Felipe) — o texto já vinha sendo importado (campo "observacao" do e-cidade) e usado
+    # em outros relatórios, mas nunca tinha aparecido no Dashboard.
+    comentarios_lista = [(e["nome"], e["turma"], e["observacoes"]) for e in enriquecidos if e.get("observacoes")]
+    comentarios_lista.sort(key=lambda x: (x[1], x[0]))
+    comentarios_html = "".join(
+        f'<div style="padding:8px 10px; border-bottom:1px solid var(--border); font-size:12px;">'
+        f'<strong>{nome}</strong> <span style="color:var(--text-muted);">· {turma}</span>'
+        f'<div style="margin-top:2px; color:var(--text);">{html.escape(obs)}</div></div>'
+        for nome, turma, obs in comentarios_lista
+    ) if comentarios_lista else '<p style="font-size:12px; color:var(--text-muted); padding:10px;">Nenhum comentário registrado nesse recorte.</p>'
+    comentarios_card_html = f"""
+    <div class="card" style="margin-bottom:18px; padding:0; overflow:hidden;">
+        <div style="padding:14px 16px; border-bottom:1px solid var(--border); font-weight:700; font-size:14px;">💬 Comentários dos Professores — Conselho de Classe ({len(comentarios_lista)})</div>
+        <div style="max-height:400px; overflow-y:auto;">{comentarios_html}</div>
+    </div>"""
+
+    # --- Diferença de Médias por Disciplina — Negro × Branco ---
+    def _media_disc_grupo(grupo, disc):
+        vs = [e["notas"].get(disc) for e in grupo if e["notas"].get(disc) is not None]
+        return (sum(vs) / len(vs)) if vs else None
+
+    negro = [e for e in enriquecidos if e.get("raca") in ("Preta", "Parda")]
+    branco = [e for e in enriquecidos if e.get("raca") == "Branca"]
+    gap_racial_html = ""
+    gap_racial_labels_js = gap_racial_negro_js = gap_racial_branco_js = "[]"
+    tem_gap_racial = len(negro) >= 3 and len(branco) >= 3
+    if tem_gap_racial:
+        labels_gr, negro_avgs, branco_avgs, diffs_gr = [], [], [], []
+        for d in BOLETIM_DISC_NUMERICAS:
+            nA, bA = _media_disc_grupo(negro, d), _media_disc_grupo(branco, d)
+            if nA is None and bA is None:
+                continue
+            labels_gr.append(d)
+            negro_avgs.append(nA)
+            branco_avgs.append(bA)
+            diffs_gr.append(((nA - bA) / bA * 100) if (nA is not None and bA is not None and bA) else None)
+        gap_racial_labels_js = "[" + ",".join(f'"{d[:4]}."' for d in labels_gr) + "]"
+        gap_racial_negro_js = "[" + ",".join(f"{v:.2f}" if v is not None else "null" for v in negro_avgs) + "]"
+        gap_racial_branco_js = "[" + ",".join(f"{v:.2f}" if v is not None else "null" for v in branco_avgs) + "]"
+        diffs_validos = [d for d in diffs_gr if d is not None]
+        media_diff = sum(diffs_validos) / len(diffs_validos) if diffs_validos else 0
+        cor_diff = "var(--red)" if media_diff < -5 else ("var(--orange)" if media_diff < 0 else "var(--green)")
+        gap_racial_html = f"""
+        <div class="card" style="margin-bottom:18px;">
+            <h3 style="margin-top:0;">⚖️ Diferença de Médias por Disciplina — Negro × Branco</h3>
+            <p style="font-size:11px; color:var(--text-muted); margin-top:-6px;">Negro = Preta + Parda ({len(negro)} alunos) · Branco ({len(branco)} alunos)</p>
+            <div style="height:200px; position:relative; margin-bottom:10px;"><canvas id="ch-gap-racial"></canvas></div>
+            <div style="background:var(--bg-subtle); border-radius:8px; padding:8px 14px; display:inline-block;">
+                <div style="font-size:11px; color:var(--text-muted);">Diferença média geral</div>
+                <div style="font-size:18px; font-weight:800; color:{cor_diff};">{"+" if media_diff>=0 else ""}{media_diff:.1f}%</div>
+                <div style="font-size:10px; color:var(--text-muted);">Negativo = estudantes negros com média inferior</div>
+            </div>
+        </div>"""
+
+    # --- Diferença de Médias por Disciplina — Meninos × Meninas ---
+    masc = [e for e in enriquecidos if e.get("sexo") == "M"]
+    fem = [e for e in enriquecidos if e.get("sexo") == "F"]
+    gap_genero_html = ""
+    gap_genero_labels_js = gap_genero_m_js = gap_genero_f_js = "[]"
+    tem_gap_genero = len(masc) >= 3 and len(fem) >= 3
+    if tem_gap_genero:
+        labels_gg, m_avgs, f_avgs = [], [], []
+        for d in BOLETIM_DISC_NUMERICAS:
+            mA, fA = _media_disc_grupo(masc, d), _media_disc_grupo(fem, d)
+            if mA is None and fA is None:
+                continue
+            labels_gg.append(d)
+            m_avgs.append(mA)
+            f_avgs.append(fA)
+        gap_genero_labels_js = "[" + ",".join(f'"{d[:4]}."' for d in labels_gg) + "]"
+        gap_genero_m_js = "[" + ",".join(f"{v:.2f}" if v is not None else "null" for v in m_avgs) + "]"
+        gap_genero_f_js = "[" + ",".join(f"{v:.2f}" if v is not None else "null" for v in f_avgs) + "]"
+        gap_genero_html = f"""
+        <div class="card" style="margin-bottom:18px;">
+            <h3 style="margin-top:0;">⚥ Diferença de Médias por Disciplina — Meninos × Meninas</h3>
+            <p style="font-size:11px; color:var(--text-muted); margin-top:-6px;">Meninos ({len(masc)}) · Meninas ({len(fem)})</p>
+            <div style="height:200px; position:relative;"><canvas id="ch-gap-genero"></canvas></div>
+        </div>"""
+
+    # --- Diferença Negro × Branco por Ano de Escolaridade (só escola toda) ---
+    gap_anos_html = ""
+    gap_anos_charts_js = ""
+    if not turma_id and tem_gap_racial:
+        from collections import defaultdict as _dd
+        blocos_anos = ""
+        for ano_esc in ["6", "7", "8", "9"]:
+            suf = f"{ano_esc}°"
+            neg_grp = [e for e in negro if _boletim_ano_da_turma(e["turma"]) == suf]
+            bra_grp = [e for e in branco if _boletim_ano_da_turma(e["turma"]) == suf]
+            if len(neg_grp) < 2 or len(bra_grp) < 2:
+                continue
+            lbs, nAs, bAs = [], [], []
+            for d in BOLETIM_DISC_NUMERICAS:
+                nA, bA = _media_disc_grupo(neg_grp, d), _media_disc_grupo(bra_grp, d)
+                if nA is None and bA is None:
+                    continue
+                lbs.append(d)
+                nAs.append(nA)
+                bAs.append(bA)
+            canvas_id = f"ch-gap-ano-{ano_esc}"
+            blocos_anos += f"""
+            <div class="card">
+                <h4 style="margin:0 0 8px;">{ano_esc}º Ano <span style="font-size:11px; color:var(--text-muted); font-weight:400;">({len(neg_grp)} negros, {len(bra_grp)} brancos)</span></h4>
+                <div style="height:160px; position:relative;"><canvas id="{canvas_id}"></canvas></div>
+            </div>"""
+            lbs_js = "[" + ",".join(f'"{d[:4]}."' for d in lbs) + "]"
+            nAs_js = "[" + ",".join(f"{v:.2f}" if v is not None else "null" for v in nAs) + "]"
+            bAs_js = "[" + ",".join(f"{v:.2f}" if v is not None else "null" for v in bAs) + "]"
+            gap_anos_charts_js += f"""
+            boletimChart('{canvas_id}', 'bar', {lbs_js}, [
+                {{ label:'Negro', data:{nAs_js}, backgroundColor:'#a78bfa' }},
+                {{ label:'Branco', data:{bAs_js}, backgroundColor:'#38bdf8' }}
+            ], {{scales:{{y:{{max:10}}}}}});"""
+        if blocos_anos:
+            gap_anos_html = f"""
+            <div class="card" style="margin-bottom:18px;">
+                <h3 style="margin-top:0;">⚖️ Diferença Negro × Branco por Ano de Escolaridade</h3>
+                <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(240px, 1fr)); gap:12px;">
+                    {blocos_anos}
+                </div>
+            </div>"""
+
+    # 3º trimestre: sem socioemocional/encaminhamentos (Análise COC só com enturmação) — 09/12/2026
+    if trimestre == 3:
+        card_emocional_html = ""
+        cards_falt_alfab_html = ""
+    else:
+        card_emocional_html = """
+            <div class="card">
+                <h3 style="margin-top:0;">😊 Estado Emocional</h3>
+                <div style="max-width:260px; height:180px; margin:0 auto; position:relative;"><canvas id="ch-emo"></canvas></div>
+            </div>"""
+        cards_falt_alfab_html = f"""
+            <div class="card">
+                <h3 style="margin-top:0;">🚫 Faltosos ({n_faltosos_lista})</h3>
+                {faltosos_html}
+            </div>
+            <div class="card">
+                <h3 style="margin-top:0;">📖 Dificuldade de Alfabetização ({n_alfab_lista})</h3>
+                {alfab_html}
+            </div>"""
+
+    content = f"""
+        <div class="page-header" style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:10px;">
+            <div>
+                <h1>📈 Dashboard Pedagógico</h1>
+                <p class="subtitle">{total} estudante(s) · {trimestre}º Trimestre {ano}</p>
+            </div>
+            <a href="{carometro_link}" class="btn" target="_blank" rel="noopener">🖼️ Carômetro{carometro_label_extra}</a>
+            <a href="/boletim/relatorio-geral?trimestre={trimestre}&ano={ano}{f'&turma_id={turma_id}' if turma_id else ''}{f'&ano_esc={ano_esc}' if ano_esc else ''}" class="btn" target="_blank">🖨️ Relatório Geral de Gestão</a>
+        </div>
+        <form method="get" action="/boletim/dashboard" style="background:var(--bg-subtle); padding:12px 16px; border-radius:8px; margin-bottom:18px;">
+            <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end;">
+                <label style="margin:0; flex:1 1 180px;">Trimestre
+                    <select onchange="var v=this.value.split(':'); document.getElementById('f-trimestre').value=v[0]; document.getElementById('f-ano').value=v[1]; this.form.submit();">
+                        {trimestre_opts}
+                    </select>
+                    <input type="hidden" id="f-trimestre" name="trimestre" value="{trimestre}">
+                    <input type="hidden" id="f-ano" name="ano" value="{ano}">
+                </label>
+                <label style="margin:0; flex:1 1 160px;">Turma
+                    <select name="turma_id" onchange="this.form.submit();">{turma_opts}</select>
+                </label>
+                <label style="margin:0; flex:1 1 160px;">Ano de escolaridade
+                    <select name="ano_esc" onchange="this.form.submit();">{ano_esc_opts}</select>
+                </label>
+            </div>
+        </form>
+
+        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(160px, 1fr)); gap:10px; margin-bottom:18px;">
+            {stat_cards_html}
+        </div>
+
+        {bloco_t3}
+
+        {panorama_html}
+
+        {panorama_turma_html}
+
+        <div class="card" style="margin-bottom:18px;">
+            <h3 style="margin-top:0;">📐 Desempenho por Disciplina</h3>
+            <p style="font-size:12px; color:var(--text-muted); margin-top:-6px;">Maior → menor · cor = nível SAEB</p>
+            <div style="height:220px; position:relative; margin-bottom:12px;"><canvas id="ch-disc"></canvas></div>
+            {ranking_disc_html}
+        </div>
+
+        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(280px, 1fr)); gap:16px; margin-bottom:18px;">
+            <div class="card">
+                <h3 style="margin-top:0;">📖 SAEB — Português</h3>
+                <div style="height:180px; position:relative;"><canvas id="ch-saeb-pt"></canvas></div>
+                <div style="margin-top:10px;">{abaixo_html(abaixo_pt)}</div>
+            </div>
+            <div class="card">
+                <h3 style="margin-top:0;">🔢 SAEB — Matemática</h3>
+                <div style="height:180px; position:relative;"><canvas id="ch-saeb-mt"></canvas></div>
+                <div style="margin-top:10px;">{abaixo_html(abaixo_mt)}</div>
+            </div>
+            {card_emocional_html}
+        </div>
+
+        <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(240px, 1fr)); gap:16px; margin-bottom:18px;">
+            {cards_falt_alfab_html}
+            <div class="card">
+                <h3 style="margin-top:0;">🧑🏾 Raça/Etnia</h3>
+                {raca_html}
+            </div>
+        </div>
+
+        {repetentes_html}
+
+        {gap_racial_html}
+        {gap_genero_html}
+        {gap_anos_html}
+
+        {ranking_frequencia_html}
+
+        <div class="card" style="margin-bottom:18px;">
+            <h3 style="margin-top:0;">⚠️ Estudantes que Precisam de Atenção ({len(alertas_alunos)})</h3>
+            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:10px;">
+                {alertas_html}
+            </div>
+            {extra_alertas}
+        </div>
+
+        {comentarios_card_html}
+
+        <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.0/chart.umd.min.js"></script>
+        <script>
+        function _boletimCssVar(nome) {{
+            return getComputedStyle(document.documentElement).getPropertyValue(nome).trim() || '#94a3b8';
+        }}
+        function boletimChart(canvasId, tipo, labels, datasets, opcoesExtra) {{
+            var el = document.getElementById(canvasId);
+            if (!el) return null;
+            var corMuted = _boletimCssVar('--text-muted');
+            var corBorda = _boletimCssVar('--border');
+            datasets.forEach(function(ds) {{
+                if (ds.borderRadius === undefined) ds.borderRadius = 6;
+                if (ds.borderWidth === undefined) ds.borderWidth = 0;
+                if (tipo === 'doughnut' && ds.borderWidth === 0) ds.borderWidth = 3;
+                if (tipo === 'doughnut' && ds.borderColor === undefined) ds.borderColor = _boletimCssVar('--card') || '#fff';
+            }});
+            var opcoesBase = {{
+                responsive: true, maintainAspectRatio: false,
+                font: {{ family: 'Sora' }},
+                plugins: {{
+                    legend: {{
+                        display: tipo === 'doughnut' || (datasets.length > 1),
+                        position: tipo === 'doughnut' ? 'bottom' : 'top',
+                        labels: {{ color: corMuted, font: {{ family: 'Sora', size: 11 }}, padding: 10, usePointStyle: true, pointStyle: 'circle' }}
+                    }},
+                    tooltip: {{
+                        backgroundColor: '#0a1220', borderColor: '#1e3050', borderWidth: 1,
+                        titleColor: '#e2eaf5', bodyColor: '#8ca3c4', padding: 10, cornerRadius: 8,
+                        titleFont: {{ family: 'Sora', weight: '700' }}, bodyFont: {{ family: 'Sora' }},
+                        usePointStyle: true
+                    }}
+                }}
+            }};
+            if (tipo === 'doughnut') {{
+                opcoesBase.cutout = '68%';
+            }} else {{
+                opcoesBase.scales = {{
+                    x: {{ ticks: {{ color: corMuted, font: {{ family: 'Sora', size: 10 }} }}, grid: {{ display: false }}, border: {{ display: false }} }},
+                    y: {{ ticks: {{ color: corMuted, font: {{ family: 'Sora', size: 10 }} }}, grid: {{ color: corBorda }}, border: {{ display: false }}, beginAtZero: true }}
+                }};
+            }}
+            var opcoesFinal = Object.assign({{}}, opcoesBase, opcoesExtra || {{}});
+            if (opcoesExtra && opcoesExtra.scales && opcoesBase.scales) {{
+                opcoesFinal.scales = Object.assign({{}}, opcoesBase.scales, opcoesExtra.scales);
+            }}
+            return new Chart(el, {{ type: tipo, data: {{ labels: labels, datasets: datasets }}, options: opcoesFinal }});
+        }}
+
+            {"boletimChart('ch-gap-racial','bar'," + gap_racial_labels_js + ",[{label:'Negro (Preta+Parda)',data:" + gap_racial_negro_js + ",backgroundColor:'#a78bfa'},{label:'Branco',data:" + gap_racial_branco_js + ",backgroundColor:'#38bdf8'}],{scales:{y:{max:10}}});" if tem_gap_racial else ""}
+            {"boletimChart('ch-gap-genero','bar'," + gap_genero_labels_js + ",[{label:'Meninos',data:" + gap_genero_m_js + ",backgroundColor:'#38bdf8'},{label:'Meninas',data:" + gap_genero_f_js + ",backgroundColor:'#f472b6'}],{scales:{y:{max:10}}});" if tem_gap_genero else ""}
+            {gap_anos_charts_js}
+            boletimChart('ch-disc', 'bar', {disc_labels_js}, [{{ data: {disc_valores_js}, backgroundColor: {disc_cores_js} }}], {{scales:{{y:{{max:10}}}}}});
+            boletimChart('ch-saeb-pt', 'bar', ['N1 Insuf.', 'N2 Básico', 'N3 Adequado', 'N4 Avançado'],
+                [{{ data: [{dist_pt["n1"]}, {dist_pt["n2"]}, {dist_pt["n3"]}, {dist_pt["n4"]}],
+                   backgroundColor: ['#dc2626','#ea580c','#16a34a','#6366f1'] }}]);
+            boletimChart('ch-saeb-mt', 'bar', ['N1 Insuf.', 'N2 Básico', 'N3 Adequado', 'N4 Avançado'],
+                [{{ data: [{dist_mt["n1"]}, {dist_mt["n2"]}, {dist_mt["n3"]}, {dist_mt["n4"]}],
+                   backgroundColor: ['#dc2626','#ea580c','#16a34a','#6366f1'] }}]);
+            boletimChart('ch-emo', 'doughnut', ['Bem','Oscilando','Fragilizado'],
+                [{{ data: [{emo_count["bem"]}, {emo_count["oscilando"]}, {emo_count["fragilizado"]}],
+                   backgroundColor: ['#16a34a','#ea580c','#dc2626'] }}]);
+        </script>
+    """
+    return render_page("Dashboard Pedagógico", content, active="boletim-dashboard")
+
+
+BOLETIM_EMOJI_EMOCIONAL = {"bem": "😊", "oscilando": "😐", "fragilizado": "😟"}
+BOLETIM_LABEL_EMOCIONAL = {"bem": "Bem", "oscilando": "Oscilando", "fragilizado": "Fragilizado"}
+BOLETIM_ORDEM_DISCIPLINAS = ['Português', 'Matemática', 'Ciências', 'História', 'Geografia',
+                             'Inglês', 'Arte', 'Ed. Física', 'Educação Digital']
+
+
+def _boletim_dados_turma_multitrimestre(conn, ano, turma_id, somente_ativos=False):
+    """Monta, pra cada aluno de uma turma, o quadro completo dos 3 trimestres:
+    notas por disciplina em cada trimestre, faltas por trimestre, e um resumo (média
+    final, situação SAEB, alertas, observações) — base pro boletim impresso, que
+    mostra os 3 trimestres lado a lado mesmo que só o 1º já tenha dado."""
+    alunos = conn.execute("""
+        SELECT id, nome, numero FROM alunos WHERE turma_id = ? {extra} ORDER BY numero, nome
+    """.replace("{extra}", "AND COALESCE(status,'ativo')='ativo' AND COALESCE(remanejado,0)=0" if somente_ativos else ""), (turma_id,)).fetchall()
+    aluno_ids = [a["id"] for a in alunos]
+    if not aluno_ids:
+        return []
+    placeholders = ",".join("?" * len(aluno_ids))
+
+    notas_rows = conn.execute(f"""
+        SELECT bm.aluno_id, d.nome AS disc, bm.trimestre, bm.nota, bm.nota_texto
+        FROM boletim_medias bm JOIN disciplinas d ON d.id = bm.disciplina_id
+        WHERE bm.ano = ? AND bm.aluno_id IN ({placeholders})
+    """, [ano] + aluno_ids).fetchall()
+    notas_por_aluno = {}
+    for r in notas_rows:
+        disc_canon = _boletim_normalizar_disciplina(r["disc"])
+        slot = notas_por_aluno.setdefault(r["aluno_id"], {}).setdefault(disc_canon, {})
+        atual = slot.get(r["trimestre"])
+        vazio_novo = r["nota"] is None and not r["nota_texto"]
+        # Se por algum motivo existirem 2 registros (ex.: disciplina duplicada), um registro
+        # vazio nunca esconde um que tenha nota.
+        if atual is None or (not vazio_novo):
+            slot[r["trimestre"]] = (r["nota"], r["nota_texto"])
+
+    faltas_rows = conn.execute(f"""
+        SELECT aluno_id, trimestre, SUM(faltas) AS total FROM boletim_faltas
+        WHERE ano = ? AND aluno_id IN ({placeholders}) GROUP BY aluno_id, trimestre
+    """, [ano] + aluno_ids).fetchall()
+    faltas_por_aluno = {}
+    for r in faltas_rows:
+        faltas_por_aluno.setdefault(r["aluno_id"], {})[r["trimestre"]] = r["total"]
+
+    analise_rows = conn.execute(f"""
+        SELECT aluno_id, trimestre, emocional, apoio, alfabetizacao, faltoso, observacao
+        FROM boletim_analise WHERE ano = ? AND trimestre < 3 AND aluno_id IN ({placeholders})
+        ORDER BY trimestre
+    """, [ano] + aluno_ids).fetchall()
+    analise_por_aluno = {}
+    for r in analise_rows:
+        analise_por_aluno.setdefault(r["aluno_id"], []).append(r)
+
+    resultado = []
+    for a in alunos:
+        notas = notas_por_aluno.get(a["id"], {})
+        medias_finais = {}
+        for disc in BOLETIM_DISC_NUMERICAS:
+            vals = [v[0] for t, v in notas.get(disc, {}).items() if v[0] is not None]
+            medias_finais[disc] = sum(vals) / len(vals) if vals else None
+        todas_vals = [v for v in medias_finais.values() if v is not None]
+        media_geral = sum(todas_vals) / len(todas_vals) if todas_vals else None
+
+        analises = analise_por_aluno.get(a["id"], [])
+        emocional = None
+        for r in analises:
+            if r["emocional"] and BOLETIM_PRIORIDADE_EMOCIONAL.get(r["emocional"], 0) > BOLETIM_PRIORIDADE_EMOCIONAL.get(emocional, 0):
+                emocional = r["emocional"]
+        apoio = any(r["apoio"] for r in analises)
+        alfab = any(r["alfabetizacao"] for r in analises)
+        faltoso = any(r["faltoso"] for r in analises)
+        observacoes = " | ".join(f"[{r['trimestre']}º Tri] {r['observacao']}" for r in analises if r["observacao"])
+
+        resultado.append({
+            "id": a["id"], "nome": a["nome"], "numero": a["numero"],
+            "notas": notas, "medias_finais": medias_finais, "media_geral": media_geral,
+            "saeb_geral": _boletim_saeb_nivel(media_geral),
+            "faltas_por_trim": faltas_por_aluno.get(a["id"], {}),
+            "emocional": emocional, "apoio": apoio, "alfab": alfab, "faltoso": faltoso,
+            "observacoes": observacoes,
+        })
+    return resultado
+
+
+def _boletim_turma_medias_disciplina(dados_turma):
+    """A partir do resultado de _boletim_dados_turma_multitrimestre, calcula a média da
+    TURMA em cada disciplina (média das médias finais dos alunos que têm nota numérica
+    naquela disciplina) — usado no comparativo Aluno × Turma do boletim individual (24/08/2026)."""
+    medias_turma = {}
+    for disc in BOLETIM_DISC_NUMERICAS:
+        vals = [e["medias_finais"].get(disc) for e in dados_turma if e["medias_finais"].get(disc) is not None]
+        medias_turma[disc] = sum(vals) / len(vals) if vals else None
+    return medias_turma
+
+
+def _boletim_ranking_frequencia(conn, ano, turma_id=None):
+    """Ranking de frequência somando faltas do 1º, 2º e 3º trimestre juntos (todas as
+    disciplinas), independente do trimestre selecionado no filtro do Dashboard — usado
+    nos rankings de 10 Mais Faltosos / 10 Mais Frequentes (12/09/2026, a pedido de
+    Felipe, reproduzindo uma visualização que existia no Dashboard antigo). Alunos sem
+    nenhum registro de falta entram com 0 (LEFT JOIN), pra não sumirem do ranking de
+    mais frequentes."""
+    sql = """
+        SELECT a.id, a.nome, t.nome AS turma_nome, COALESCE(SUM(bf.faltas), 0) AS total_faltas
+        FROM alunos a
+        JOIN turmas t ON t.id = a.turma_id
+        LEFT JOIN boletim_faltas bf ON bf.aluno_id = a.id AND bf.trimestre IN (1, 2, 3) AND bf.ano = ?
+        WHERE t.ano_letivo = ? AND a.status = 'ativo'
+    """
+    params = [ano, ano]
+    if turma_id:
+        sql += " AND a.turma_id = ?"
+        params.append(turma_id)
+    sql += " GROUP BY a.id ORDER BY total_faltas DESC"
+    return conn.execute(sql, params).fetchall()
+
+
+def _boletim_ranking_faltas(dados_turma):
+    """Retorna {aluno_id: (posicao, total_turma)} rankeando por total de faltas acumulado
+    (menos faltas = melhor posição/nº menor), só considerando quem tem algum registro de
+    falta. Empates dividem a mesma posição (24/08/2026)."""
+    com_faltas = [(e["id"], sum(v for v in e["faltas_por_trim"].values() if v)) for e in dados_turma]
+    com_faltas.sort(key=lambda x: x[1])
+    ranking = {}
+    total = len(com_faltas)
+    pos_atual = 0
+    valor_anterior = None
+    for i, (aid, total_faltas) in enumerate(com_faltas):
+        if total_faltas != valor_anterior:
+            pos_atual = i + 1
+            valor_anterior = total_faltas
+        ranking[aid] = (pos_atual, total)
+    return ranking
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# PRODUTIVIDADE SME — Rendimento por Turma (09/10/2026)
+# Trazido do sistema original (Conselho de Classe): para cada turma, quantos alunos
+# estão ACIMA de 5,0 em cada disciplina, % com semáforo (🟢 ≥70% | 🟡 ≥50% | 🔴 <50%),
+# média da disciplina e quantos alunos estão acima de 5,0 em TODAS as disciplinas.
+# Regras (iguais às do original):
+#  - "acima de 5,0" é estritamente maior que 5,0;
+#  - só as 8 disciplinas numéricas entram (Educação Digital é conceito PA/PS/PI);
+#  - alunos AEE (relatório descritivo) não entram nas contagens, só são avisados;
+#  - transferidos/cancelados e remanejados para outra turma não entram.
+# ═══════════════════════════════════════════════════════════════════════════
+PRODUTIVIDADE_CORTE = 5.0
+
+
+def _produtividade_stats_turma(conn, trimestre, ano, turma_id):
+    alunos = conn.execute("""
+        SELECT id, nome, COALESCE(educacao_especial, 0) AS aee
+        FROM alunos
+        WHERE turma_id = ? AND COALESCE(status, 'ativo') = 'ativo' AND COALESCE(remanejado, 0) = 0
+    """, (turma_id,)).fetchall()
+    total = len(alunos)
+    descritivos = sum(1 for a in alunos if a["aee"])
+    com_nota_ids = [a["id"] for a in alunos if not a["aee"]]
+    notas = {}
+    if com_nota_ids:
+        ph = ",".join("?" * len(com_nota_ids))
+        rows = conn.execute(f"""
+            SELECT bm.aluno_id, d.nome AS disc, bm.nota FROM boletim_medias bm
+            JOIN disciplinas d ON d.id = bm.disciplina_id
+            WHERE bm.trimestre = ? AND bm.ano = ? AND bm.nota IS NOT NULL AND bm.aluno_id IN ({ph})
+        """, [trimestre, ano] + com_nota_ids).fetchall()
+        for r in rows:
+            notas.setdefault(r["aluno_id"], {})[r["disc"]] = r["nota"]
+    disc_stats = {}
+    for disc in BOLETIM_DISC_NUMERICAS:
+        vals = [notas[i][disc] for i in com_nota_ids if disc in notas.get(i, {})]
+        acima = sum(1 for v in vals if v > PRODUTIVIDADE_CORTE)
+        disc_stats[disc] = {
+            "acima": acima, "com_nota": len(vals),
+            "pct": round(acima / len(vals) * 100) if vals else 0,
+            "media": (sum(vals) / len(vals)) if vals else None,
+        }
+    todas_acima = 0
+    for i in com_nota_ids:
+        vals = [notas.get(i, {}).get(d) for d in BOLETIM_DISC_NUMERICAS]
+        vals = [v for v in vals if v is not None]
+        if vals and all(v > PRODUTIVIDADE_CORTE for v in vals):
+            todas_acima += 1
+    com_nota = total - descritivos
+    return {
+        "total": total, "descritivos": descritivos, "com_nota": com_nota,
+        "todas_acima": todas_acima,
+        "pct_todas": round(todas_acima / com_nota * 100) if com_nota else 0,
+        "disc": disc_stats,
+    }
+
+
+def _produtividade_cores(pct):
+    """(cor do texto, fundo, borda) — mesmos limiares do original: ≥70 verde, ≥50 amarelo, senão vermelho."""
+    if pct >= 70:
+        return ("#16a34a", "rgba(22,163,74,.10)", "rgba(22,163,74,.45)")
+    if pct >= 50:
+        return ("#d97706", "rgba(217,119,6,.10)", "rgba(217,119,6,.45)")
+    return ("#dc2626", "rgba(220,38,38,.10)", "rgba(220,38,38,.45)")
+
+
+@app.get("/boletim/produtividade", response_class=HTMLResponse)
+def boletim_produtividade(request: Request, trimestre: Optional[int] = None, ano: Optional[int] = None,
+                          turma_id: Optional[str] = None):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    if not (prof["is_admin"] or ("is_gestor" in prof.keys() and prof["is_gestor"])):
+        return HTMLResponse(render_page(
+            "Acesso restrito",
+            '<div class="page-header"><h1>🔒 Acesso restrito</h1></div>'
+            '<div style="background:var(--red-bg); color:var(--red); border:1px solid var(--red); padding:16px; border-radius:6px;">'
+            '<p>A Produtividade SME é uma área restrita à <strong>equipe gestora</strong>.</p></div>',
+            active="boletim-produtividade"
+        ), status_code=403)
+    turma_id = int(turma_id) if turma_id and turma_id.strip().isdigit() else None
+    conn = get_db()
+    combinacoes = conn.execute(
+        "SELECT trimestre, ano FROM boletim_medias GROUP BY trimestre, ano ORDER BY ano DESC, trimestre DESC"
+    ).fetchall()
+    if not combinacoes:
+        conn.close()
+        return render_page("Produtividade SME",
+            '<div class="page-header"><h1>📈 Produtividade SME</h1></div>'
+            '<div class="empty">Nenhuma nota importada ainda. <a href="/boletim/importar">Importar planilha</a></div>',
+            active="boletim-produtividade")
+    if trimestre is None or ano is None:
+        trimestre, ano = combinacoes[0]["trimestre"], combinacoes[0]["ano"]
+    turmas = conn.execute("SELECT id, nome FROM turmas WHERE ano_letivo = ? ORDER BY nome", (ano,)).fetchall()
+
+    trimestre_opts = "".join(
+        f'<option value="{c["trimestre"]}:{c["ano"]}"{" selected" if c["trimestre"] == trimestre and c["ano"] == ano else ""}>{c["trimestre"]}º Trimestre {c["ano"]}</option>'
+        for c in combinacoes
+    )
+    turma_opts = '<option value="">— visão de todas as turmas —</option>' + "".join(
+        f'<option value="{t["id"]}"{" selected" if turma_id == t["id"] else ""}>Turma {t["nome"]}</option>' for t in turmas
+    )
+
+    legenda = ('<span style="font-size:11px;color:var(--text-muted);">🟢 ≥70% &nbsp; 🟡 ≥50% &nbsp; 🔴 &lt;50%</span>')
+
+    if turma_id:
+        turma = next((t for t in turmas if t["id"] == turma_id), None)
+        if not turma:
+            conn.close()
+            return RedirectResponse(f"/boletim/produtividade?trimestre={trimestre}&ano={ano}", status_code=303)
+        st = _produtividade_stats_turma(conn, trimestre, ano, turma_id)
+        conn.close()
+        if st["total"] == 0:
+            corpo = '<div class="empty">Sem alunos nesta turma.</div>'
+        else:
+            c_todas = _produtividade_cores(st["pct_todas"])[0]
+            cards = [
+                ("👥", st["total"], "Total de alunos", "var(--accent)"),
+                ("📋", st["descritivos"], "Avaliados por relatório descritivo (AEE)", "#818cf8"),
+                ("📊", st["com_nota"], "Com nota", "var(--text-muted)"),
+                ("✅", f'{st["todas_acima"]} ({st["pct_todas"]}%)', "Acima de 5,0 em todas as disciplinas", c_todas),
+            ]
+            cards_html = "".join(
+                f'<div style="background:var(--bg-subtle);border:1px solid var(--border);border-radius:10px;padding:14px 16px;display:flex;align-items:center;gap:12px;">'
+                f'<div style="font-size:24px;">{ico}</div><div><div style="font-size:22px;font-weight:800;color:{cor};">{val}</div>'
+                f'<div style="font-size:11px;color:var(--text-muted);margin-top:2px;">{lbl}</div></div></div>'
+                for ico, val, lbl, cor in cards
+            )
+            badges = ""
+            for disc in BOLETIM_DISC_NUMERICAS:
+                d = st["disc"][disc]
+                c, bg, bd = _produtividade_cores(d["pct"])
+                media_str = f'{d["media"]:.1f}'.replace(".", ",") if d["media"] is not None else "—"
+                badges += (
+                    f'<div style="background:{bg};border:1px solid {bd};border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:4px;-webkit-print-color-adjust:exact;print-color-adjust:exact;">'
+                    f'<div style="font-size:11px;font-weight:700;color:{c};text-transform:uppercase;letter-spacing:.05em;">{disc}</div>'
+                    f'<div style="display:flex;align-items:baseline;gap:6px;margin-top:4px;">'
+                    f'<span style="font-size:32px;font-weight:800;color:{c};line-height:1;">{d["acima"]}</span>'
+                    f'<span style="font-size:13px;color:var(--text-muted);">/ {d["com_nota"]}</span></div>'
+                    f'<div style="font-size:11px;color:var(--text-muted);">alunos acima de 5,0</div>'
+                    f'<div style="height:6px;background:var(--border);border-radius:3px;margin-top:8px;overflow:hidden;">'
+                    f'<div style="width:{d["pct"]}%;height:100%;background:{c};border-radius:3px;"></div></div>'
+                    f'<div style="display:flex;justify-content:space-between;align-items:center;margin-top:6px;">'
+                    f'<span style="font-size:20px;font-weight:800;color:{c};">{d["pct"]}%</span>'
+                    f'<span style="font-size:10px;color:var(--text-muted);background:var(--card);padding:2px 8px;border-radius:6px;">x̄ {media_str}</span>'
+                    f'</div></div>'
+                )
+            aviso_desc = ""
+            if st["descritivos"] > 0:
+                aviso_desc = (
+                    f'<div style="margin-top:14px;background:rgba(99,102,241,.10);border:1px solid rgba(99,102,241,.4);border-radius:8px;padding:10px 14px;'
+                    f'display:flex;align-items:center;gap:8px;font-size:12px;color:var(--text);">'
+                    f'<span style="font-size:16px;">📋</span><span><strong>{st["descritivos"]} aluno(s) com adaptação curricular (AEE)</strong> '
+                    f'não são computados nas contagens acima por serem avaliados por relatório descritivo.</span></div>'
+                )
+            corpo = (
+                f'<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-bottom:20px;">{cards_html}</div>'
+                f'<div style="font-size:10px;font-weight:700;color:var(--text-muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:12px;display:flex;align-items:center;gap:8px;">'
+                f'Rendimento por Disciplina<span style="flex:1;height:1px;background:var(--border);display:block;"></span>{legenda}</div>'
+                f'<div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(160px,1fr));gap:12px;">{badges}</div>'
+                f'{aviso_desc}'
+            )
+        titulo_card = f'Turma {turma["nome"]}'
+    else:
+        # Visão geral: uma linha por turma, com o % de alunos acima de 5,0 em cada disciplina
+        cab = "".join(f'<th style="padding:8px 6px;text-align:center;font-size:11px;">{d}</th>' for d in BOLETIM_DISC_NUMERICAS)
+        linhas = ""
+        for t in turmas:
+            st = _produtividade_stats_turma(conn, trimestre, ano, t["id"])
+            if st["total"] == 0:
+                continue
+            cels = ""
+            for disc in BOLETIM_DISC_NUMERICAS:
+                d = st["disc"][disc]
+                if d["com_nota"] == 0:
+                    cels += '<td style="padding:8px 6px;text-align:center;color:var(--text-muted);">—</td>'
+                else:
+                    c, bg, bd = _produtividade_cores(d["pct"])
+                    cels += (f'<td style="padding:8px 6px;text-align:center;background:{bg};color:{c};font-weight:700;-webkit-print-color-adjust:exact;print-color-adjust:exact;">'
+                             f'{d["pct"]}%<div style="font-size:10px;font-weight:400;color:var(--text-muted);">{d["acima"]}/{d["com_nota"]}</div></td>')
+            c_t = _produtividade_cores(st["pct_todas"])[0]
+            aee_txt = " · " + str(st["descritivos"]) + " AEE" if st["descritivos"] else ""
+            linhas += (
+                f'<tr style="border-top:1px solid var(--border);">'
+                f'<td style="padding:8px 10px;font-weight:700;"><a href="/boletim/produtividade?trimestre={trimestre}&ano={ano}&turma_id={t["id"]}" style="color:var(--accent);text-decoration:none;">{t["nome"]}</a>'
+                f'<div style="font-size:10px;color:var(--text-muted);font-weight:400;">{st["total"]} alunos{aee_txt}</div></td>'
+                f'{cels}'
+                f'<td style="padding:8px 6px;text-align:center;font-weight:800;color:{c_t};">{st["todas_acima"]} <span style="font-size:10px;font-weight:400;">({st["pct_todas"]}%)</span></td>'
+                f'</tr>'
+            )
+        conn.close()
+        if not linhas:
+            corpo = '<div class="empty">Sem turmas com alunos neste período.</div>'
+        else:
+            corpo = (
+                f'<div style="margin-bottom:10px;">{legenda}</div>'
+                f'<div style="overflow-x:auto;border:1px solid var(--border);border-radius:8px;"><table style="width:100%;border-collapse:collapse;font-size:12px;">'
+                f'<thead><tr style="background:var(--bg-subtle);"><th style="padding:8px 10px;text-align:left;">Turma</th>{cab}'
+                f'<th style="padding:8px 6px;text-align:center;font-size:11px;">Acima de 5,0 em todas</th></tr></thead>'
+                f'<tbody>{linhas}</tbody></table></div>'
+                f'<p style="font-size:11px;color:var(--text-muted);margin-top:10px;">Clique no nome da turma para ver o detalhe por disciplina (com a média x̄). '
+                f'Percentual = alunos com nota acima de 5,0 ÷ alunos com nota na disciplina. Alunos AEE, transferidos e remanejados não entram.</p>'
+            )
+        titulo_card = "Todas as turmas"
+
+    content = f"""
+    <style>
+      @media print {{
+        .sidebar, .no-print, .sidebar-toggle, .mobile-topbar {{ display: none !important; }}
+        .main {{ margin: 0 !important; padding: 0 !important; width: 100% !important; max-width: 100% !important; }}
+        .print-only {{ display: block !important; }}
+        @page {{ size: A4 landscape; margin: 12mm; }}
+        body {{ -webkit-print-color-adjust: exact; print-color-adjust: exact; }}
+      }}
+      .print-only {{ display: none; }}
+    </style>
+    <div class="print-only" style="padding:6px 0 12px;border-bottom:2px solid #1B4F8A;margin-bottom:14px;">
+        <div style="font-size:18px;font-weight:800;color:#1B4F8A;">E.M Walmir de Freitas Monteiro</div>
+        <div style="font-size:13px;color:#555;margin-top:2px;">Produtividade SME — Rendimento por Turma · {trimestre}º Trimestre {ano} · {titulo_card}</div>
+    </div>
+    <div class="page-header no-print">
+        <h1>📈 Produtividade SME</h1>
+        <p class="subtitle">Rendimento por turma — alunos acima de 5,0 em cada disciplina</p>
+    </div>
+    <div style="background:rgba(99,102,241,.10);border:1px solid rgba(99,102,241,.4);border-radius:10px;padding:10px 16px;margin-bottom:14px;display:flex;align-items:center;gap:10px;" class="no-print">
+        <span style="font-size:16px;">🔐</span>
+        <span style="font-size:12px;font-weight:600;">Área restrita à equipe gestora</span>
+    </div>
+    <form method="get" class="no-print" id="form-prod" style="background:var(--bg-subtle);padding:12px 16px;border-radius:8px;margin-bottom:16px;">
+        <div style="display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;">
+            <label style="margin:0;">Período
+                <select id="sel-periodo" style="margin:0;">{trimestre_opts}</select>
+            </label>
+            <label style="margin:0;">Turma
+                <select name="turma_id" style="margin:0;" onchange="this.form.submit()">{turma_opts}</select>
+            </label>
+            <input type="hidden" name="trimestre" id="inp-tri" value="{trimestre}">
+            <input type="hidden" name="ano" id="inp-ano" value="{ano}">
+            <button type="button" class="btn" onclick="window.print()" style="margin:0 0 0 auto;">🖨️ Imprimir</button>
+        </div>
+    </form>
+    <div class="card" style="padding:16px;">
+        <div style="display:flex;align-items:center;gap:10px;margin-bottom:16px;flex-wrap:wrap;">
+            <div style="background:linear-gradient(135deg,#34d399,#38bdf8);padding:4px 14px;border-radius:7px;font-size:12px;font-weight:700;color:#fff;letter-spacing:.05em;-webkit-print-color-adjust:exact;print-color-adjust:exact;">PRODUTIVIDADE SME</div>
+            <div style="font-size:12px;color:var(--text-muted);">Síntese de rendimento por turma — alunos acima de 5,0 · {titulo_card}</div>
+        </div>
+        {corpo}
+    </div>
+    <script>
+    document.getElementById('sel-periodo').addEventListener('change', function() {{
+        var p = this.value.split(':');
+        document.getElementById('inp-tri').value = p[0];
+        document.getElementById('inp-ano').value = p[1];
+        document.getElementById('form-prod').submit();
+    }});
+    </script>
+    """
+    return render_page("Produtividade SME", content, active="boletim-produtividade")
+
+
+@app.get("/boletim/boletim-individual", response_class=HTMLResponse)
+def form_boletim_individual(request: Request):
+    # Liberado pra todos os docentes (antes só admin/gestão) — 25/08/2026
+    prof = _current_prof_ctx.get()
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+
+    conn = get_db()
+    turmas = conn.execute("SELECT id, nome, ano_letivo FROM turmas ORDER BY ano_letivo DESC, nome").fetchall()
+    alunos_todos = conn.execute("SELECT id, turma_id, nome FROM alunos ORDER BY nome").fetchall()
+    conn.close()
+    opts_turmas = "".join(f'<option value="{t["id"]}" data-ano="{t["ano_letivo"]}">{t["nome"]} ({t["ano_letivo"]})</option>' for t in turmas)
+
+    # Mapa turma_id -> [alunos] embutido como JSON pro <select> de aluno se popular
+    # sozinho no navegador, sem precisar recarregar a página (26/08/2026, a pedido).
+    alunos_por_turma = {}
+    for a in alunos_todos:
+        alunos_por_turma.setdefault(a["turma_id"], []).append({"id": a["id"], "nome": a["nome"]})
+    alunos_por_turma_json = json.dumps(alunos_por_turma, ensure_ascii=False)
+
+    content = f"""
+        <div class="page-header">
+            <h1>🧾 Gerar Boletim Individual</h1>
+            <p class="subtitle">Gera o boletim de cada aluno com as notas acumuladas de todos os trimestres já importados (1º, 2º e/ou 3º), no modelo oficial da escola.</p>
+        </div>
+        <div class="tip">Escolha a turma — dá pra gerar o boletim de <strong>toda a turma</strong> (um aluno por página) ou escolher um aluno específico depois de carregar a turma. Use "Imprimir" no navegador e escolha "Salvar como PDF" pra baixar.</div>
+        <form action="/boletim/boletim-individual/gerar" method="get" target="_blank">
+            <div style="display:flex; flex-wrap:wrap; gap:14px; align-items:flex-end;">
+                <label style="margin:0; flex:1 1 220px;">Turma
+                    <select name="turma_id" id="sel-turma-boletim" required onchange="_atualizarAlunosBoletim(this)">
+                        <option value="">— selecione —</option>
+                        {opts_turmas}
+                    </select>
+                </label>
+                <label style="margin:0; flex:1 1 220px;">Aluno (opcional)
+                    <select name="aluno_id" id="sel-aluno-boletim">
+                        <option value="">— toda a turma —</option>
+                    </select>
+                </label>
+                <label style="margin:0; flex:1 1 120px;">Ano
+                    <input type="number" name="ano" id="inp-ano-boletim" value="2026" required>
+                </label>
+            </div>
+            <div class="page-actions">
+                <button type="submit" class="btn btn-primary">Gerar boletim</button>
+            </div>
+        </form>
+        <script>
+        const _alunosPorTurmaBoletim = {alunos_por_turma_json};
+        function _atualizarAlunosBoletim(selTurma) {{
+            const opt = selTurma.selectedOptions[0];
+            document.getElementById('inp-ano-boletim').value = opt.dataset.ano || '';
+            const selAluno = document.getElementById('sel-aluno-boletim');
+            const lista = _alunosPorTurmaBoletim[selTurma.value] || [];
+            lista.sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'));
+            selAluno.innerHTML = '<option value="">— toda a turma —</option>' +
+                lista.map(a => `<option value="${{a.id}}">${{a.nome}}</option>`).join('');
+        }}
+        </script>
+    """
+    return render_page("Boletim Individual", content, active="boletim-individual")
+
+
+def _boletim_abono_html(ab, faltas_total):
+    """Linha do boletim com as faltas abonadas por atestado médico (09/12/2026)."""
+    if not ab or not ab["faltas"]:
+        return ""
+    n = min(ab["faltas"], faltas_total or 0) if faltas_total else ab["faltas"]
+    por_tri = (" (" + ", ".join(f"{t}º tri: {v}" for t, v in sorted(ab["tri"].items())) + ")") if ab["tri"] else ""
+    return (f'<div style="font-size:10px; color:#0f766e; margin-top:3px;">🩺 {n} falta(s) abonada(s) por {ab["atestados"]} atestado(s) médico(s)'
+            f'{por_tri}</div>')
+
+
+BOLETIM_FINAL_APROVADO = ("aprovado", "aprovado_rf", "aprovado_conselho", "aprovado_dep")
+
+
+BOLETIM_LIMITE_ALERTA_FALTAS = 60  # acima disso, alerta à família (6º, 7º e 8º ano) — 14/12/2026
+BOLETIM_LIMITE_PARABENS_FALTAS = 50  # abaixo disso (faltas do ano), parabéns pela frequência — todos os anos — 14/12/2026
+
+
+def _boletim_final_html(rfa, nome, ano, nono=False, alerta_faltas=False):
+    """Peças do boletim de Resultado Final (3º trimestre — 14/12/2026): selo do resultado, quadro da recuperação,
+    cartão no lugar do estado emocional e a mensagem para o(a) estudante e a família, conforme a proficiência do ano.
+    Proficiência: nível SAEB (N1–N4) da média anual de cada disciplina numérica.
+      • maioria (mais da metade) em Adequado + Avançado → parabéns, entre os melhores da escola, parabéns à família;
+      • ao menos 1/4 das disciplinas em Adequado/Avançado (mistura Básico + Adequado) → elogio, “tem tudo para brilhar” com mais apoio da família;
+      • o resto (predominância do Básico) → apesar da aprovação, mais dedicação e maior apoio familiar.
+    9º ano aprovado (nono=True): além da mensagem da proficiência, votos de boa sorte na nova caminhada em outra escola (14/12/2026).
+    Recado de frequência para todos (faltas do ano) e, no 6º, 7º e 8º ano (alerta_faltas=True), alerta à família quando as faltas
+    do ano (sem contar as abonadas por atestado médico) passam de BOLETIM_LIMITE_ALERTA_FALTAS (14/12/2026)."""
+    if not rfa:
+        return None
+    res = rfa["resultado"]
+    primeiro = html.escape((nome or "").split()[0].title() if nome else "Estudante")
+    prox = ano + 1
+    if res in BOLETIM_FINAL_APROVADO or res == "fora":  # AEE/parecer: sempre aprovados
+        rot, cor, fundo = ("✅ APROVADO(A)" + (" COM DEPENDÊNCIA" if res == "aprovado_dep" else ""), "#15803d", "#dcfce7")
+    elif res == "recuperacao":
+        rot, cor, fundo = ("📝 EM RECUPERAÇÃO FINAL", "#b45309", "#fef3c7")
+    elif res == "conselho":
+        rot, cor, fundo = ("⚖️ AGUARDANDO O CONSELHO DE CLASSE", "#7c3aed", "#ede9fe")
+    elif res == "retido":
+        rot, cor, fundo = ("❌ RETIDO(A)", "#b91c1c", "#fee2e2")
+    elif res == "incompleto":
+        rot, cor, fundo = ("⏳ RESULTADO EM APURAÇÃO", "#475569", "#f1f5f9")
+    else:
+        rot, cor, fundo = (RF_RESULTADOS.get(res, (res, "#475569", "#f1f5f9"))[0].upper(), "#475569", "#f1f5f9")
+    selo = f'<span style="display:inline-block; background:{fundo}; color:{cor}; border:1px solid {cor}; border-radius:5px; padding:2px 10px; font-weight:800; font-size:13px;">{rot}</span>'
+    card = f"""<div style="flex:1; text-align:center; padding:8px; background:{fundo}; border:1px solid {cor}; border-radius:6px;">
+                    <div style="font-size:14px; font-weight:800; color:{cor}; line-height:1.25;">{rot}</div>
+                    <div style="font-size:10px; color:#555; margin-top:2px;">Resultado final {ano}</div>
+                </div>"""
+    recuperacao = ""
+    mensagem = ""
+    if res == "recuperacao":
+        pend = [d for d in rfa["discs"] if d["sit"] == "rf_pendente"]
+        linhas = "".join(f'<tr><td style="padding:3px 8px;">{COC_NOME_COMPLETO.get(d["disc"], d["disc"])}</td>'
+                         f'<td style="padding:3px 8px; text-align:center;">{_rf_fmt(d["ma_original"])}</td>'
+                         f'<td style="padding:3px 8px; text-align:center; font-weight:800;">{_rf_fmt(d["precisa"])}</td></tr>' for d in pend)
+        recuperacao = f"""
+            <div style="background:#fef3c7; border:1px solid #d97706; border-radius:6px; padding:6px 10px; margin-bottom:8px; font-size:11px;">
+                <strong style="color:#b45309;">📝 Recuperação Final</strong> — a Prova Final vale 10,0. Para chegar à média 5,0, {primeiro} precisa tirar na prova:
+                <table style="border-collapse:collapse; margin-top:4px; font-size:11px;"><thead><tr style="background:#fde68a;">
+                  <th style="padding:3px 8px; text-align:left;">Disciplina</th><th style="padding:3px 8px;">Média anual</th><th style="padding:3px 8px;">Nota necessária</th></tr></thead>
+                  <tbody>{linhas}</tbody></table>
+            </div>"""
+        mensagem = (f"{primeiro} está em <strong>Recuperação Final</strong> em {len(pend)} disciplina(s). Ainda dá tempo de garantir a aprovação: "
+                    f"contamos com a dedicação nos estudos destes dias e com o incentivo e acompanhamento da família.")
+        estilo = ("#fffbeb", "#d97706", "📚")
+    elif res in BOLETIM_FINAL_APROVADO:
+        niveis = [_boletim_saeb_nivel(d["ma_original"])["key"] for d in rfa["discs"] if d.get("ma_original") is not None]
+        n = len(niveis) or 1
+        altos = sum(1 for k in niveis if k in ("n3", "n4"))
+        if altos / n > 0.5:
+            mensagem = (f"<strong>Parabéns, {primeiro}!</strong> Seu desempenho em {ano} coloca você entre os <strong>melhores estudantes da "
+                        f"E.M. Walmir de Freitas Monteiro</strong>: a maioria das suas disciplinas ficou nos níveis <strong>Adequado e Avançado</strong>. "
+                        f"Parabenizamos também a sua <strong>família</strong> pelo trabalho e pelo acompanhamento ao longo de todo o ano letivo. "
+                        f"Continue assim em {prox}!")
+            estilo = ("#eef2ff", "#6366f1", "🏆")
+        elif altos / n >= 0.25:
+            mensagem = (f"<strong>Muito bem, {primeiro}!</strong> Você foi aprovado(a) com disciplinas nos níveis <strong>Básico e Adequado</strong> "
+                        f"e mostrou que pode ir longe. Você tem tudo para <strong>brilhar no ano letivo de {prox}</strong> — com um pouco mais de "
+                        f"apoio da família, o próximo ano pode ser ainda melhor!")
+            estilo = ("#f0fdf4", "#16a34a", "🌟")
+        else:
+            mensagem = (f"<strong>{primeiro}, você foi aprovado(a)!</strong> Apesar da aprovação, seu nível de proficiência no ano ficou "
+                        f"<strong>Básico</strong> na maioria das disciplinas. Esperamos que em {prox} você se dedique ainda mais, para um "
+                        f"<strong>melhor aproveitamento</strong>, e contamos com um <strong>maior apoio e acompanhamento da família</strong> nos estudos.")
+            estilo = ("#fff7ed", "#ea580c", "💪")
+    if mensagem:
+        mensagem = f"""
+            <div style="background:{estilo[0]}; border:1.5px solid {estilo[1]}; border-radius:8px; padding:6px 10px; margin-bottom:6px; font-size:11px; line-height:1.4; display:flex; gap:8px; align-items:flex-start;">
+                <div style="font-size:20px; line-height:1;">{estilo[2]}</div><div>{mensagem}</div>
+            </div>"""
+    # recado de frequência (todos) + alerta de faltas (6º ao 8º ano)
+    if res != "saida" and rfa.get("faltas") is not None:
+        faltas = int(rfa.get("faltas") or 0)
+        abon = min(int(rfa.get("abono") or 0), faltas)
+        liquidas = faltas - abon
+        freq = rfa.get("freq")
+        det = []
+        if freq is not None:
+            det.append(f"frequência de {_rf_fmt(freq, 1)}%")
+        if abon:
+            det.append(f"{abon} abonada(s) por atestado médico")
+        if faltas == 0:
+            # frequência perfeita
+            mensagem += f"""
+            <div style="background:#ecfdf5; border:1.5px solid #10b981; border-radius:8px; padding:4px 10px; margin-bottom:6px; font-size:10.8px; line-height:1.4;">
+                🏅 <strong>Frequência exemplar!</strong> Em {ano}, {primeiro} <strong>não teve nenhuma falta</strong>. Parabéns pela assiduidade e pelo
+                compromisso ao longo de todo o ano letivo — e parabéns à família, que garantiu essa presença diária na escola!
+            </div>"""
+        elif faltas < BOLETIM_LIMITE_PARABENS_FALTAS:
+            # menos de 50 faltas no ano: parabéns pela frequência (14/12/2026)
+            mensagem += f"""
+            <div style="background:#ecfdf5; border:1.5px solid #10b981; border-radius:8px; padding:4px 10px; margin-bottom:6px; font-size:10.8px; line-height:1.4;">
+                🏅 <strong>Parabéns pela frequência!</strong> Em {ano}, {primeiro} teve apenas <strong>{faltas} falta(s)</strong> no ano{(" (" + "; ".join(det) + ")") if det else ""}.
+                Estar presente na escola todos os dias faz toda a diferença na aprendizagem. Continue assim em {prox}!
+            </div>"""
+        else:
+            mensagem += f"""
+            <div style="background:#f8fafc; border:1px solid #cbd5e1; border-radius:8px; padding:4px 10px; margin-bottom:6px; font-size:10.5px; line-height:1.35;">
+                📅 <strong>Recado sobre a frequência:</strong> em {ano}, {primeiro} teve <strong>{faltas} falta(s)</strong> no ano{(" (" + "; ".join(det) + ")") if det else ""}.
+                A presença diária é fundamental para a aprendizagem — contamos com a família para garantir a frequência em {prox}.
+            </div>"""
+        if alerta_faltas and liquidas > BOLETIM_LIMITE_ALERTA_FALTAS:
+            mensagem += f"""
+            <div style="background:#fef2f2; border:2px solid #dc2626; border-radius:8px; padding:6px 10px; margin-bottom:6px; font-size:10.8px; line-height:1.4; display:flex; gap:8px; align-items:flex-start;">
+                <div style="font-size:18px; line-height:1;">⚠️</div><div><strong style="color:#b91c1c;">ALERTA À FAMÍLIA — EXCESSO DE FALTAS.</strong>
+                {primeiro} teve <strong>{liquidas} faltas</strong> em {ano}{" (sem contar as abonadas por atestado)" if abon else ""}, número muito acima do aceitável.
+                Informamos que, no próximo ano letivo, a <strong>família será responsabilizada</strong>, juntamente com os <strong>órgãos de acompanhamento
+                da criança e do adolescente</strong> (Conselho Tutelar), pelo elevado número de faltas, sendo chamada a prestar <strong>esclarecimentos
+                perante a autoridade judiciária</strong> (Estatuto da Criança e do Adolescente — Lei nº 8.069/1990, art. 56, II).</div>
+            </div>"""
+    if nono and (res in BOLETIM_FINAL_APROVADO or res == "fora"):
+        mensagem += f"""
+            <div style="background:#f0f9ff; border:1.5px solid #0284c7; border-radius:8px; padding:6px 10px; margin-bottom:6px; font-size:11px; line-height:1.4; display:flex; gap:8px; align-items:flex-start;">
+                <div style="font-size:20px; line-height:1;">🎓</div><div><strong>Boa sorte na nova caminhada, {primeiro}!</strong> Você conclui o Ensino Fundamental
+                na E.M. Walmir de Freitas Monteiro e segue agora para uma nova escola. Foi uma alegria acompanhar o seu crescimento até aqui.
+                Desejamos muito sucesso nos estudos e nos seus sonhos — leve com você tudo o que aprendeu e saiba que esta escola sempre
+                será a sua casa. <strong>Boa sorte!</strong></div>
+            </div>"""
+    return {"selo": selo, "card": card, "recuperacao": recuperacao, "mensagem": mensagem}
+
+
+@app.get("/boletim/boletim-individual/gerar", response_class=HTMLResponse)
+def gerar_boletim_individual(ano: int, turma_id: str, aluno_id: Optional[str] = None):
+    # Liberado pra todos os docentes (antes só admin/gestão) — 25/08/2026
+    prof = _current_prof_ctx.get()
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    # Mesma proteção contra string vazia do formulário (25/08/2026)
+    if not turma_id or not turma_id.strip().isdigit():
+        return RedirectResponse("/boletim/boletim-individual", status_code=303)
+    turma_id = int(turma_id)
+    aluno_id = int(aluno_id) if aluno_id and aluno_id.strip().isdigit() else None
+
+    conn = get_db()
+    turma = conn.execute("SELECT * FROM turmas WHERE id = ?", (turma_id,)).fetchone()
+    if not turma:
+        conn.close()
+        return RedirectResponse("/boletim/boletim-individual", status_code=303)
+
+    dados_turma_completo = _boletim_dados_turma_multitrimestre(conn, ano, turma_id)
+    abonos_bol = _coc_abonos(conn, ano, [e["id"] for e in dados_turma_completo])
+
+    # Faltas ACUMULADAS por disciplina (a função acima só soma por trimestre, perdendo
+    # a quebra por disciplina que o modelo do boletim precisa mostrar) — 24/08/2026.
+    aluno_ids_turma = [e["id"] for e in dados_turma_completo]
+    faltas_disc_por_aluno = {}
+    if aluno_ids_turma:
+        placeholders_f = ",".join("?" * len(aluno_ids_turma))
+        faltas_disc_rows = conn.execute(f"""
+            SELECT bf.aluno_id, d.nome AS disc, SUM(bf.faltas) AS total
+            FROM boletim_faltas bf JOIN disciplinas d ON d.id = bf.disciplina_id
+            WHERE bf.ano = ? AND bf.aluno_id IN ({placeholders_f})
+            GROUP BY bf.aluno_id, d.nome
+        """, [ano] + aluno_ids_turma).fetchall()
+        for r in faltas_disc_rows:
+            _dn = _boletim_normalizar_disciplina(r["disc"])
+            faltas_disc_por_aluno.setdefault(r["aluno_id"], {})[_dn] = faltas_disc_por_aluno.get(r["aluno_id"], {}).get(_dn, 0) + (r["total"] or 0)
+    # Boletim do 3º trimestre = boletim de RESULTADO FINAL (14/12/2026): aprovado / recuperação + mensagem pela proficiência do ano.
+    modo_final = any(3 in trims for e in dados_turma_completo for trims in e["notas"].values())
+    rf_bol = {a["id"]: a for a in _rf_calcular_turma(conn, ano, turma_id, incluir_saidas=True)["alunos"]} if modo_final else {}
+    conn.close()
+
+    # Médias da turma e ranking de faltas usam sempre a turma INTEIRA, mesmo que a página
+    # gerada seja de um único aluno (comparativo precisa da turma toda como referência).
+    medias_turma = _boletim_turma_medias_disciplina(dados_turma_completo)
+    ranking_faltas = _boletim_ranking_faltas(dados_turma_completo)
+
+    dados_turma = dados_turma_completo
+    if aluno_id:
+        dados_turma = [e for e in dados_turma_completo if e["id"] == aluno_id]
+        if not dados_turma:
+            return HTMLResponse(_pagina_simples("Erro", "<p>Aluno não encontrado nessa turma.</p>"))
+
+    # Rótulo do período: reflete os trimestres que de fato têm dado importado (acumulado)
+    trimestres_com_dado = sorted({t for e in dados_turma for disc in e["notas"].values() for t in disc.keys()})
+    if not trimestres_com_dado:
+        periodo_label = f"{ano}"
+    elif len(trimestres_com_dado) == 1:
+        periodo_label = f"{trimestres_com_dado[0]}º Trimestre {ano}"
+    else:
+        periodo_label = f"{trimestres_com_dado[0]}º ao {trimestres_com_dado[-1]}º Trimestre {ano} (acumulado)"
+
+    paginas_html = ""
+    for i, e in enumerate(dados_turma):
+        saeb_geral = _boletim_saeb_nivel(e["media_geral"])
+        situacao_html = f'<span style="color:{saeb_geral["color"]}; font-weight:700;">{saeb_geral["label"]}</span>' if saeb_geral else "—"
+
+        # Colunas de trimestre dinâmicas — mostra T1/T2/(T3) separados, não só a média
+        # acumulada, a pedido (24/08/2026). Usa os mesmos trimestres_com_dado da página toda,
+        # pra manter as colunas iguais em todos os alunos do PDF.
+        colunas_trim_header = "".join(f'<th style="padding:6px 8px; text-align:center;">{t}º Tri.</th>' for t in trimestres_com_dado)
+
+        # Alerta de possível repetente: qualquer disciplina com média (T1+T2)/2 < 5,0
+        # (mesma regra do dashboard) — 24/08/2026.
+        disciplinas_risco = []
+
+        linhas_disc = ""
+        for disc in BOLETIM_ORDEM_DISCIPLINAS:
+            trims = e["notas"].get(disc, {})
+            e_numerica = disc in BOLETIM_DISC_NUMERICAS
+
+            colunas_trim_html = ""
+            for t in trimestres_com_dado:
+                valor_trim = trims.get(t)
+                if valor_trim is None:
+                    colunas_trim_html += '<td style="padding:6px 8px; border-bottom:1px solid #eee; text-align:center; color:#bbb;">—</td>'
+                elif valor_trim[0] is not None:
+                    colunas_trim_html += f'<td style="padding:6px 8px; border-bottom:1px solid #eee; text-align:center;">{_rf_fmt(valor_trim[0])}</td>'
+                else:
+                    colunas_trim_html += f'<td style="padding:6px 8px; border-bottom:1px solid #eee; text-align:center;">{valor_trim[1] or "—"}</td>'
+
+            if e_numerica:
+                media_disc = e["medias_finais"].get(disc)
+                nivel = _boletim_saeb_nivel(media_disc)
+                nivel_html = f'<span style="color:{nivel["color"]}; font-weight:600;">{nivel["label"]}</span>' if nivel else "—"
+                nota_str = _rf_fmt(media_disc) if media_disc is not None else "—"
+
+                if 1 in trims and 2 in trims and trims[1][0] is not None and trims[2][0] is not None:
+                    usados = [trims[t][0] for t in (1, 2, 3) if t in trims and trims[t][0] is not None]
+                    if sum(usados) < 5.0 * len(usados) - 1e-9:
+                        disciplinas_risco.append((disc, sum(usados) / len(usados), len(usados)))
+            else:
+                # Educação Digital: categórica (PS/PA/PI) ou PD — pega o valor mais recente
+                nota_texto_disc = None
+                for t in sorted(trims.keys(), reverse=True):
+                    if trims[t][1]:
+                        nota_texto_disc = trims[t][1]
+                        break
+                nota_str = nota_texto_disc or "—"
+                nivel_html = '<span style="color:#16a34a; font-weight:600;">Proficiência Adequada</span>' if nota_texto_disc == "PS" else (
+                    '<span style="color:#ea580c; font-weight:600;">Proficiência Parcial</span>' if nota_texto_disc == "PA" else "—"
+                )
+            faltas_disc_str = "—" if not e_numerica else str(faltas_disc_por_aluno.get(e["id"], {}).get(disc, 0))
+            linhas_disc += f"""<tr>
+                <td style="padding:6px 8px; border-bottom:1px solid #eee;">{disc}</td>
+                {colunas_trim_html}
+                <td style="padding:6px 8px; border-bottom:1px solid #eee; text-align:center; font-weight:700;">{nota_str}</td>
+                <td style="padding:6px 8px; border-bottom:1px solid #eee; text-align:center;">{nivel_html}</td>
+                <td style="padding:6px 8px; border-bottom:1px solid #eee; text-align:center;">{faltas_disc_str}</td>
+            </tr>"""
+
+        alerta_repetente_html = ""
+        if disciplinas_risco:
+            itens_risco = ", ".join(f'{disc} ({_rf_fmt(media)})' for disc, media, _n in disciplinas_risco)
+            anual = all(n == 3 for _d, _m, n in disciplinas_risco)
+            alerta_repetente_html = f"""
+            <div style="background:#fee2e2; border:1px solid #dc2626; border-radius:6px; padding:5px 10px; margin-bottom:8px; font-size:11px;">
+                <strong style="color:#dc2626;">{"⚠ Recuperação Final" if anual else "⚠ Atenção: média abaixo de 5,0"}</strong>
+                <span style="color:#7f1d1d;"> — {"média anual" if anual else "média dos trimestres lançados"} abaixo de 5,0: {itens_risco}</span>
+            </div>"""
+
+        # Comparativo Aluno × Turma (só disciplinas numéricas) — em grid de 2 colunas
+        # pra economizar espaço vertical (antes um gráfico embaixo do outro estourava a
+        # página A4) — 26/08/2026, a pedido.
+        comparativo_itens = ""
+        for disc in BOLETIM_DISC_NUMERICAS:
+            nota_aluno = e["medias_finais"].get(disc)
+            nota_turma = medias_turma.get(disc)
+            if nota_aluno is None:
+                continue
+            pct_aluno = min(100, (nota_aluno / 10) * 100)
+            pct_turma = min(100, (nota_turma / 10) * 100) if nota_turma is not None else 0
+            turma_str = f"{nota_turma:.1f}" if nota_turma is not None else "—"
+            comparativo_itens += f"""
+            <div>
+                <div style="font-size:10px; font-weight:600; margin-bottom:2px;">{disc}</div>
+                <div style="display:flex; align-items:center; gap:4px; margin-bottom:1px;">
+                    <span style="font-size:9px; width:32px; color:#555;">Aluno</span>
+                    <div style="flex:1; background:#eee; border-radius:3px; height:7px; position:relative;">
+                        <div style="width:{pct_aluno}%; background:#2563eb; height:100%; border-radius:3px;"></div>
+                    </div>
+                    <span style="font-size:9px; width:22px; text-align:right;">{_rf_fmt(nota_aluno)}</span>
+                </div>
+                <div style="display:flex; align-items:center; gap:4px;">
+                    <span style="font-size:9px; width:32px; color:#555;">Turma</span>
+                    <div style="flex:1; background:#eee; border-radius:3px; height:7px; position:relative;">
+                        <div style="width:{pct_turma}%; background:#94a3b8; height:100%; border-radius:3px;"></div>
+                    </div>
+                    <span style="font-size:9px; width:22px; text-align:right;">{turma_str}</span>
+                </div>
+            </div>"""
+        comparativo_html = f'<div style="display:grid; grid-template-columns:1fr 1fr; gap:4px 20px;">{comparativo_itens}</div>'
+
+        faltas_total = sum(v for v in e["faltas_por_trim"].values() if v)
+        pos, total_turma = ranking_faltas.get(e["id"], (None, None))
+        ranking_str = f"{pos}º na turma entre {total_turma}" if pos else "—"
+
+        emoji = BOLETIM_EMOJI_EMOCIONAL.get(e["emocional"], "❔")
+        label_emo = BOLETIM_LABEL_EMOCIONAL.get(e["emocional"], "Não informado")
+
+        media_geral_str = _rf_fmt(e["media_geral"]) if e["media_geral"] is not None else "—"
+
+        _serie = _boletim_ano_da_turma(turma["nome"])
+        if modo_final:  # boletim final tem mais recados: tabela mais compacta para caber numa folha A4
+            linhas_disc = linhas_disc.replace("padding:6px 8px;", "padding:3px 8px;")
+        bloco_final = (_boletim_final_html(rf_bol.get(e["id"]), e["nome"], ano, nono=_serie == "9°", alerta_faltas=_serie in ("6°", "7°", "8°"))
+                       if modo_final else None)
+        if bloco_final:
+            situacao_html = bloco_final["selo"]
+            alerta_repetente_html = bloco_final["recuperacao"]
+            card_terceiro = bloco_final["card"]
+            mensagem_final_html = bloco_final["mensagem"]
+        else:
+            card_terceiro = f"""<div style="flex:1; text-align:center; padding:8px; background:#f5f5f5; border-radius:6px;">
+                    <div style="font-size:18px;">{emoji}</div>
+                    <div style="font-size:10px; color:#555;">Estado emocional · {label_emo}</div>
+                </div>"""
+            mensagem_final_html = ""
+
+        quebra = "page-break-after: always;" if i < len(dados_turma) - 1 else ""
+        _pagina = f"""
+        <div style="{quebra} padding:14px 20px; font-family: Helvetica, Arial, sans-serif; max-width:760px; margin:0 auto; font-size:12px;">
+            <div style="display:flex; align-items:center; justify-content:center; gap:12px; margin-bottom:4px;">
+                <img src="/static/imagens/logo_walmir.png" alt="" style="height:38px; width:auto;">
+                <div style="text-align:center;">
+                    <div style="font-weight:700; font-size:14px;">E.M Walmir de Freitas Monteiro</div>
+                    <div style="font-size:11px; color:#555;">Volta Redonda — RJ</div>
+                </div>
+            </div>
+            <h2 style="text-align:center; margin:8px 0 2px 0; font-size:16px;">BOLETIM INDIVIDUAL{" — RESULTADO FINAL" if modo_final else ""}</h2>
+            <div style="text-align:center; font-size:12px; color:#555; margin-bottom:10px;">{periodo_label}</div>
+
+            <table style="width:100%; margin-bottom:6px; font-size:12px;">
+                <tr><td style="width:80px; color:#555;">Nome</td><td style="font-weight:700;">{e["nome"]}</td></tr>
+                <tr><td style="color:#555;">Turma</td><td>{turma["nome"]}</td></tr>
+            </table>
+            <div style="margin-bottom:10px; font-size:12px;"><strong>{"Resultado Final:" if modo_final else "Situação Geral:"}</strong> {situacao_html}</div>
+
+            {alerta_repetente_html}
+
+            <h3 style="font-size:12px; text-transform:uppercase; letter-spacing:0.5px; color:#555; border-bottom:1px solid #ddd; padding-bottom:3px; margin:10px 0 6px 0;">Desempenho por Disciplina — Escala SAEB</h3>
+            <table style="width:100%; border-collapse:collapse; font-size:11px; margin-bottom:10px;">
+                <thead><tr style="background:#f5f5f5;">
+                    <th style="padding:4px 6px; text-align:left;">Disciplina</th>
+                    {colunas_trim_header}
+                    <th style="padding:4px 6px; text-align:center;">Média</th>
+                    <th style="padding:4px 6px; text-align:center;">Nível SAEB</th>
+                    <th style="padding:4px 6px; text-align:center;">Faltas</th>
+                </tr></thead>
+                <tbody>{linhas_disc}</tbody>
+            </table>
+
+            <h3 style="font-size:12px; text-transform:uppercase; letter-spacing:0.5px; color:#555; border-bottom:1px solid #ddd; padding-bottom:3px; margin:10px 0 6px 0;">📊 Comparativo: Nota do Aluno × Média da Turma</h3>
+            <div style="margin-bottom:10px;">{comparativo_html}</div>
+
+            <div style="display:flex; gap:10px; margin-bottom:10px;">
+                <div style="flex:1; text-align:center; padding:8px; background:#f5f5f5; border-radius:6px;">
+                    <div style="font-size:18px; font-weight:700;">{media_geral_str}</div>
+                    <div style="font-size:10px; color:#555;">Média geral · {saeb_geral["label"] if saeb_geral else "—"}</div>
+                </div>
+                <div style="flex:1; text-align:center; padding:8px; background:#f5f5f5; border-radius:6px;">
+                    <div style="font-size:18px; font-weight:700;">{faltas_total}</div>
+                    <div style="font-size:10px; color:#555;">Total de faltas · {ranking_str}</div>
+                    {_boletim_abono_html(abonos_bol.get(e["id"]), faltas_total)}
+                </div>
+                {card_terceiro}
+            </div>
+            {mensagem_final_html}
+
+            <h3 style="font-size:11px; text-transform:uppercase; letter-spacing:0.5px; color:#555; border-bottom:1px solid #ddd; padding-bottom:3px; margin:8px 0 4px 0;">📏 Escala SAEB</h3>
+            <table style="width:100%; border-collapse:collapse; font-size:9px; margin-bottom:6px;">
+                <thead><tr style="background:#f5f5f5;">
+                    <th style="padding:3px 5px; text-align:left;">Nível</th>
+                    <th style="padding:3px 5px; text-align:center;">Faixa</th>
+                    <th style="padding:3px 5px; text-align:left;">O que significa</th>
+                </tr></thead>
+                <tbody>
+                    <tr><td style="padding:3px 5px; color:#dc2626; font-weight:600;">N1 — Insuficiente</td><td style="padding:3px 5px; text-align:center;">0,0–4,9</td><td style="padding:3px 5px;">Não demonstra os conhecimentos mínimos esperados; necessita intervenção urgente.</td></tr>
+                    <tr><td style="padding:3px 5px; color:#ea580c; font-weight:600;">N2 — Básico</td><td style="padding:3px 5px; text-align:center;">5,0–6,9</td><td style="padding:3px 5px;">Conhecimentos elementares; ainda há lacunas importantes a superar.</td></tr>
+                    <tr><td style="padding:3px 5px; color:#16a34a; font-weight:600;">N3 — Adequado</td><td style="padding:3px 5px; text-align:center;">7,0–8,4</td><td style="padding:3px 5px;">Atingiu o nível de aprendizagem esperado para o ano.</td></tr>
+                    <tr><td style="padding:3px 5px; color:#6366f1; font-weight:600;">N4 — Avançado</td><td style="padding:3px 5px; text-align:center;">8,5–10,0</td><td style="padding:3px 5px;">Supera os conhecimentos esperados; excelente domínio das habilidades.</td></tr>
+                </tbody>
+            </table>
+
+            <div style="font-size:9px; color:#888; border-top:1px solid #ddd; padding-top:5px; margin-top:8px; text-align:center;">
+                Gerado automaticamente — E.M Walmir de Freitas Monteiro · {datetime.now().strftime("%d de %B de %Y")}
+            </div>
+        </div>
+        """
+        if modo_final:  # boletim final (mais recados): margens e escala SAEB mais enxutas para caber numa folha A4
+            _pagina = (_pagina.replace("padding:14px 20px; font-family", "padding:4px 20px; font-family", 1)
+                       .replace("padding:3px 5px;", "padding:1px 5px;")
+                       .replace("margin:10px 0 6px 0;", "margin:6px 0 4px 0;")
+                       .replace("padding-top:5px; margin-top:8px;", "padding-top:3px; margin-top:4px;"))
+        paginas_html += _pagina
+
+    html_completo = f"""<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8">
+<title>Boletim Individual · {turma["nome"]}</title>
+<style>
+    @media print {{ @page {{ size: A4; margin: 10mm; }} body {{ -webkit-print-color-adjust: exact; print-color-adjust: exact; }} }}
+    body {{ margin:0; background:#fff; }}
+</style>
+</head><body>{paginas_html}
+<script>window.onload = () => window.print();</script>
+</body></html>"""
+    return HTMLResponse(html_completo)
+
+
+@app.get("/boletim/relatorio-turma", response_class=HTMLResponse)
+def boletim_relatorio_turma(ano: Optional[int] = None, turma_id: Optional[str] = None):
+    # Liberado pra todos os docentes (antes só admin/gestão) — 25/08/2026
+    prof = _current_prof_ctx.get()
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    turma_id = int(turma_id) if turma_id and turma_id.strip().isdigit() else None
+
+    conn = get_db()
+    if not turma_id or not ano:
+        # Sem turma selecionada (ex: clicou direto no menu) — mostra uma telinha de
+        # seleção em vez de dar erro pedindo os campos (24/08/2026).
+        turmas = conn.execute("SELECT id, nome, ano_letivo FROM turmas ORDER BY ano_letivo DESC, nome").fetchall()
+        conn.close()
+        opts_turmas = "".join(f'<option value="{t["id"]}" data-ano="{t["ano_letivo"]}">{t["nome"]} ({t["ano_letivo"]})</option>' for t in turmas)
+        content = f"""
+            <div class="page-header"><h1>📄 Relatório por Turma</h1></div>
+            <form action="/boletim/relatorio-turma" method="get">
+                <div style="display:flex; flex-wrap:wrap; gap:14px; align-items:flex-end;">
+                    <label style="margin:0; flex:1 1 220px;">Turma
+                        <select name="turma_id" id="sel-turma-rel" required onchange="document.getElementById('inp-ano-rel').value = this.selectedOptions[0].dataset.ano;">
+                            <option value="">— selecione —</option>
+                            {opts_turmas}
+                        </select>
+                    </label>
+                    <label style="margin:0; flex:1 1 120px;">Ano
+                        <input type="number" name="ano" id="inp-ano-rel" value="2026" required>
+                    </label>
+                </div>
+                <div class="page-actions"><button type="submit" class="btn btn-primary">Ver relatório</button></div>
+            </form>
+        """
+        return HTMLResponse(render_page("Relatório por Turma", content, active="boletim-relatorio-turma"))
+
+    turma = conn.execute("SELECT * FROM turmas WHERE id = ?", (turma_id,)).fetchone()
+    if not turma:
+        conn.close()
+        return RedirectResponse("/boletim", status_code=303)
+    lista = _boletim_dados_turma_multitrimestre(conn, ano, turma_id)
+    abonos_rel = _coc_abonos(conn, ano, [e["id"] for e in lista])
+    conn.close()
+
+    paginas_html = ""
+    for i, e in enumerate(lista):
+        linhas_disc = ""
+        for d in BOLETIM_ORDEM_DISCIPLINAS:
+            trims = e["notas"].get(d, {})
+            celulas_trim = ""
+            for t in [1, 2, 3]:
+                nota, nota_texto = trims.get(t, (None, None))
+                if nota_texto:
+                    celulas_trim += f'<td style="text-align:center;">{nota_texto}</td>'
+                elif nota is not None:
+                    cor = "color:#dc2626; font-weight:600;" if nota < 5 else ""
+                    celulas_trim += f'<td style="text-align:center; {cor}">{_rf_fmt(nota)}</td>'
+                else:
+                    celulas_trim += '<td style="text-align:center; color:#bbb;">—</td>'
+            media_disc = e["medias_finais"].get(d)
+            media_disc_str = _rf_fmt(media_disc) if media_disc is not None else "—"
+            linhas_disc += f"""<tr>
+                <td style="padding:5px 8px;">{d}</td>
+                {celulas_trim}
+                <td style="text-align:center; font-weight:700;">{media_disc_str}</td>
+            </tr>"""
+
+        saeb = e["saeb_geral"]
+        saeb_html = f'<span style="background:{saeb["color"]}22; color:{saeb["color"]}; padding:2px 8px; border-radius:4px; font-weight:600;">{saeb["label"]}</span>' if saeb else "—"
+        media_geral_str = _rf_fmt(e["media_geral"]) if e["media_geral"] is not None else "—"
+
+        faltas_cols = "".join(
+            f'<span style="margin-right:14px;"><strong>{t}º Tri:</strong> {e["faltas_por_trim"].get(t, "—")}</span>'
+            for t in [1, 2, 3]
+        )
+        faltas_total = sum(v for v in e["faltas_por_trim"].values() if v)
+
+        alertas = []
+        if e["apoio"]:
+            alertas.append("🤝 Precisa de apoio pedagógico")
+        if e["alfab"]:
+            alertas.append("📖 Dificuldade de alfabetização")
+        if e["faltoso"]:
+            alertas.append("🚫 Frequência preocupante")
+        emo_str = f'{BOLETIM_EMOJI_EMOCIONAL.get(e["emocional"], "")} {BOLETIM_LABEL_EMOCIONAL.get(e["emocional"], "Não informado")}'
+        alertas_html = "".join(f'<div style="margin-top:2px;">{al}</div>' for al in alertas)
+
+        quebra_pagina = "page-break-after: always;" if i < len(lista) - 1 else ""
+        paginas_html += f"""
+        <div style="{quebra_pagina} padding-bottom:20px;">
+            <div class="header">
+                <img src="/static/imagens/logo_walmir.png" style="max-height:55px;" alt="Walmir">
+                <div>
+                    <h2 style="margin:0;">Boletim Escolar</h2>
+                    <div style="color:#555; font-size:13px;">E.M. Walmir de Freitas Monteiro · {ano}</div>
+                </div>
+            </div>
+            <table style="margin-bottom:12px;">
+                <tr><td style="padding:4px 8px; width:25%;"><strong>Aluno:</strong></td><td style="padding:4px 8px;">{e["nome"]}</td>
+                    <td style="padding:4px 8px; width:15%;"><strong>Nº:</strong></td><td style="padding:4px 8px;">{e["numero"] if e["numero"] is not None else "—"}</td></tr>
+                <tr><td style="padding:4px 8px;"><strong>Turma:</strong></td><td style="padding:4px 8px;">{turma["nome"]}</td>
+                    <td style="padding:4px 8px;"><strong>Ano letivo:</strong></td><td style="padding:4px 8px;">{ano}</td></tr>
+            </table>
+            <table>
+                <thead><tr style="background:#f0f0f0;">
+                    <th style="padding:5px 8px; text-align:left;">Disciplina</th>
+                    <th style="padding:5px;">1º Tri</th><th style="padding:5px;">2º Tri</th><th style="padding:5px;">3º Tri</th>
+                    <th style="padding:5px;">Média Final</th>
+                </tr></thead>
+                <tbody>{linhas_disc}</tbody>
+            </table>
+            <table style="margin-top:14px;">
+                <tr><td style="padding:6px 8px; width:25%;"><strong>Média Geral</strong></td>
+                    <td style="padding:6px 8px;"><span style="font-size:16px; font-weight:800;">{media_geral_str}</span> {saeb_html}</td></tr>
+                <tr><td style="padding:6px 8px;"><strong>Faltas</strong></td>
+                    <td style="padding:6px 8px;">{faltas_cols}<strong>Total: {faltas_total}</strong>{_boletim_abono_html(abonos_rel.get(e["id"]), faltas_total)}</td></tr>
+                <tr><td style="padding:6px 8px;"><strong>Estado Emocional</strong></td><td style="padding:6px 8px;">{emo_str}</td></tr>
+                {f'<tr><td style="padding:6px 8px; vertical-align:top;"><strong>Alertas</strong></td><td style="padding:6px 8px;">{alertas_html}</td></tr>' if alertas else ''}
+                {f'<tr><td style="padding:6px 8px; vertical-align:top;"><strong>Observações</strong></td><td style="padding:6px 8px; font-size:12px;">{e["observacoes"]}</td></tr>' if e["observacoes"] else ''}
+            </table>
+        </div>"""
+
+    html = f"""<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Boletim — Turma {turma['nome']}</title>
+<style>
+  body {{ font-family: Arial, sans-serif; margin: 24px; color:#222; }}
+  table {{ width:100%; border-collapse:collapse; font-size:13px; }}
+  th, td {{ border:1px solid #ccc; }}
+  .header {{ display:flex; align-items:center; gap:16px; margin-bottom:16px; }}
+  @media print {{ .no-print {{ display:none; }} }}
+</style></head>
+<body>
+  <div class="no-print" style="margin-bottom:16px;">
+    <button onclick="window.print()">🖨️ Imprimir / Salvar PDF</button>
+    <a href="/boletim/turma?trimestre=1&ano={ano}&turma_id={turma_id}">← Voltar</a>
+    <span style="color:#777; margin-left:10px;">{len(lista)} boletim(ns) — um por página</span>
+  </div>
+  {paginas_html}
+</body></html>"""
+    return HTMLResponse(content=html)
+
+
+@app.get("/boletim/estudantes", response_class=HTMLResponse)
+def boletim_estudantes(request: Request, trimestre: Optional[int] = None, ano: Optional[int] = None,
+                        turma_id: Optional[str] = None, ano_esc: Optional[str] = None, q: Optional[str] = None):
+    # Liberado pra todos os docentes (antes só admin) — 25/08/2026
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    turma_id = int(turma_id) if turma_id and turma_id.strip().isdigit() else None
+    conn = get_db()
+
+    combinacoes = conn.execute("""
+        SELECT trimestre, ano FROM boletim_medias GROUP BY trimestre, ano ORDER BY ano DESC, trimestre DESC
+    """).fetchall()
+    if not combinacoes:
+        conn.close()
+        content = '<div class="page-header"><h1>👥 Estudantes</h1></div><div class="empty">Nenhum dado importado ainda.</div>'
+        return render_page("Estudantes", content, active="")
+    if trimestre is None or ano is None:
+        trimestre, ano = combinacoes[0]["trimestre"], combinacoes[0]["ano"]
+
+    turmas = conn.execute("SELECT id, nome FROM turmas WHERE ano_letivo = ? ORDER BY nome", (ano,)).fetchall()
+    lista = _boletim_enriquecer_alunos(conn, trimestre, ano, turma_id=turma_id)
+    conn.close()
+
+    if ano_esc and not turma_id:
+        lista = [e for e in lista if _boletim_ano_da_turma(e["turma"]) == ano_esc]
+
+    if q and q.strip():
+        ql = q.strip().lower()
+        lista = [e for e in lista if ql in e["nome"].lower()]
+
+    lista.sort(key=lambda e: (e["turma"], e["nome"]))
+
+    turma_opts = '<option value="">Todas as turmas</option>' + "".join(
+        f'<option value="{t["id"]}"{" selected" if turma_id==t["id"] else ""}>Turma {t["nome"]}</option>' for t in turmas
+    )
+    ano_esc_opts = '<option value="">Todos os anos</option>' + "".join(
+        f'<option value="{a}"{" selected" if ano_esc==a else ""}>{a} Ano</option>' for a in ["6°", "7°", "8°", "9°"]
+    )
+    trimestre_opts = "".join(
+        f'<option value="{c["trimestre"]}:{c["ano"]}"{" selected" if c["trimestre"]==trimestre and c["ano"]==ano else ""}>{c["trimestre"]}º Trimestre {c["ano"]}</option>'
+        for c in combinacoes
+    )
+
+    cabecalho_disc = "".join(f'<th style="padding:6px;">{d[:4]}.</th>' for d in BOLETIM_ORDEM_DISCIPLINAS)
+
+    linhas = ""
+    for e in lista:
+        celulas = ""
+        for d in BOLETIM_ORDEM_DISCIPLINAS:
+            v = e["notas"].get(d)
+            vt = e["notas_texto"].get(d)
+            if vt:
+                celulas += f'<td style="padding:6px; text-align:center;">{vt}</td>'
+            elif v is not None:
+                cor = "color:var(--red); font-weight:600;" if v < 5 else ""
+                celulas += f'<td style="padding:6px; text-align:center; {cor}">{_rf_fmt(v)}</td>'
+            else:
+                celulas += '<td style="padding:6px; text-align:center; color:var(--text-muted);">—</td>'
+        saeb = e["saeb"]
+        saeb_html = f'<span class="badge" style="background:{saeb["color"]}22; color:{saeb["color"]};">{saeb["label"]}</span>' if saeb else "—"
+        emoji_emo = BOLETIM_EMOJI_EMOCIONAL.get(e["emocional"], "—")
+        media_str = _rf_fmt(e["media"]) if e["media"] is not None else "—"
+        marcas = []
+        if e["risco_retencao"]:
+            marcas.append('⚠️')
+        if e["apoio"]:
+            marcas.append('🤝')
+        if e["alfab"]:
+            marcas.append('📖')
+        if e["faltoso"]:
+            marcas.append('🚫')
+        linhas += f"""<tr>
+            <td style="padding:6px; white-space:nowrap;"><strong>{e["nome"]}</strong></td>
+            <td style="padding:6px;">{e["turma"]}</td>
+            {celulas}
+            <td style="padding:6px; text-align:center; font-weight:700;">{media_str}</td>
+            <td style="padding:6px; text-align:center;">{saeb_html}</td>
+            <td style="padding:6px; text-align:center;">{emoji_emo}</td>
+            <td style="padding:6px; text-align:center;">{" ".join(marcas) or "—"}</td>
+            <td style="padding:6px; font-size:11px; max-width:220px;">{e["observacoes"] or ""}</td>
+        </tr>"""
+
+    content = f"""
+        <div class="page-header">
+            <h1>👥 Estudantes</h1>
+            <p class="subtitle">{len(lista)} estudante(s) · {trimestre}º Trimestre {ano}</p>
+        </div>
+        <div style="margin-bottom:12px;"><a class="btn" href="/boletim/soma-trimestres?ano={ano}{('&turma_id=' + str(turma_id)) if turma_id else ''}">➕ Relatório por turma: soma dos trimestres e quanto falta para a média anual</a></div>
+        <form method="get" action="/boletim/estudantes" style="background:var(--bg-subtle); padding:12px 16px; border-radius:8px; margin-bottom:18px;">
+            <div style="display:flex; flex-wrap:wrap; gap:10px; align-items:flex-end;">
+                <label style="margin:0; flex:1 1 180px;">Trimestre
+                    <select onchange="var v=this.value.split(':'); document.getElementById('f-trimestre').value=v[0]; document.getElementById('f-ano').value=v[1]; this.form.submit();">
+                        {trimestre_opts}
+                    </select>
+                    <input type="hidden" id="f-trimestre" name="trimestre" value="{trimestre}">
+                    <input type="hidden" id="f-ano" name="ano" value="{ano}">
+                </label>
+                <label style="margin:0; flex:1 1 160px;">Turma
+                    <select name="turma_id" onchange="this.form.submit();">{turma_opts}</select>
+                </label>
+                <label style="margin:0; flex:1 1 160px;">Ano de escolaridade
+                    <select name="ano_esc" onchange="this.form.submit();">{ano_esc_opts}</select>
+                </label>
+                <label style="margin:0; flex:1 1 200px;">Buscar por nome
+                    <input type="text" name="q" value="{q or ''}" placeholder="nome do aluno">
+                </label>
+                <button type="submit" class="btn btn-primary">Filtrar</button>
+            </div>
+        </form>
+        <div style="overflow-x:auto;">
+        <table style="width:100%; border-collapse:collapse; font-size:13px;">
+            <thead><tr style="background:var(--bg-subtle);">
+                <th style="padding:6px; text-align:left;">Aluno</th><th style="padding:6px; text-align:left;">Turma</th>
+                {cabecalho_disc}
+                <th style="padding:6px;">Média</th><th style="padding:6px;">SAEB</th>
+                <th style="padding:6px;">Emoc.</th><th style="padding:6px;">Alertas</th><th style="padding:6px; text-align:left;">Observações</th>
+            </tr></thead>
+            <tbody>{linhas}</tbody>
+        </table>
+        </div>
+    """
+    return render_page("Estudantes", content, active="boletim-estudantes")
+
+
+def _soma_tri_calcular(dados, alvo_f, disciplinas):
+    """Para cada disciplina, monta as linhas {numero, nome, tris:[...], soma, situ, nivel} e os
+    totais. nivel: ok | amarelo | laranja | vermelho | sem."""
+    soma_alvo = alvo_f * 3
+
+    def fmt(v):
+        # a rede não arredonda (08/12/2026): 1 casa decimal cortada — 4,16 → 4,1
+        return _rf_fmt_nota(v)
+
+    def fmt_cima(v):
+        # pontos que faltam: para cima em 1 casa, senão o aluno tiraria o mostrado e não chegaria
+        return _rf_fmt_nota(math.ceil(v * 10 - 1e-6) / 10)
+
+    def nome_tri_restantes(faltam):
+        return " e ".join(f"{t}º" for t in faltam) + (" tri" if len(faltam) == 1 else " tris")
+
+    secoes = []
+    for disc in disciplinas:
+        linhas, n_ok, n_falta, n_sem = [], 0, 0, 0
+        for e in dados:
+            tri = e["notas"].get(disc, {})
+            vals = {t: tri[t][0] for t in (1, 2, 3) if t in tri and tri[t][0] is not None}
+            cel = []
+            for t in (1, 2, 3):
+                if t in vals:
+                    cel.append((fmt(vals[t]), vals[t] < 5))
+                elif t in tri and tri[t][1]:
+                    cel.append((str(tri[t][1]), False))
+                else:
+                    cel.append(("—", False))
+            lin = {"numero": e["numero"] or "", "nome": e["nome"], "tris": cel}
+            if not vals:
+                n_sem += 1
+                lin.update(soma="—", situ="Sem nota lançada", nivel="sem")
+                linhas.append(lin)
+                continue
+            soma = sum(vals.values())
+            faltam = [t for t in (1, 2, 3) if t not in vals]
+            falta = soma_alvo - soma
+            lin["soma"] = fmt(soma)
+            if falta <= 1e-9:
+                n_ok += 1
+                lin.update(situ=("Média anual " + _rf_fmt(soma / 3) + " — atingiu") if not faltam else "Já atingiu a média anual", nivel="ok")
+            elif not faltam:
+                n_falta += 1
+                lin.update(situ=f"Média anual {_rf_fmt(soma / 3)} — faltaram {fmt_cima(falta)} ponto(s)" + (f" → Recuperação Final (precisa de {_rf_fmt(_rf_precisa(soma))})" if abs(alvo_f - 5) < 1e-9 else ""), nivel="vermelho")
+            else:
+                n_falta += 1
+                por_tri = falta / len(faltam)
+                if por_tri > 10:
+                    lin.update(situ=f"Não alcança, nem com 10 no {nome_tri_restantes(faltam)} (faltam {fmt_cima(falta)} pontos)", nivel="vermelho")
+                elif len(faltam) == 1:
+                    lin.update(situ=f"Precisa de {fmt_cima(falta)} no {nome_tri_restantes(faltam)}",
+                               nivel="laranja" if por_tri >= 7 else "amarelo")
+                else:
+                    lin.update(situ=f"Faltam {fmt_cima(falta)} pontos: {fmt_cima(por_tri)} em cada um dos {nome_tri_restantes(faltam)}",
+                               nivel="laranja" if por_tri >= 7 else "amarelo")
+            linhas.append(lin)
+        if linhas and (n_sem < len(linhas) or len(disciplinas) == 1):
+            secoes.append({"disc": disc, "linhas": linhas, "ok": n_ok, "falta": n_falta, "sem": n_sem})
+    return secoes
+
+
+@app.get("/boletim/soma-trimestres", response_class=HTMLResponse)
+def boletim_soma_trimestres(request: Request, ano: Optional[int] = None, turma_id: Optional[str] = None,
+                            disciplina: Optional[str] = None, alvo: Optional[str] = None, imprimir: Optional[int] = None):
+    """Relatório por turma (22/10/2026, a pedido de Felipe): pra cada disciplina mostra a nota de
+    cada trimestre, a SOMA e a SITUAÇÃO (quanto falta pra fechar a média anual = soma dos 3
+    trimestres ÷ 3). Tem visualização de tela e versão de impressão (?imprimir=1)."""
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    turma_id = int(turma_id) if turma_id and turma_id.strip().isdigit() else None
+    try:
+        alvo_f = float((alvo or "5").replace(",", "."))
+    except ValueError:
+        alvo_f = 5.0
+    alvo_f = min(max(alvo_f, 0.1), 10.0)
+
+    conn = get_db()
+    if ano is None:
+        row = conn.execute("SELECT ano FROM boletim_medias GROUP BY ano ORDER BY ano DESC LIMIT 1").fetchone()
+        ano = row["ano"] if row else date.today().year
+    turmas = conn.execute("SELECT id, nome FROM turmas WHERE ano_letivo = ? ORDER BY nome", (ano,)).fetchall()
+    if turma_id is None and turmas:
+        turma_id = turmas[0]["id"]
+    dados = _boletim_dados_turma_multitrimestre(conn, ano, turma_id, somente_ativos=True) if turma_id else []
+    turma_nome = html.escape(str(next((t["nome"] for t in turmas if t["id"] == turma_id), "?")))
+    conn.close()
+
+    discs = [d for d in BOLETIM_DISC_NUMERICAS if not disciplina or disciplina == d]
+    secoes = _soma_tri_calcular(dados, alvo_f, discs)
+    alvo_txt = f"{alvo_f:.1f}"
+    soma_txt = f"{alvo_f * 3:.1f}"
+    regra = f"Média anual mínima {alvo_txt} = soma dos 3 trimestres ÷ 3 (a soma precisa chegar a {soma_txt} pontos)."
+
+    # -------- versão para IMPRESSÃO: preto e branco, A4, sem menus --------
+    if imprimir:
+        blocos = ""
+        simbolo = {"ok": "✔", "amarelo": "▲", "laranja": "▲", "vermelho": "✖", "sem": "—"}
+        for sec in secoes:
+            trs = ""
+            for l in sec["linhas"]:
+                tds = "".join(
+                    f'<td class="c{" b" if baixo else ""}">{html.escape(v)}</td>' for v, baixo in l["tris"])
+                trs += (f'<tr class="{l["nivel"]}"><td class="c">{l["numero"]}</td><td>{html.escape(l["nome"])}</td>{tds}'
+                        f'<td class="c b">{l["soma"]}</td><td>{simbolo[l["nivel"]]} {html.escape(l["situ"])}</td></tr>')
+            blocos += (f'<section><h3>{sec["disc"]} <span>— {sec["ok"]} atingiram · {sec["falta"]} ainda precisam'
+                       f'{" · " + str(sec["sem"]) + " sem nota" if sec["sem"] else ""}</span></h3>'
+                       '<table><thead><tr><th style="width:28px;">Nº</th><th>Aluno</th><th style="width:44px;">1º Tri</th>'
+                       '<th style="width:44px;">2º Tri</th><th style="width:44px;">3º Tri</th><th style="width:48px;">Soma</th>'
+                       f'<th style="width:42%;">Situação</th></tr></thead><tbody>{trs}</tbody></table></section>')
+        if not blocos:
+            blocos = "<p>Nenhuma nota lançada para esta turma.</p>"
+        return HTMLResponse(f"""<!DOCTYPE html>
+<html lang="pt-BR"><head><meta charset="utf-8"><title>Soma dos trimestres — Turma {turma_nome} {ano}</title>
+<style>
+  @page {{ size: A4 portrait; margin: 12mm; }}
+  body {{ font-family: Arial, Helvetica, sans-serif; color:#000; font-size:11px; margin:0; }}
+  .cab {{ display:flex; align-items:center; gap:12px; border-bottom:2px solid #000; padding-bottom:6px; margin-bottom:8px; }}
+  .cab img {{ height:46px; }} .cab h1 {{ font-size:15px; margin:0; }} .cab div {{ font-size:11px; color:#333; }}
+  .regra {{ font-size:10.5px; margin:0 0 8px 0; color:#222; }}
+  section {{ margin-bottom:14px; page-break-inside:avoid; }}
+  h3 {{ font-size:13px; margin:0 0 3px 0; background:#e5e5e5; padding:3px 6px; border:1px solid #999; }}
+  h3 span {{ font-weight:normal; font-size:10.5px; }}
+  table {{ width:100%; border-collapse:collapse; }}
+  th, td {{ border:1px solid #888; padding:2px 5px; }} th {{ background:#f2f2f2; font-size:10.5px; }}
+  td.c {{ text-align:center; }} .b {{ font-weight:bold; }}
+  tr {{ page-break-inside:avoid; }}
+  tr.vermelho td:last-child {{ font-weight:bold; }} tr.ok td:last-child {{ color:#000; }}
+  .no-print {{ margin-bottom:10px; padding:8px; background:#f3f4f6; }}
+  @media print {{ .no-print {{ display:none; }} }}
+</style></head><body>
+  <div class="no-print"><button onclick="window.print()">🖨️ Imprimir / Salvar PDF</button>
+    <a href="/boletim/soma-trimestres?ano={ano}&turma_id={turma_id or ''}&disciplina={html.escape(disciplina or '')}&alvo={alvo_txt}">← Voltar para a tela</a></div>
+  <div class="cab"><img src="/static/imagens/logo_walmir.png" alt="">
+    <div><h1>Soma dos trimestres e situação para a média anual</h1>
+    E.M. Walmir de Freitas Monteiro · Turma {turma_nome} · {ano}</div></div>
+  <p class="regra">{regra} Notas abaixo de 5,0 em negrito. ✔ atingiu · ▲ ainda precisa · ✖ não atingiu / não alcança.</p>
+  {blocos}
+<script>window.addEventListener('load', function() {{ setTimeout(function() {{ window.print(); }}, 400); }});</script>
+</body></html>""")
+
+    # -------- versão de TELA: dentro do sistema, com cartões e cores --------
+    cores = {"ok": ("var(--green)", "var(--green-bg)"), "amarelo": ("#a16207", "#fef9c3"), "laranja": ("#c2410c", "#ffedd5"),
+             "vermelho": ("var(--red)", "var(--red-bg)"), "sem": ("var(--text-muted)", "transparent")}
+    total_ok = sum(x["ok"] for x in secoes); total_falta = sum(x["falta"] for x in secoes)
+    cards = ""
+    for sec in secoes:
+        tot = sec["ok"] + sec["falta"]
+        pct = round(100 * sec["ok"] / tot) if tot else 0
+        cards += (f'<a href="#d-{BOLETIM_DISC_NUMERICAS.index(sec["disc"])}" class="sm-card"><div class="sm-card-t">{sec["disc"]}</div>'
+                  f'<div class="sm-card-n"><span style="color:var(--green);">{sec["ok"]}</span> / <span style="color:var(--red);">{sec["falta"]}</span></div>'
+                  f'<div class="sm-bar"><div style="width:{pct}%;"></div></div><div class="sm-card-s">atingiram / ainda precisam</div></a>')
+    blocos = ""
+    for sec in secoes:
+        trs = ""
+        for l in sec["linhas"]:
+            tds = "".join(
+                f'<td class="sm-c{" sm-baixo" if baixo else ""}">{html.escape(v)}</td>' for v, baixo in l["tris"])
+            cor, fundo = cores[l["nivel"]]
+            trs += (f'<tr><td class="sm-c sm-muted">{l["numero"]}</td><td><strong>{html.escape(l["nome"])}</strong></td>{tds}'
+                    f'<td class="sm-c"><strong>{l["soma"]}</strong></td>'
+                    f'<td><span class="sm-pill" style="color:{cor};background:{fundo};">{html.escape(l["situ"])}</span></td></tr>')
+        blocos += (f'<div class="card sm-sec" id="d-{BOLETIM_DISC_NUMERICAS.index(sec["disc"])}">'
+                   f'<h3>{sec["disc"]} <small>{sec["ok"]} atingiram · {sec["falta"]} ainda precisam'
+                   f'{" · " + str(sec["sem"]) + " sem nota" if sec["sem"] else ""}</small></h3>'
+                   '<div style="overflow-x:auto;"><table class="sm-tab"><thead><tr><th class="sm-c">Nº</th><th>Aluno</th>'
+                   '<th class="sm-c">1º Tri</th><th class="sm-c">2º Tri</th><th class="sm-c">3º Tri</th><th class="sm-c">Soma</th><th>Situação</th></tr></thead>'
+                   f'<tbody>{trs}</tbody></table></div></div>')
+    if not blocos:
+        blocos = '<div class="empty">Nenhuma nota lançada para esta turma.</div>'
+    turma_opts = "".join(f'<option value="{t["id"]}"{" selected" if t["id"]==turma_id else ""}>Turma {html.escape(str(t["nome"]))}</option>' for t in turmas)
+    disc_opts = '<option value="">Todas as disciplinas</option>' + "".join(
+        f'<option value="{d}"{" selected" if disciplina==d else ""}>{d}</option>' for d in BOLETIM_DISC_NUMERICAS)
+    url_imp = f"/boletim/soma-trimestres?ano={ano}&turma_id={turma_id or ''}&disciplina={html.escape(disciplina or '')}&alvo={alvo_txt}&imprimir=1"
+    content = f"""
+    <style>
+      .sm-cards {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(150px,1fr)); gap:10px; margin-bottom:18px; }}
+      .sm-card {{ display:block; text-decoration:none; color:inherit; border:1px solid var(--border); border-radius:10px; padding:10px 12px; background:var(--card); }}
+      .sm-card:hover {{ border-color:var(--accent); }} .sm-card-t {{ font-weight:700; font-size:13px; }}
+      .sm-card-n {{ font-size:22px; font-weight:800; margin:2px 0; }} .sm-card-s {{ font-size:10.5px; color:var(--text-muted); }}
+      .sm-bar {{ height:6px; background:var(--bg-subtle); border-radius:4px; overflow:hidden; margin:4px 0; }}
+      .sm-bar div {{ height:100%; background:var(--green); }}
+      .sm-sec {{ padding:14px 16px; margin-bottom:16px; }} .sm-sec h3 {{ margin:0 0 10px 0; }} .sm-sec h3 small {{ font-weight:400; color:var(--text-muted); font-size:12px; margin-left:8px; }}
+      .sm-tab {{ width:100%; border-collapse:collapse; font-size:13px; }}
+      .sm-tab th {{ background:var(--bg-subtle); padding:8px; text-align:left; font-size:12px; position:sticky; top:0; }}
+      .sm-tab td {{ padding:7px 8px; border-top:1px solid var(--border); }}
+      .sm-tab tbody tr:hover {{ background:var(--bg-subtle); }}
+      .sm-c {{ text-align:center !important; width:64px; }} .sm-muted {{ color:var(--text-muted); }}
+      .sm-baixo {{ color:var(--red); font-weight:700; }}
+      .sm-pill {{ display:inline-block; padding:3px 10px; border-radius:12px; font-size:12px; font-weight:600; }}
+    </style>
+    <div class="page-header"><h1>➕ Soma dos trimestres — Turma {turma_nome}</h1>
+      <p class="subtitle">{regra} {total_ok} atingiram · {total_falta} ainda precisam (somando as disciplinas mostradas).</p></div>
+    <form method="get" action="/boletim/soma-trimestres" style="background:var(--bg-subtle);padding:12px 16px;border-radius:8px;margin-bottom:16px;">
+      <input type="hidden" name="ano" value="{ano}">
+      <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;">
+        <label style="margin:0;flex:1 1 160px;">Turma<select name="turma_id" onchange="this.form.submit()">{turma_opts}</select></label>
+        <label style="margin:0;flex:1 1 200px;">Disciplina<select name="disciplina" onchange="this.form.submit()">{disc_opts}</select></label>
+        <label style="margin:0;flex:0 1 150px;">Média anual mínima<input type="number" name="alvo" value="{alvo_txt}" step="0.1" min="0.1" max="10"></label>
+        <button type="submit" class="btn">Atualizar</button>
+        <a class="btn btn-primary" href="{url_imp}" target="_blank">🖨️ Versão para impressão</a>
+        <a class="btn" href="/boletim/estudantes">← Mapa de notas</a>
+        <a class="btn" href="/boletim/resultado-final?ano={ano}&turma_id={turma_id or ''}">🎓 Resultado Final</a>
+      </div>
+    </form>
+    <div class="sm-cards">{cards}</div>
+    {blocos}"""
+    return HTMLResponse(render_page("Soma dos trimestres", content, active="boletim-soma-trimestres"))
+
+
+
+# ============ CONSELHO DE CLASSE / RESULTADO FINAL (Encerramento 2026 — SME Anos Finais) ============
+# Regras (Felipe 08/12 + documento "Encerramento 2026 Anos Finais" enviado em 09/12/2026):
+#  • Média anual = (1º + 2º + 3º trimestre) ÷ 3, 1 casa decimal CORTADA (a rede não arredonda).
+#  • Prova Final (Recuperação Final), valendo 10,0: média final = (média anual + prova final) ÷ 2, cortada; mínimo 5,0.
+#    → o aluno precisa tirar 10 − média anual.
+#  • Frequência mínima anual 75%. Aulas: 6 por dia; dias letivos 66 / 71 / 63 (configurável).
+#    Semanal: Português 6, Matemática 6, História/Geografia/Ciências 4, Ed. Física/Inglês/Arte 2 (= 30 = 6 × 5 dias).
+#  • Aprovado com Dependência (AP/D): reprovado em até 2 componentes (limite inclui dependências de anos anteriores).
+#  • Retenção só no Conselho de Classe Final. O COC pode aprovar alterando a nota do 3º trimestre (COC do 3º tri)
+#    ou a nota da prova final (COC Final) para a média final ficar 5,0.
+#  • Frequência < 75%: o COC pode reclassificar (Art. 171, I do Regimento + Art. 17 Del. CME 48/2023) ou registrar
+#    amparo legal (DL 1.044/69, Lei 6.202/75, Lei 14.952/24) — frequência registrada em 75%.
+#  • Educação Especial / parecer descritivo: resultado definido pelo Conselho (avaliação por relatório).
+# Todas as contas são feitas em DÉCIMOS INTEIROS para não haver nenhum arredondamento escondido.
+
+RF_MEDIA_MIN = 5.0
+RF_FREQ_MIN = 75.0
+COC_AULAS_DIA = 6
+COC_DIAS_PADRAO = {1: 66, 2: 71, 3: 63}
+COC_AULAS_SEMANA = {"Português": 6, "Matemática": 6, "História": 4, "Geografia": 4, "Ciências": 4,
+                    "Ed. Física": 2, "Inglês": 2, "Arte": 2}
+COC_ATA_ORDEM = ["Português", "Arte", "Ed. Física", "Matemática", "Ciências", "História", "Geografia", "Inglês"]
+COC_ATA_ABREV = {"Português": "LP", "Arte": "Arte", "Ed. Física": "Ed.Fís.", "Matemática": "Mat.", "Ciências": "Ciên.",
+                 "História": "Hist", "Geografia": "Geog", "Inglês": "Língua Ing."}
+COC_NOME_COMPLETO = {"Português": "Língua Portuguesa", "Ed. Física": "Educação Física", "Arte": "Arte",
+                     "Matemática": "Matemática", "Ciências": "Ciências", "História": "História", "Geografia": "Geografia",
+                     "Inglês": "Língua Inglesa", "Educação Digital": "Educação Digital"}
+COC_ESCOLA = "E.M. Walmir de Freitas Monteiro"
+
+COC_FREQ_SITUACOES = {
+    "": "— sem decisão —",
+    "reclassificado": "Reclassificado (Art. 171, I do Regimento + Art. 17 Del. CME 48/2023)",
+    "dl1044": "Amparado pelo Decreto-Lei nº 1.044/69 (afecções de saúde)",
+    "lei6202": "Amparada pela Lei nº 6.202/75 (gestante)",
+    "lei14952": "Amparada pela Lei nº 14.952/2024 (lactante)",
+}
+COC_CURRICULOS_EE = {
+    "": "— não se aplica —",
+    "funcional": "Currículo Funcional (relatório)",
+    "adaptado_grande": "Currículo Adaptado de grande porte (relatório)",
+    "adaptado_pequeno": "Currículo Adaptado de pequeno porte (notas + relatório)",
+    "regular": "Currículo Regular (notas + relatório)",
+}
+COC_TEXTO_EE = {
+    "funcional": "Aluno(a) submetido(a) ao Currículo Funcional, sendo sua avaliação registrada através de Relatório, "
+                 "conforme artigo 138, inciso III do Regimento Único da Rede Municipal de Ensino.",
+    "adaptado_grande": "Aluno(a) submetido(a) ao Currículo Adaptado de grande porte, sendo sua avaliação registrada através "
+                       "de Relatório conforme artigo 138, inciso III do Regimento Único da Rede Municipal de Ensino.",
+    "adaptado_pequeno": "Aluno(a) submetido(a) ao Currículo Adaptado de pequeno porte, sendo sua avaliação registrada através "
+                        "de Notas, conceitos e/ou siglas acompanhada por Relatório Descritivo, conforme artigo 138, inciso II "
+                        "do Regimento Único da Rede Municipal de Ensino.",
+    "regular": "Aluno(a) público da Educação Especial no Currículo Regular, com avaliação registrada através de notas e/ou "
+               "conceitos, acompanhada por Relatório.",
+}
+
+RF_RESULTADOS = {
+    "aprovado": ("✅ Aprovado", "#15803d", "#dcfce7"),
+    "aprovado_rf": ("✅ Aprovado após Prova Final", "#15803d", "#dcfce7"),
+    "aprovado_conselho": ("✅ Aprovado pelo Conselho", "#15803d", "#dcfce7"),
+    "aprovado_dep": ("🟦 Aprovado com Dependência", "#1d4ed8", "#dbeafe"),
+    "recuperacao": ("📝 Prova Final pendente", "#b45309", "#fef3c7"),
+    "conselho": ("⚖️ Decisão do Conselho", "#7c3aed", "#ede9fe"),
+    "retido": ("❌ Reprovado", "#b91c1c", "#fee2e2"),
+    "incompleto": ("⏳ Notas incompletas", "#475569", "#f1f5f9"),
+    "fora": ("✅ Aprovado — AEE / parecer", "#15803d", "#dcfce7"),  # AEE/parecer contam sempre como aprovados (14/12/2026)
+    "saida": ("↪️ Saiu da escola", "#64748b", "#f8fafc"),
+}
+RF_ORDEM_RESUMO = ["aprovado", "aprovado_rf", "aprovado_conselho", "aprovado_dep", "recuperacao", "conselho", "retido",
+                   "incompleto", "fora"]
+COC_SIGLA_FINAL = {"aprovado": "AP", "aprovado_rf": "AP", "aprovado_conselho": "AP", "aprovado_dep": "DP", "retido": "Rep",
+                   "fora": "AP"}  # AEE/parecer: sempre aprovados (14/12/2026)
+
+# Situações do e-cidade (legenda do relatório "Conselho de Classe") — 09/12/2026
+ECIDADE_SITUACOES = {
+    "AV": "Avançado", "CA": "Cancelado", "MA": "Matriculado", "TR": "Transferido Rede", "TF": "Transferido Fora",
+    "EV": "Evadido", "FA": "Falecido", "TT": "Troca de Turma", "TM": "Troca de Modalidade", "MI": "Matrícula Indevida",
+    "MT": "Matrícula Trancada", "RE": "Reclassificado", "DE": "Desistente", "CL": "Classificado", "INF": "Infrequente",
+    "AE": "Abandono Escolar", "IDF": "Matrícula Indeferida",
+}
+# situações que tiram o aluno da avaliação da turma → sigla que vai para a ata (doc. Encerramento 2026, item 3.3)
+COC_SIGLA_SAIDA_ECIDADE = {"TR": "TRANSF", "TF": "TRANSF", "EV": "EVA", "AE": "EVA", "FA": "FAL", "DE": "DES",
+                           "TT": "TT", "TM": "TM", "CA": "CA", "MI": "MI", "MT": "MT", "IDF": "IDF", "AV": "AV"}
+COC_ORIGENS = {
+    "": "— não informado —",
+    "outra_rede": "Aluno(a) oriundo(a) de outra rede de ensino",
+    "rede": "Aluno(a) oriundo(a) da rede municipal (notas anteriores no e-cidade)",
+    "retorno": "Aluno(a) que saiu e retornou à turma",
+    "inicio": "Matrícula no início do ano letivo",
+}
+
+
+def _coc_situacoes_ecidade(conn, ano, ids):
+    """Última sigla do e-cidade de cada aluno no ano (do trimestre mais recente importado)."""
+    if not ids:
+        return {}
+    ph = ",".join("?" * len(ids))
+    saida = {}
+    for r in conn.execute(f"""SELECT aluno_id, trimestre, sigla FROM ecidade_situacao WHERE ano = ? AND aluno_id IN ({ph})
+                              ORDER BY trimestre""", [ano] + list(ids)):
+        if r["sigla"]:
+            saida[r["aluno_id"]] = r["sigla"]
+    return saida
+
+
+def _coc_particularidades(conn, ano, ids=None):
+    """{aluno_id: {tri: set, exc: {disc: set}, data, origem, obs}}"""
+    q = "SELECT * FROM coc_particularidade WHERE ano = ?"
+    args = [ano]
+    if ids is not None:
+        if not ids:
+            return {}
+        q += f" AND aluno_id IN ({','.join('?' * len(ids))})"
+        args += list(ids)
+    saida = {}
+    for r in conn.execute(q, args):
+        tri = {int(x) for x in str(r["tri_avaliados"] or "1,2,3").split(",") if x.strip() in ("1", "2", "3")} or {1, 2, 3}
+        try:
+            exc = {k: {int(t) for t in v} for k, v in json.loads(r["excecoes_json"] or "{}").items()}
+        except (ValueError, TypeError, AttributeError):
+            exc = {}
+        saida[r["aluno_id"]] = {"tri": tri, "exc": exc, "data": r["data_matricula"], "origem": r["origem"] or "",
+                                "obs": r["observacao"] or ""}
+    return saida
+
+
+def _coc_texto_trimestres(tri):
+    tri = sorted(tri)
+    if tri == [1, 2, 3]:
+        return "avaliado(a) nos 3 trimestres"
+    if tri == [2, 3]:
+        return "avaliado(a) a partir do 2º trimestre"
+    if tri == [3]:
+        return "avaliado(a) a partir do 3º trimestre"
+    return "avaliado(a) no(s) " + " e ".join(f"{t}º" for t in tri) + " trimestre(s)"
+
+
+def _coc_texto_particularidade(num, part):
+    """Frase para as observações da ata (e para o diário/ficha individual)."""
+    if not part:
+        return []
+    textos = []
+    pedacos = [f"Aluno nº {num}"]
+    if part["data"]:
+        pedacos.append(f"matriculado(a) em {_coc_data_br(part['data'])}")
+    if part["origem"] and part["origem"] != "inicio":
+        pedacos.append(COC_ORIGENS[part["origem"]].replace("Aluno(a) ", "").replace("aluno(a) ", ""))
+    frase = ", ".join(pedacos) + "; " + _coc_texto_trimestres(part["tri"])
+    if part["tri"] != {1, 2, 3}:
+        frase += ", sendo o cômputo das médias feito com base nas notas dos trimestres cursados na Unidade Escolar atual"
+    textos.append(frase + ".")
+    for disc, ts in sorted(part["exc"].items()):
+        ts = sorted(t for t in ts if t in part["tri"])
+        if ts:
+            textos.append(f"Aluno nº {num}: média de {COC_NOME_COMPLETO.get(disc, disc)} calculada sem o(s) "
+                          + " e ".join(f"{t}º" for t in ts) + " trimestre(s)" + (f" ({part['obs']})" if part["obs"] else "") + ".")
+    if part["obs"] and not any(part["exc"].values()):
+        textos.append(f"Aluno nº {num}: {part['obs']}")
+    return textos
+
+
+def _rf_trunc(v, casas=1):
+    """Corta (não arredonda), como a rede faz: 5,84 → 5,8 · 4,16 → 4,1 · 9,99 → 9,9."""
+    f = 10 ** casas
+    return math.floor(v * f + 1e-6) / f
+
+
+def _rf_decimos(v) -> int:
+    """Nota em décimos inteiros, cortada: 5,84 → 58."""
+    return int(math.floor(v * 10 + 1e-6))
+
+
+def _rf_fmt(v, casas=1):
+    if v is None:
+        return "—"
+    return f"{_rf_trunc(v, casas):.{casas}f}".replace(".", ",")
+
+
+def _rf_fmt_nota(v):
+    return _rf_fmt(v, 1)
+
+
+def _rf_media_anual_decimos(soma) -> int:
+    return int(round(soma * 10)) // 3
+
+
+def _rf_precisa(soma):
+    """Nota mínima na Prova Final = 10 − média anual (oficial, já cortada). Ex.: média 4,1 → precisa 5,9."""
+    return (100 - _rf_media_anual_decimos(soma)) / 10
+
+
+def _d10(v10):
+    """Décimos inteiros → texto '5,9'."""
+    return "—" if v10 is None else f"{v10 // 10},{v10 % 10}"
+
+
+def _rf_disc_id(conn, nome):
+    row = conn.execute("SELECT id FROM disciplinas WHERE nome = ?", (nome,)).fetchone()
+    if row:
+        return row["id"]
+    return conn.execute("INSERT INTO disciplinas (nome) VALUES (?)", (nome,)).lastrowid
+
+
+def _coc_dias(conn, ano) -> dict:
+    r = conn.execute("SELECT dias_t1, dias_t2, dias_t3 FROM coc_config WHERE ano = ?", (ano,)).fetchone()
+    if r:
+        return {1: r["dias_t1"], 2: r["dias_t2"], 3: r["dias_t3"]}
+    return dict(COC_DIAS_PADRAO)
+
+
+def _coc_periodos(conn, ano) -> dict:
+    """{trimestre: (inicio, fim)} — datas dos trimestres (opcional, configuradas na tela de Frequência)."""
+    r = conn.execute("SELECT * FROM coc_config WHERE ano = ?", (ano,)).fetchone()
+    saida = {}
+    if r:
+        r = dict(r)
+        for t in (1, 2, 3):
+            try:
+                ini, fim = date.fromisoformat(r.get(f"t{t}_ini") or ""), date.fromisoformat(r.get(f"t{t}_fim") or "")
+                if ini <= fim:
+                    saida[t] = (ini, fim)
+            except ValueError:
+                pass
+    return saida
+
+
+def _coc_abonos(conn, ano, ids) -> dict:
+    """Faltas ABONADAS por atestado médico registrado no sistema (09/12/2026).
+    Cada dia útil (seg–sex) coberto por atestado no ano letivo vale 6 aulas (aulas por dia).
+    Dias repetidos em atestados sobrepostos contam uma vez só. Se as datas dos trimestres estiverem
+    configuradas, separa por trimestre e ignora dias fora deles (férias/recesso).
+    NÃO altera as faltas registradas: só é usado para refazer a conta de quem ficaria reprovado por falta.
+    Retorna {aluno_id: {"faltas": n, "dias": d, "tri": {t: n}, "atestados": k}}."""
+    if not ids:
+        return {}
+    periodos = _coc_periodos(conn, ano)
+    ini_ano, fim_ano = date(ano, 1, 1), date(ano, 12, 31)
+    ph = ",".join("?" * len(ids))
+    dias_por = {}
+    qtd = {}
+    for r in conn.execute(f"SELECT aluno_id, data_inicio, data_fim FROM atestados_alunos WHERE aluno_id IN ({ph})", list(ids)):
+        try:
+            ini, fim = date.fromisoformat(r["data_inicio"]), date.fromisoformat(r["data_fim"])
+        except (ValueError, TypeError):
+            continue
+        ini, fim = max(ini, ini_ano), min(fim, fim_ano)
+        if fim < ini:
+            continue
+        qtd[r["aluno_id"]] = qtd.get(r["aluno_id"], 0) + 1
+        conj = dias_por.setdefault(r["aluno_id"], set())
+        for i in range((fim - ini).days + 1):
+            d = ini + timedelta(days=i)
+            if d.weekday() < 5:
+                conj.add(d)
+    saida = {}
+    for aid, dias in dias_por.items():
+        tri = {}
+        validos = 0
+        for d in dias:
+            if periodos:
+                t = next((t for t, (a, b) in periodos.items() if a <= d <= b), None)
+                if t is None:
+                    continue
+                tri[t] = tri.get(t, 0) + COC_AULAS_DIA
+            validos += 1
+        saida[aid] = {"faltas": validos * COC_AULAS_DIA, "dias": validos, "tri": tri, "atestados": qtd.get(aid, 0)}
+    return saida
+
+
+def _coc_aulas(dias: dict) -> dict:
+    """Aulas previstas no ano: total e por componente (aulas semanais × dias ÷ 5)."""
+    total_dias = sum(dias.values())
+    por_disc = {d: n * total_dias / 5 for d, n in COC_AULAS_SEMANA.items()}
+    return {"dias": total_dias, "total": total_dias * COC_AULAS_DIA, "por_disc": por_disc}
+
+
+def _coc_limite_faltas(aulas_total) -> int:
+    """Máximo de faltas para ainda ter 75%: 1200 aulas → 300 faltas."""
+    return (aulas_total * 25) // 100
+
+
+def _coc_faltas(conn, ano, aluno_ids) -> dict:
+    """{aluno_id: {"total": n, "tri": {1: n, ...}, "disc": {disc: n}}} — só os 8 componentes com carga diária."""
+    saida = {}
+    if not aluno_ids:
+        return saida
+    ph = ",".join("?" * len(aluno_ids))
+    for r in conn.execute(f"""SELECT bf.aluno_id, bf.trimestre, d.nome AS disc, bf.faltas FROM boletim_faltas bf
+                              JOIN disciplinas d ON d.id = bf.disciplina_id WHERE bf.ano = ? AND bf.aluno_id IN ({ph})""",
+                          [ano] + list(aluno_ids)):
+        disc = _boletim_normalizar_disciplina(r["disc"])
+        if disc not in COC_AULAS_SEMANA:
+            continue
+        s = saida.setdefault(r["aluno_id"], {"total": 0, "tri": {}, "disc": {}})
+        n = r["faltas"] or 0
+        s["total"] += n
+        s["tri"][r["trimestre"]] = s["tri"].get(r["trimestre"], 0) + n
+        s["disc"][disc] = s["disc"].get(disc, 0) + n
+    return saida
+
+
+def _coc_ata_dados(conn, turma_id, ano):
+    r = conn.execute("SELECT * FROM coc_ata_turma WHERE turma_id = ? AND ano = ?", (turma_id, ano)).fetchone()
+    return dict(r) if r else {}
+
+
+def _coc_data_br(iso):
+    if not iso:
+        return "___/___/____"
+    try:
+        y, m, d = str(iso)[:10].split("-")
+        return f"{d}/{m}/{y}"
+    except ValueError:
+        return str(iso)
+
+
+def _coc_sigla_saida(motivo):
+    m = (motivo or "").lower()
+    if "evas" in m:
+        return "EVA"
+    if "falec" in m:
+        return "FAL"
+    if "desist" in m:
+        return "DES"
+    if "transf" in m or "mudan" in m:
+        return "TRANSF"
+    return "SAÍDA"
+
+
+def _rf_calcular_turma(conn, ano, turma_id, incluir_saidas=False):
+    """Situação de cada aluno da turma no fim do ano, pelas regras da rede. Usado pelo Resultado
+    Final, pelas atas, pela frequência, pelo painel do Conselho e pela enturmação."""
+    base = conn.execute("""SELECT id, nome, numero, status, motivo_saida, COALESCE(educacao_especial,0) AS aee,
+                                  COALESCE(remanejado,0) AS rem FROM alunos WHERE turma_id = ? ORDER BY numero, nome""",
+                        (turma_id,)).fetchall()
+    base = [b for b in base if not b["rem"]]
+    sit_ec = _coc_situacoes_ecidade(conn, ano, [b["id"] for b in base])
+
+    def _saiu(b):
+        return (b["status"] or "ativo") != "ativo" or sit_ec.get(b["id"]) in COC_SIGLA_SAIDA_ECIDADE
+    base = [b for b in base if incluir_saidas or not _saiu(b)]
+    dados = {e["id"]: e for e in _boletim_dados_turma_multitrimestre(conn, ano, turma_id, somente_ativos=False)}
+    ids = [b["id"] for b in base]
+    ativos = [b for b in base if not _saiu(b)]
+    parts = _coc_particularidades(conn, ano, ids)
+    dias_ano = _coc_dias(conn, ano)
+    abonos = _coc_abonos(conn, ano, ids)
+    externas = set()
+    if ids:
+        for r in conn.execute(f"""SELECT bm.aluno_id, d.nome AS disc, bm.trimestre FROM boletim_medias bm JOIN disciplinas d ON d.id = bm.disciplina_id
+                                  WHERE bm.ano = ? AND COALESCE(bm.externa,0) = 1 AND bm.aluno_id IN ({",".join("?" * len(ids))})""", [ano] + ids):
+            externas.add((r["aluno_id"], _boletim_normalizar_disciplina(r["disc"]), r["trimestre"]))
+    oferecidas = [d for d in COC_ATA_ORDEM
+                  if any(v[0] is not None or v[1] for b in ativos for v in dados.get(b["id"], {"notas": {}})["notas"].get(d, {}).values())]
+    rfs = {}
+    for r in conn.execute("""SELECT rf.aluno_id, d.nome AS disc, rf.nota FROM boletim_recuperacao_final rf
+                             JOIN disciplinas d ON d.id = rf.disciplina_id WHERE rf.ano = ?""", (ano,)):
+        if r["nota"] is not None:
+            rfs[(r["aluno_id"], _boletim_normalizar_disciplina(r["disc"]))] = r["nota"]
+    aprov = {(r["aluno_id"], r["disciplina"]): r["etapa"] for r in conn.execute(
+        "SELECT aluno_id, disciplina, etapa FROM coc_aprovacao_disc WHERE ano = ?", (ano,))}
+    decisoes = {r["aluno_id"]: r for r in conn.execute("SELECT * FROM coc_decisao_aluno WHERE ano = ?", (ano,)).fetchall()}
+    aulas = _coc_aulas(_coc_dias(conn, ano))
+    limite = _coc_limite_faltas(aulas["total"])
+    faltas = _coc_faltas(conn, ano, ids)
+    ata = _coc_ata_dados(conn, turma_id, ano)
+    data3 = _coc_data_br(ata.get("data_coc3"))
+    dataf = _coc_data_br(ata.get("data_final"))
+
+    alunos = []
+    for b in base:
+        e = dados.get(b["id"], {"notas": {}})
+        dec = decisoes.get(b["id"])
+        decd = dict(dec) if dec else {}
+        num = b["numero"] if b["numero"] is not None else "__"
+        if _saiu(b):
+            sig = COC_SIGLA_SAIDA_ECIDADE.get(sit_ec.get(b["id"])) or _coc_sigla_saida(b["motivo_saida"])
+            alunos.append({"id": b["id"], "nome": b["nome"], "numero": b["numero"], "discs": [], "faltas": 0, "freq": None,
+                           "freq_ok": True, "resultado": "saida", "sigla_saida": sig, "res3": "", "final": sig,
+                           "motivos": [], "decisao": decd, "obs3": [], "obsf": [], "obs_curta": sig, "dependencias": [],
+                           "n_rf": 0, "fora_motivo": "", "teve_pf": False, "aee": bool(b["aee"])})
+            continue
+        pd = any(v[1] == "PD" for disc in e["notas"].values() for v in disc.values())
+        fora = bool(b["aee"]) or pd
+        obs3, obsf = [], []
+        part = parts.get(b["id"])
+        tri_base = part["tri"] if part else {1, 2, 3}
+        obsf.extend(_coc_texto_particularidade(num, part))
+        sig_ec = sit_ec.get(b["id"], "")
+        if sig_ec in ("RE", "CL", "INF"):
+            obsf.append(f"Aluno nº {num}: situação no e-cidade — {ECIDADE_SITUACOES[sig_ec]} ({sig_ec}).")
+        discs = []
+        for disc in oferecidas:
+            tri = e["notas"].get(disc, {})
+            tri_disc = sorted(tri_base - (part["exc"].get(disc, set()) if part else set()))
+            vals = {t: tri[t][0] for t in tri_disc if t in tri and tri[t][0] is not None}
+            t10 = {t: _rf_decimos(v) for t, v in vals.items()}
+            it = {"disc": disc, "tris": [tri.get(t, (None, None))[0] for t in (1, 2, 3)], "tri_usados": tri_disc,
+                  "faltam": [t for t in tri_disc if t not in vals],
+                  "externas": [t for t in (1, 2, 3) if (b["id"], disc, t) in externas],
+                  "soma": None, "ma": None, "ma10": None, "precisa": None, "rf": None, "mf": None, "sit": "incompleta",
+                  "etapa": aprov.get((b["id"], disc)), "nota_alterada": None, "ma_original": None, "novo_t3": None}
+            if it["faltam"] or not tri_disc:
+                if not tri_disc:
+                    it["faltam"] = [1, 2, 3]
+                discs.append(it)
+                continue
+            soma10 = sum(t10.values())
+            ma10 = soma10 // len(tri_disc)
+            if 3 in tri_disc:
+                it["novo_t3"] = 50 * len(tri_disc) - sum(v for t, v in t10.items() if t != 3)
+            it.update(soma=soma10 / 10, ma10=ma10, ma=ma10 / 10, ma_original=ma10 / 10)
+            if ma10 >= 50:
+                it.update(sit="aprovado", mf=ma10 / 10)
+            elif it["etapa"] == "3tri" and it["novo_t3"] is not None:
+                novo_t3 = it["novo_t3"]
+                it.update(sit="coc3", nota_alterada=novo_t3 / 10, ma=5.0, ma10=50, mf=5.0)
+                obs3.append(f"Aluno nº {num} aprovado pelo COC tendo a nota do 3º trimestre de {COC_NOME_COMPLETO[disc]} "
+                            f"alterada para {_d10(novo_t3)} ficando com Média Final 5,0 (cinco vírgula zero), "
+                            f"conforme Ata do COC datada de {data3}.")
+            else:
+                precisa10 = 100 - ma10
+                it["precisa"] = precisa10 / 10
+                rf = rfs.get((b["id"], disc))
+                if it["etapa"] == "final":
+                    it.update(sit="cocf", nota_alterada=precisa10 / 10, rf=precisa10 / 10, mf=5.0)
+                    obsf.append(f"Aluno nº {num} aprovado pelo Conselho de Classe Final tendo sua nota da Prova Final de "
+                                f"{COC_NOME_COMPLETO[disc]} alterada para {_d10(precisa10)} ficando com Média Final 5,0 "
+                                f"(cinco vírgula zero), conforme Ata do COC datada de {dataf}.")
+                elif rf is None:
+                    it["sit"] = "rf_pendente"
+                else:
+                    rf10 = _rf_decimos(rf)
+                    mf10 = (ma10 + rf10) // 2
+                    it.update(rf=rf10 / 10, mf=mf10 / 10, sit="aprovado_rf" if mf10 >= 50 else "reprovado_rf")
+            discs.append(it)
+
+        # frequência
+        fal = faltas.get(b["id"], {"total": 0, "tri": {}, "disc": {}})
+        aulas_al, limite_al = aulas["total"], limite
+        if tri_base != {1, 2, 3}:
+            # só os trimestres cursados na escola (matrícula em curso)
+            aulas_al = sum(dias_ano[t] for t in tri_base) * COC_AULAS_DIA
+            limite_al = _coc_limite_faltas(aulas_al)
+            fal = dict(fal, total=sum(n for t, n in fal["tri"].items() if t in tri_base))
+        freq = max(0.0, 100.0 * (aulas_al - fal["total"]) / aulas_al) if aulas_al else None
+        freq_baixa = fal["total"] > limite_al
+        freq_bruta_baixa = freq_baixa
+        # Abono por atestado médico: as faltas NÃO mudam; só se o aluno ficaria reprovado por falta
+        # a conta é refeita sem as faltas abonadas (09/12/2026).
+        ab = abonos.get(b["id"])
+        abono = 0
+        if ab:
+            abono = (sum(ab["tri"].get(t, 0) for t in tri_base) if (tri_base != {1, 2, 3} and ab["tri"]) else ab["faltas"])
+            abono = min(abono, fal["total"])
+        freq_abono, usou_abono = None, False
+        if freq_baixa and abono and aulas_al:
+            faltas_aj = fal["total"] - abono
+            freq_abono = max(0.0, 100.0 * (aulas_al - faltas_aj) / aulas_al)
+            if faltas_aj <= limite_al:
+                freq_baixa, usou_abono = False, True
+                obsf.append(f"Aluno nº {num}: frequência apurada de {_rf_fmt(freq, 1)}%; considerando {abono} falta(s) abonada(s) por "
+                            f"atestado(s) médico(s) apresentado(s) à Unidade Escolar ({ab['dias']} dia(s) letivo(s)), a frequência é de "
+                            f"{_rf_fmt(freq_abono, 1)}%, atingindo o mínimo de 75%. Os registros de faltas não foram alterados.")
+        fsit = decd.get("freq_situacao") or ""
+        freq_ok = (not freq_baixa) or bool(fsit)
+        if freq_baixa and fsit:
+            periodo = (f"{_coc_data_br(decd.get('periodo_ini'))} a {_coc_data_br(decd.get('periodo_fim'))}")
+            textos = {
+                "reclassificado": "Aluno(a) reclassificado(a) conforme o inciso I, Art. 171 do Regimento Único da Rede Municipal "
+                                  "de Ensino de Volta Redonda e Art. 17 da Deliberação CME/VR nº 48/2023, sendo sua frequência "
+                                  "anual reajustada para 75%.",
+                "dl1044": "Aluno(a) amparado(a) pelo Decreto-Lei nº 1.044/69 que prevê sobre o tratamento excepcional para "
+                          "estudantes com afecções de saúde, com frequência anual registrada em 75%, mediante apresentação de "
+                          f"atestado médico referente ao período de {periodo}.",
+                "lei6202": "Aluna amparada pela Lei nº 6.202/75 que garante regime especial à estudante em estado de gestação, "
+                           f"com frequência anual registrada em 75%, mediante apresentação de atestado médico no período de {periodo}.",
+                "lei14952": "Aluna amparada pela Lei nº 14.952/2024 que garante regime especial à estudante lactante, com "
+                            f"frequência anual registrada em 75%, mediante apresentação de atestado médico no período de {periodo}.",
+            }
+            obsf.append(f"Aluno nº {num}: " + textos[fsit])
+        if decd.get("nao_fez_pf"):
+            obsf.append(f"Aluno nº {num} não compareceu para realizar a prova Final.")
+        if fora and decd.get("curriculo_ee") in COC_TEXTO_EE:
+            obsf.append(f"Aluno nº {num}: " + COC_TEXTO_EE[decd["curriculo_ee"]])
+
+        # quem não fez a prova final fica reprovado naquela disciplina (o Conselho decide o resto)
+        if decd.get("nao_fez_pf"):
+            for it in discs:
+                if it["sit"] == "rf_pendente":
+                    it["sit"] = "reprovado_rf"
+
+        sits = [d["sit"] for d in discs]
+        teve_pf = any(s in ("rf_pendente", "aprovado_rf", "reprovado_rf", "cocf") for s in sits)
+        n_rep = sum(1 for s in sits if s == "reprovado_rf")
+        pelo_coc = any(s in ("coc3", "cocf") for s in sits) or (freq_baixa and bool(fsit))
+        manual = decd.get("resultado") or ""
+
+        # resultado do 3º trimestre (coluna da ata)
+        if fora:
+            res3 = "AP"  # AEE/parecer: sempre aprovados (14/12/2026)
+        elif any(s == "incompleta" for s in sits) or not discs:
+            res3 = ""
+        elif any(s in ("rf_pendente", "aprovado_rf", "reprovado_rf", "cocf") for s in sits):
+            res3 = "REC"
+        elif freq_baixa and not fsit:
+            res3 = "REP"
+        else:
+            res3 = "AP"
+
+        if manual == "AP":
+            res = "aprovado_conselho"
+        elif manual == "AP/D":
+            res = "aprovado_dep"
+        elif manual == "REP":
+            res = "retido"
+        elif fora:
+            res = "fora"
+        elif any(s == "incompleta" for s in sits) or not discs:
+            res = "incompleto"
+        elif "rf_pendente" in sits:
+            res = "recuperacao"
+        elif not freq_ok:
+            res = "conselho"
+        elif n_rep == 0:
+            res = "aprovado_conselho" if pelo_coc else ("aprovado_rf" if teve_pf else "aprovado")
+        elif n_rep <= 2:
+            res = "aprovado_dep"
+        else:
+            res = "conselho"
+        dependencias = [d["disc"] for d in discs if d["sit"] == "reprovado_rf"] if res == "aprovado_dep" else []
+        if dependencias:
+            obsf.append(f"Aluno nº {num} aprovado com Dependência em {', '.join(COC_NOME_COMPLETO[x] for x in dependencias)} "
+                        "(progressão parcial — conferir o limite de dois componentes, incluindo dependências de anos anteriores).")
+        if decd.get("observacao"):
+            obsf.append(f"Aluno nº {num}: {decd['observacao']}")
+        motivos = []
+        if n_rep:
+            motivos.append("abaixo de 5,0 após a Prova Final em " + ", ".join(d["disc"] for d in discs if d["sit"] == "reprovado_rf"))
+        if freq_baixa:
+            motivos.append(f"frequência {_rf_fmt(freq, 1)}% (mínimo 75%)"
+                           + (f"; mesmo com {abono} falta(s) abonada(s) por atestado: {_rf_fmt(freq_abono, 1)}%" if freq_abono is not None else "")
+                           + (f" — {COC_FREQ_SITUACOES[fsit].split(' (')[0]}" if fsit else ""))
+        curta = []
+        if any(s == "coc3" for s in sits):
+            curta.append("COC 3º tri")
+        if any(s == "cocf" for s in sits):
+            curta.append("COC Final")
+        if freq_baixa and fsit:
+            curta.append({"reclassificado": "Reclass.", "dl1044": "DL 1.044", "lei6202": "Lei 6.202", "lei14952": "Lei 14.952"}[fsit])
+        if decd.get("nao_fez_pf"):
+            curta.append("Não fez PF")
+        if dependencias:
+            curta.append("Dep.: " + ", ".join(COC_ATA_ABREV[x] for x in dependencias))
+        if fora:
+            curta.append("Relatório" if not decd.get("curriculo_ee") else COC_CURRICULOS_EE[decd["curriculo_ee"]].split(" (")[0])
+        if part and part["tri"] != {1, 2, 3}:
+            curta.append({frozenset({2, 3}): "Aval. a partir do 2º tri", frozenset({3}): "Aval. a partir do 3º tri"}.get(
+                frozenset(part["tri"]), "Aval. " + "/".join(f"{t}º" for t in sorted(part["tri"])) + " tri"))
+        if part and any(part["exc"].values()):
+            curta.append("Média sem tri.: " + ", ".join(COC_ATA_ABREV.get(d, d) for d, ts in part["exc"].items() if ts))
+        if sig_ec in ("RE", "CL", "INF"):
+            curta.append(sig_ec)
+        if usou_abono:
+            curta.append("Freq. c/ abono atestado")
+        if any(d["externas"] for d in discs):
+            curta.append("* nota externa")
+        alunos.append({
+            "id": b["id"], "nome": b["nome"], "numero": b["numero"], "discs": discs, "faltas": fal["total"],
+            "faltas_tri": fal["tri"], "faltas_disc": fal["disc"], "freq": freq, "freq_baixa": freq_baixa,
+            "freq_ok": freq_ok, "freq_situacao": fsit, "resultado": res, "res3": res3, "aulas": aulas_al, "limite": limite_al,
+            "abono": abono, "abono_info": ab, "freq_abono": freq_abono, "usou_abono": usou_abono, "freq_bruta_baixa": freq_bruta_baixa,
+            "particularidade": part, "sigla_ecidade": sig_ec,
+            "final": COC_SIGLA_FINAL.get(res, ""), "motivos": motivos, "decisao": decd, "obs3": obs3, "obsf": obsf,
+            "obs_curta": " · ".join(curta), "dependencias": dependencias, "n_rf": sum(1 for s in sits if s != "aprovado"),
+            "teve_pf": teve_pf, "fora_motivo": ("AEE" if b["aee"] else "Parecer descritivo") if fora else "",
+            "aee": bool(b["aee"]), "sugestao": None,
+        })
+    return {"alunos": alunos, "disciplinas": oferecidas, "aulas": aulas["total"], "aulas_info": aulas, "limite_faltas": limite,
+            "ata": ata}
+
+
+def _rf_pode_lancar(conn, prof, turma_id, disc_nome):
+    """Gestão lança tudo; professor só a Prova Final da turma/disciplina vinculada a ele."""
+    if prof.get("is_admin") or prof.get("is_gestor"):
+        return True
+    for r in conn.execute("""SELECT d.nome FROM boletim_professor_turma bpt JOIN disciplinas d ON d.id = bpt.disciplina_id
+                             WHERE bpt.professor_id = ? AND bpt.turma_id = ?""", (prof["id"], turma_id)):
+        if _boletim_normalizar_disciplina(r["nome"]) == disc_nome:
+            return True
+    return False
+
+
+def _rf_celula_html(d, link_rf=""):
+    if d["sit"] == "incompleta":
+        falta = " e ".join(f"{t}º" for t in d["faltam"])
+        return f'<td class="rf-c"><span class="rf-inc" title="Sem nota do {falta} trimestre">falta {falta}</span></td>'
+    if d["sit"] == "coc3":
+        return (f'<td class="rf-c"><div class="rf-ma">{_rf_fmt(d["ma"])}</div><div class="rf-sub rf-coc" title="Média original '
+                f'{_rf_fmt(d["ma_original"])}">COC 3º tri: 3º tri → {_rf_fmt(d["nota_alterada"])}</div></td>')
+    ma = f'<div class="rf-ma{" rf-baixo" if d["sit"] != "aprovado" else ""}">{_rf_fmt(d["ma"])}</div>'
+    if d["sit"] == "aprovado":
+        return f'<td class="rf-c">{ma}</td>'
+    if d["sit"] == "rf_pendente":
+        extra = f'<div class="rf-sub rf-pend">PF: precisa {_rf_fmt(d["precisa"])}</div>'
+    elif d["sit"] == "cocf":
+        extra = f'<div class="rf-sub rf-coc">COC Final: PF → {_rf_fmt(d["nota_alterada"])} · final 5,0</div>'
+    else:
+        cor = "rf-ok" if d["sit"] == "aprovado_rf" else "rf-ruim"
+        extra = (f'<div class="rf-sub {cor}">PF {_rf_fmt_nota(d["rf"])} → final {_rf_fmt(d["mf"])}</div>' if d["rf"] is not None
+                 else '<div class="rf-sub rf-ruim">não fez a PF</div>')
+    if link_rf:
+        extra = f'<a href="{link_rf}" style="text-decoration:none;">{extra}</a>'
+    return f'<td class="rf-c">{ma}{extra}</td>'
+
+
+def _rf_selo(res):
+    rot, cor, fundo = RF_RESULTADOS[res]
+    return f'<span class="rf-selo" style="color:{cor};background:{fundo};border-color:{cor}33;">{rot}</span>'
+
+
+def _coc_ano_padrao(conn):
+    row = conn.execute("SELECT ano FROM boletim_medias GROUP BY ano ORDER BY ano DESC LIMIT 1").fetchone()
+    return row["ano"] if row else date.today().year
+
+
+def _coc_cabecalho_oficial(anexo=""):
+    return f"""
+    <div class="of-cab"><img src="/static/imagens/brasao_vr.png" alt="Brasão">
+      <div class="of-cab-t"><div>Estado do Rio de Janeiro</div><div>Prefeitura de Volta Redonda</div>
+        <div class="of-sme">SECRETARIA MUNICIPAL DE EDUCAÇÃO</div><div>{COC_ESCOLA}</div></div>
+      {f'<div class="of-anexo">{anexo}</div>' if anexo else ''}
+    </div>"""
+
+
+_COC_CSS_OFICIAL = """
+    body { margin:0; background:#fff; font-family: Helvetica, Arial, sans-serif; color:#111; }
+    .of-cab { display:flex; gap:10px; align-items:center; border-bottom:1px solid #999; padding-bottom:6px; margin-bottom:8px; }
+    .of-cab img { width:48px; height:auto; } .of-cab-t { font-size:10px; line-height:1.35; }
+    .of-sme { font-weight:700; font-size:12px; } .of-anexo { margin-left:auto; font-size:13px; text-decoration:underline; }
+    .acoes { text-align:center; margin:8px 0 12px; }
+    .acoes button, .acoes a { font-size:13px; padding:7px 14px; margin:0 4px; cursor:pointer; }
+    @media print { .no-print { display:none !important; } }
+"""
+
+
+# ---------------- RESULTADO FINAL (tela por turma) ----------------
+@app.get("/boletim/resultado-final", response_class=HTMLResponse)
+def boletim_resultado_final(request: Request, ano: Optional[int] = None, turma_id: Optional[str] = None,
+                            imprimir: Optional[int] = None, msg: str = ""):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    sou_gestao = bool(prof.get("is_admin") or prof.get("is_gestor"))
+    turma_id = int(turma_id) if turma_id and str(turma_id).strip().isdigit() else None
+    conn = get_db()
+    if ano is None:
+        ano = _coc_ano_padrao(conn)
+    if imprimir and turma_id:
+        conn.close()
+        return RedirectResponse(f"/conselho/ata?ano={ano}&turma_id={turma_id}&imprimir=1", status_code=303)
+    turmas = conn.execute("SELECT id, nome FROM turmas WHERE ano_letivo = ? ORDER BY nome", (ano,)).fetchall()
+    if turma_id is None and turmas:
+        turma_id = turmas[0]["id"]
+    turma_nome = html.escape(str(next((t["nome"] for t in turmas if t["id"] == turma_id), "?")))
+    calc = _rf_calcular_turma(conn, ano, turma_id) if turma_id else {"alunos": [], "disciplinas": [], "aulas": 0,
+                                                                    "limite_faltas": 0}
+    conn.close()
+    alunos, discs = calc["alunos"], calc["disciplinas"]
+    contagem = {k: sum(1 for a in alunos if a["resultado"] == k) for k in RF_RESULTADOS}
+    regra = ("Média anual = (1º + 2º + 3º tri) ÷ 3, 1 casa decimal cortada (sem arredondar) — mínimo 5,0. Prova Final: precisa "
+             "tirar 10 − média anual (média final = (MA + PF) ÷ 2 ≥ 5,0). Frequência mínima 75% "
+             f"({calc['aulas']} aulas no ano → até {calc['limite_faltas']} faltas). Reprovado em até 2 componentes após a Prova Final → "
+             "Aprovado com Dependência. Reprovação só pelo Conselho de Classe Final.")
+    cards = ""
+    for k in RF_ORDEM_RESUMO:
+        rot, cor, fundo = RF_RESULTADOS[k]
+        if not contagem[k] and k in ("aprovado_conselho", "aprovado_dep", "retido", "fora", "incompleto"):
+            continue
+        cards += (f'<div class="rf-card" style="border-color:{cor}55;background:{fundo};"><div class="rf-card-n" style="color:{cor};">{contagem[k]}</div>'
+                  f'<div class="rf-card-t">{rot}</div></div>')
+    atalhos_rf = ""
+    for d_nome in discs:
+        n = sum(1 for a in alunos for d in a["discs"] if d["disc"] == d_nome and d["sit"] in ("rf_pendente", "aprovado_rf", "reprovado_rf", "cocf")
+                and a["resultado"] not in ("fora", "saida"))
+        if n:
+            lanc = sum(1 for a in alunos for d in a["discs"] if d["disc"] == d_nome and d["rf"] is not None and a["resultado"] not in ("fora", "saida"))
+            url = f"/boletim/resultado-final/recuperacao?ano={ano}&turma_id={turma_id}&disciplina={urllib.parse.quote(d_nome)}"
+            atalhos_rf += (f'<a class="btn" href="{url}" style="font-size:12px;">📝 {d_nome} <span style="color:var(--text-muted);">'
+                           f'({lanc}/{n} lançadas)</span></a>')
+    cab = "".join(f'<th class="rf-c" title="{d}">{COC_ATA_ABREV.get(d, d)}</th>' for d in discs)
+    linhas = ""
+    for a in alunos:
+        tds = ""
+        for d in a["discs"]:
+            if a["fora_motivo"]:
+                tds += f'<td class="rf-c rf-muted">{_rf_fmt(d["ma"]) if d["ma"] is not None else "—"}</td>'
+                continue
+            link = ""
+            if d["sit"] in ("rf_pendente", "aprovado_rf", "reprovado_rf"):
+                link = f"/boletim/resultado-final/recuperacao?ano={ano}&turma_id={turma_id}&disciplina={urllib.parse.quote(d['disc'])}"
+            tds += _rf_celula_html(d, link)
+        if a["freq"] is None:
+            freq_html = '<span class="rf-muted">—</span>'
+        else:
+            freq_html = (f'<div class="{"rf-baixo" if a["freq_baixa"] else ""}" style="font-weight:700;">{_rf_fmt(a["freq"], 1)}%</div>'
+                         f'<div class="rf-sub rf-muted">{a["faltas"]} faltas</div>')
+            if a["abono"]:
+                freq_html += (f'<div class="rf-sub" style="color:#0f766e;" title="Faltas abonadas por atestado médico registrado no sistema">'
+                              f'🩺 {a["abono"]} abonada(s)' + (f' → {_rf_fmt(a["freq_abono"], 1)}%' if a["freq_abono"] is not None else "") + '</div>')
+        res_html = _rf_selo(a["resultado"])
+        if a["fora_motivo"]:
+            res_html += f'<div class="rf-sub rf-muted">{a["fora_motivo"]} — aprovado(a), avaliação por relatório</div>'
+        if a["motivos"]:
+            res_html += f'<div class="rf-sub" style="color:var(--text-muted);">{html.escape("; ".join(a["motivos"]))}</div>'
+        if a["obs_curta"]:
+            res_html += f'<div class="rf-sub" style="color:#6d28d9;">{html.escape(a["obs_curta"])}</div>'
+        if a["resultado"] == "incompleto" and sou_gestao:
+            res_html += (f'<div class="rf-sub"><a href="/conselho/particularidades?ano={ano}&aluno_id={a["id"]}">📌 Chegou no meio do ano / '
+                         f'sem nota em algum trimestre? Registre a particularidade</a></div>')
+        acao = (f'<a class="btn" style="padding:2px 10px;font-size:12px;margin-top:4px;" href="/conselho/aluno/{a["id"]}?ano={ano}">⚖️ Conselho</a>'
+                if sou_gestao else "")
+        linhas += (f'<tr><td class="rf-c rf-muted">{a["numero"] if a["numero"] is not None else ""}</td>'
+                   f'<td><strong>{html.escape(a["nome"])}</strong></td>{tds}<td class="rf-c">{freq_html}</td>'
+                   f'<td>{res_html}<div>{acao}</div></td></tr>')
+    if not linhas:
+        linhas = f'<tr><td colspan="{len(discs) + 4}" style="padding:14px;color:var(--text-muted);">Nenhum estudante ativo nesta turma.</td></tr>'
+    turma_opts = "".join(f'<option value="{t["id"]}"{" selected" if t["id"] == turma_id else ""}>Turma {html.escape(str(t["nome"]))}</option>'
+                         for t in turmas)
+    msgs = {"rf": "Notas da Prova Final salvas.", "conselho": "Decisão do Conselho registrada."}
+    aviso_msg = (f'<div style="background:var(--green-bg);color:var(--green);border:1px solid var(--green);padding:10px 14px;'
+                 f'border-radius:6px;margin-bottom:12px;font-size:13px;">{msgs[msg]}</div>') if msg in msgs else ""
+    content = f"""
+    <style>
+      .rf-cards {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(140px,1fr)); gap:8px; margin-bottom:14px; }}
+      .rf-card {{ border:1px solid; border-radius:10px; padding:8px 12px; }}
+      .rf-card-n {{ font-size:24px; font-weight:800; line-height:1.1; }} .rf-card-t {{ font-size:12px; font-weight:600; }}
+      .rf-tab {{ width:100%; border-collapse:collapse; font-size:13px; }}
+      .rf-tab th {{ background:var(--bg-subtle); padding:7px 6px; font-size:12px; text-align:left; position:sticky; top:0; z-index:1; }}
+      .rf-tab td {{ padding:6px; border-top:1px solid var(--border); vertical-align:top; }}
+      .rf-c {{ text-align:center !important; min-width:58px; }}
+      .rf-ma {{ font-weight:700; }} .rf-baixo {{ color:var(--red); }}
+      .rf-sub {{ font-size:10.5px; line-height:1.3; margin-top:2px; }}
+      .rf-pend {{ color:#b45309; font-weight:600; }} .rf-ok {{ color:#15803d; font-weight:600; }} .rf-ruim {{ color:var(--red); font-weight:600; }}
+      .rf-coc {{ color:#6d28d9; font-weight:600; }}
+      .rf-inc {{ font-size:11px; color:#475569; background:#f1f5f9; border-radius:8px; padding:1px 6px; white-space:nowrap; }}
+      .rf-muted {{ color:var(--text-muted); }}
+      .rf-selo {{ display:inline-block; padding:2px 9px; border-radius:12px; font-size:12px; font-weight:700; border:1px solid; white-space:nowrap; }}
+    </style>
+    <div class="page-header"><h1>🎓 Resultado Final — Turma {turma_nome} ({ano})</h1>
+      <p class="subtitle">{html.escape(regra)}</p></div>
+    {aviso_msg}
+    <form method="get" action="/boletim/resultado-final" style="background:var(--bg-subtle);padding:12px 16px;border-radius:8px;margin-bottom:14px;
+          display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;">
+      <input type="hidden" name="ano" value="{ano}">
+      <label style="margin:0;flex:1 1 180px;">Turma<select name="turma_id" onchange="this.form.submit()">{turma_opts}</select></label>
+      {f'<a class="btn btn-primary" href="/conselho/ata?ano={ano}&turma_id={turma_id or ""}">📜 Ata do Conselho (Anexo II)</a>' if sou_gestao else ''}
+      <a class="btn" href="/conselho/frequencia?ano={ano}&turma_id={turma_id or ''}">🗓️ Frequência</a>
+      <a class="btn" href="/boletim/soma-trimestres?ano={ano}&turma_id={turma_id or ''}">➕ Soma dos trimestres</a>
+    </form>
+    <div class="rf-cards">{cards}</div>
+    {f'<div class="card" style="padding:10px 14px;margin-bottom:14px;"><div style="font-weight:700;font-size:13px;margin-bottom:6px;">📝 Lançar notas da Prova Final (Recuperação Final)</div><div style="display:flex;flex-wrap:wrap;gap:6px;">{atalhos_rf}</div></div>' if atalhos_rf else ''}
+    <div class="card" style="padding:0;overflow-x:auto;">
+      <table class="rf-tab"><thead><tr><th class="rf-c">Nº</th><th>Estudante</th>{cab}<th class="rf-c">Frequência</th><th>Resultado</th></tr></thead>
+      <tbody>{linhas}</tbody></table>
+    </div>
+    <div class="tip" style="font-size:12px;margin-top:12px;">
+      Cada número é a <strong>média anual</strong> (1 casa decimal cortada). Em vermelho: abaixo de 5,0 → <strong>Prova Final</strong>, com a nota
+      mínima que precisa tirar. Depois da Prova Final: até 2 componentes abaixo de 5,0 → <strong>Aprovado com Dependência</strong>; mais de 2, ou
+      frequência abaixo de 75% → <strong>Decisão do Conselho</strong>. Em <strong>⚖️ Conselho</strong> (gestão) dá para aprovar alterando a nota
+      (COC do 3º trimestre ou COC Final), reclassificar/registrar amparo legal na frequência, definir o resultado e as observações que vão para a ata.
+    </div>"""
+    return HTMLResponse(render_page("Resultado Final", content, active="boletim-resultado-final"))
+
+
+@app.get("/boletim/resultado-final/recuperacao", response_class=HTMLResponse)
+def boletim_rf_form(request: Request, turma_id: int, disciplina: str, ano: Optional[int] = None):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    disc = _boletim_normalizar_disciplina(disciplina)
+    if disc not in COC_ATA_ORDEM:
+        return RedirectResponse("/boletim/resultado-final", status_code=303)
+    conn = get_db()
+    turma = conn.execute("SELECT * FROM turmas WHERE id = ?", (turma_id,)).fetchone()
+    if not turma:
+        conn.close()
+        return RedirectResponse("/boletim/resultado-final", status_code=303)
+    ano = ano or turma["ano_letivo"]
+    pode = _rf_pode_lancar(conn, prof, turma_id, disc)
+    calc = _rf_calcular_turma(conn, ano, turma_id)
+    rfs_brutas = {r["aluno_id"]: r["nota"] for r in conn.execute(
+        """SELECT rf.aluno_id, rf.nota FROM boletim_recuperacao_final rf JOIN disciplinas d ON d.id = rf.disciplina_id
+           WHERE rf.ano = ? AND d.nome = ?""", (ano, disc))}
+    conn.close()
+    linhas = ""
+    n = 0
+    for a in calc["alunos"]:
+        if a["resultado"] in ("fora", "saida"):
+            continue
+        d = next((x for x in a["discs"] if x["disc"] == disc), None)
+        if not d or d["sit"] not in ("rf_pendente", "aprovado_rf", "reprovado_rf", "cocf"):
+            continue
+        n += 1
+        tris = "".join(f'<td class="c">{_rf_fmt_nota(v)}</td>' for v in d["tris"])
+        bruta = rfs_brutas.get(a["id"])
+        valor = "" if bruta is None else _rf_fmt(bruta)
+        campo = (f'<input type="text" name="rf_{a["id"]}" value="{valor}" inputmode="decimal" maxlength="4" '
+                 f'pattern="(10([,.]0)?|[0-9]([,.][0-9])?)" title="Nota de 0 a 10 com uma casa decimal (ex.: 5,8)" placeholder="0 a 10" '
+                 f'data-ma10="{d["ma10"]}" oninput="rfPrev(this)" style="width:90px;margin:0;"{"" if pode else " disabled"}>')
+        extra = ' <div style="font-size:11px;color:#6d28d9;">aprovado pelo COC Final</div>' if d["sit"] == "cocf" else ""
+        linhas += (f'<tr><td class="c" style="color:var(--text-muted);">{a["numero"] if a["numero"] is not None else ""}</td>'
+                   f'<td><strong>{html.escape(a["nome"])}</strong>{extra}</td>{tris}'
+                   f'<td class="c" style="color:var(--red);font-weight:700;">{_rf_fmt(d["ma"])}</td>'
+                   f'<td class="c" style="font-weight:700;color:#b45309;">{_rf_fmt(d["precisa"])}</td>'
+                   f'<td class="c">{campo}</td><td class="rf-prev"></td></tr>')
+    if not linhas:
+        linhas = '<tr><td colspan="9" style="padding:14px;color:var(--text-muted);">Nenhum aluno desta turma está em Prova Final nesta disciplina.</td></tr>'
+    aviso = "" if pode else ('<div style="background:#fef2f2;color:#b91c1c;border:1px solid #fca5a5;padding:10px 14px;border-radius:6px;'
+                             'margin-bottom:12px;font-size:13px;">Só a gestão ou o professor desta disciplina na turma pode lançar estas notas.</div>')
+    content = f"""
+    <style>
+      .rfl {{ width:100%; border-collapse:collapse; font-size:13px; }}
+      .rfl th {{ background:var(--bg-subtle); padding:7px 8px; text-align:left; font-size:12px; }}
+      .rfl td {{ padding:6px 8px; border-top:1px solid var(--border); }} .rfl .c {{ text-align:center; }}
+    </style>
+    <div class="page-header"><h1>📝 Prova Final — {html.escape(disc)} · Turma {html.escape(str(turma["nome"]))} ({ano})</h1>
+      <p class="subtitle">Prova valendo 10,0. Aprovado na disciplina se (média anual + Prova Final) ÷ 2 chegar a 5,0, sem arredondar —
+      a coluna “Precisa tirar” mostra a nota mínima (10 − média anual). Notas com 1 casa decimal. Deixe em branco quem ainda não fez.</p></div>
+    {aviso}
+    <form method="post" action="/boletim/resultado-final/recuperacao">
+      <input type="hidden" name="turma_id" value="{turma_id}"><input type="hidden" name="ano" value="{ano}">
+      <input type="hidden" name="disciplina" value="{html.escape(disc)}">
+      <div class="card" style="padding:0;overflow-x:auto;">
+        <table class="rfl"><thead><tr><th class="c">Nº</th><th>Estudante</th><th class="c">1º Tri</th><th class="c">2º Tri</th><th class="c">3º Tri</th>
+          <th class="c">Média anual</th><th class="c">Precisa tirar</th><th class="c">Nota da Prova Final</th><th>Resultado na disciplina</th></tr></thead>
+        <tbody>{linhas}</tbody></table>
+      </div>
+      <div class="page-actions" style="margin-top:14px;">
+        {'<button type="submit" class="btn btn-primary">💾 Salvar notas da Prova Final</button>' if pode and n else ''}
+        <a href="/boletim/resultado-final?ano={ano}&turma_id={turma_id}" class="btn">← Voltar ao Resultado Final</a>
+      </div>
+    </form>
+    <script>
+    function rfPrev(inp) {{
+        var cel = inp.closest('tr').querySelector('.rf-prev');
+        var v = inp.value.replace(',', '.');
+        if (v === '' || isNaN(parseFloat(v))) {{ cel.innerHTML = '<span style="color:var(--text-muted);font-size:12px;">aguardando a nota</span>'; return; }}
+        var rf10 = Math.floor(parseFloat(v) * 10 + 1e-6), ma10 = parseInt(inp.dataset.ma10, 10);
+        var mf10 = Math.floor((ma10 + rf10) / 2), ok = mf10 >= 50;
+        var mfT = (mf10 / 10).toFixed(1).replace('.', ',');
+        cel.innerHTML = ok ? '<span style="color:#15803d;font-weight:700;">✅ Aprovado — média final ' + mfT + '</span>'
+                           : '<span style="color:var(--red);font-weight:700;">Abaixo de 5,0 (média final ' + mfT + ')</span>';
+    }}
+    document.querySelectorAll('input[data-ma10]').forEach(rfPrev);
+    </script>"""
+    return HTMLResponse(render_page("Prova Final", content, active="boletim-resultado-final"))
+
+
+@app.post("/boletim/resultado-final/recuperacao")
+async def boletim_rf_salvar(request: Request):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    form = await request.form()
+    turma_id = int(form.get("turma_id") or 0)
+    ano = int(form.get("ano") or 0)
+    disc = _boletim_normalizar_disciplina(str(form.get("disciplina") or ""))
+    conn = get_db()
+    if disc not in COC_ATA_ORDEM or not _rf_pode_lancar(conn, prof, turma_id, disc):
+        conn.close()
+        return RedirectResponse(f"/boletim/resultado-final?ano={ano}&turma_id={turma_id}", status_code=303)
+    did = _rf_disc_id(conn, disc)
+    ids_turma = {r["id"] for r in conn.execute("SELECT id FROM alunos WHERE turma_id = ?", (turma_id,))}
+    for chave, valor in form.items():
+        if not chave.startswith("rf_") or not chave[3:].isdigit():
+            continue
+        aid = int(chave[3:])
+        if aid not in ids_turma:
+            continue
+        txt = str(valor or "").strip().replace(",", ".")
+        if txt == "":
+            conn.execute("DELETE FROM boletim_recuperacao_final WHERE aluno_id = ? AND disciplina_id = ? AND ano = ?", (aid, did, ano))
+            continue
+        try:
+            nota = float(txt)
+        except ValueError:
+            continue
+        nota = min(max(_rf_decimos(nota) / 10, 0.0), 10.0)
+        conn.execute("""INSERT INTO boletim_recuperacao_final (aluno_id, disciplina_id, ano, nota, lancado_por, lancado_em)
+                        VALUES (?,?,?,?,?,CURRENT_TIMESTAMP)
+                        ON CONFLICT(aluno_id, disciplina_id, ano) DO UPDATE SET nota = excluded.nota,
+                            lancado_por = excluded.lancado_por, lancado_em = CURRENT_TIMESTAMP""",
+                     (aid, did, ano, nota, prof["id"]))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(f"/boletim/resultado-final?ano={ano}&turma_id={turma_id}&msg=rf", status_code=303)
+
+
+# ---------------- DECISÃO DO CONSELHO POR ALUNO ----------------
+def _coc_eh_gestao(prof):
+    return bool(prof and (prof.get("is_admin") or prof.get("is_gestor")))
+
+
+@app.get("/conselho/aluno/{aluno_id}", response_class=HTMLResponse)
+def coc_aluno(request: Request, aluno_id: int, ano: Optional[int] = None, msg: str = ""):
+    prof = get_current_professor(request)
+    if not _coc_eh_gestao(prof):
+        return RedirectResponse("/boletim/resultado-final", status_code=303)
+    conn = get_db()
+    aluno = conn.execute("SELECT a.*, t.nome AS turma_nome, t.ano_letivo FROM alunos a JOIN turmas t ON t.id = a.turma_id WHERE a.id = ?",
+                         (aluno_id,)).fetchone()
+    if not aluno:
+        conn.close()
+        return RedirectResponse("/boletim/resultado-final", status_code=303)
+    ano = ano or aluno["ano_letivo"]
+    calc = _rf_calcular_turma(conn, ano, aluno["turma_id"])
+    conn.close()
+    a = next((x for x in calc["alunos"] if x["id"] == aluno_id), None)
+    if not a:
+        return RedirectResponse(f"/boletim/resultado-final?ano={ano}&turma_id={aluno['turma_id']}", status_code=303)
+    dec = a["decisao"]
+    linhas = ""
+    for d in a["discs"]:
+        tris = "".join(
+            (f'<td class="c" style="color:#94a3b8;text-decoration:line-through;" title="Não entra na média (particularidade do aluno)">{_rf_fmt_nota(v)}</td>'
+             if t not in d["tri_usados"] else
+             f'<td class="c">{_rf_fmt_nota(v)}{"<sup>*</sup>" if t in d["externas"] else ""}</td>')
+            for t, v in zip((1, 2, 3), d["tris"]))
+        if d["sit"] == "incompleta":
+            sit = ('<span class="rf-inc">falta nota do ' + " e ".join(f"{t}º" for t in d["faltam"]) + ' tri</span> '
+                   f'<a href="/conselho/particularidades?ano={ano}&aluno_id={aluno_id}" style="font-size:11px;">📌 registrar particularidade</a>')
+        elif d["sit"] == "aprovado":
+            sit = '<span style="color:#15803d;font-weight:600;">aprovado</span>'
+        else:
+            sit = {"coc3": '<span class="rf-coc">aprovado pelo COC do 3º tri</span>',
+                   "cocf": '<span class="rf-coc">aprovado pelo COC Final</span>',
+                   "rf_pendente": f'<span class="rf-pend">Prova Final (precisa {_rf_fmt(d["precisa"])})</span>',
+                   "aprovado_rf": f'<span style="color:#15803d;font-weight:600;">aprovado na PF ({_rf_fmt(d["rf"])} → {_rf_fmt(d["mf"])})</span>',
+                   "reprovado_rf": (f'<span class="rf-ruim">abaixo de 5,0 após a PF ({_rf_fmt(d["rf"])} → {_rf_fmt(d["mf"])})</span>'
+                                    if d["rf"] is not None else '<span class="rf-ruim">não fez a PF</span>')}[d["sit"]]
+        opc = ""
+        if d["ma_original"] is not None and d["ma_original"] < 5.0 and not d["faltam"]:
+            novo_t3 = d["novo_t3"] if d["novo_t3"] is not None else 0
+            precisa10 = 100 - int(round(d["ma_original"] * 10))
+            atual = d["etapa"] or ""
+            opc = f"""<select name="aprov_{html.escape(d['disc'])}" style="margin:0;font-size:12px;max-width:330px;">
+                <option value="">— não aprovar pelo COC —</option>
+                {f'<option value="3tri"{" selected" if atual == "3tri" else ""}>COC 3º tri: 3º trimestre alterado para {_d10(novo_t3)}{" (acima de 10!)" if novo_t3 > 100 else ""} → média 5,0</option>' if d["novo_t3"] is not None else ""}
+                <option value="final"{" selected" if atual == "final" else ""}>COC Final: Prova Final alterada para {_d10(precisa10)} → média final 5,0</option>
+            </select>"""
+        linhas += (f'<tr><td><strong>{COC_NOME_COMPLETO[d["disc"]]}</strong></td>{tris}'
+                   f'<td class="c"><strong>{_rf_fmt(d["ma_original"]) if d["ma_original"] is not None else "—"}</strong></td>'
+                   f'<td class="c">{_rf_fmt(d["rf"]) if d["rf"] is not None else "—"}</td>'
+                   f'<td class="c">{_rf_fmt(d["mf"]) if d["mf"] is not None else "—"}</td><td>{sit}</td><td>{opc}</td></tr>')
+    fs_opts = "".join(f'<option value="{k}"{" selected" if (dec.get("freq_situacao") or "") == k else ""}>{html.escape(v)}</option>'
+                      for k, v in COC_FREQ_SITUACOES.items())
+    ee_opts = "".join(f'<option value="{k}"{" selected" if (dec.get("curriculo_ee") or "") == k else ""}>{html.escape(v)}</option>'
+                      for k, v in COC_CURRICULOS_EE.items())
+    res_opts = "".join(f'<option value="{k}"{" selected" if (dec.get("resultado") or "") == k else ""}>{v}</option>'
+                       for k, v in (("", "Automático (pelas regras)"), ("AP", "AP — Aprovado pelo Conselho"),
+                                    ("AP/D", "AP/D — Aprovado com Dependência"), ("REP", "REP — Reprovado")))
+    obs_todas = a["obs3"] + a["obsf"]
+    prev_obs = "".join(f"<li>{html.escape(o)}</li>" for o in obs_todas) or '<li class="rf-muted">Nenhuma observação gerada.</li>'
+    freq_txt = (f'{_rf_fmt(a["freq"], 1)}% — {a["faltas"]} falta(s) de {a["aulas"]} aulas (limite {a["limite"]})'
+                + (f' · 🩺 {a["abono"]} falta(s) abonada(s) por {a["abono_info"]["atestados"]} atestado(s)' if a["abono"] else "")
+                + (f' → com abono: {_rf_fmt(a["freq_abono"], 1)}%' if a["freq_abono"] is not None else "")
+                if a["freq"] is not None else "—")
+    content = f"""
+    <style>
+      .ca-tab {{ width:100%; border-collapse:collapse; font-size:13px; }}
+      .ca-tab th {{ background:var(--bg-subtle); padding:6px 8px; text-align:left; font-size:12px; }}
+      .ca-tab td {{ padding:6px 8px; border-top:1px solid var(--border); vertical-align:middle; }} .ca-tab .c {{ text-align:center; }}
+      .rf-pend {{ color:#b45309; font-weight:600; }} .rf-ruim {{ color:var(--red); font-weight:600; }} .rf-coc {{ color:#6d28d9; font-weight:600; }}
+      .rf-inc {{ font-size:11px; color:#475569; background:#f1f5f9; border-radius:8px; padding:1px 6px; }} .rf-muted {{ color:var(--text-muted); }}
+      .rf-selo {{ display:inline-block; padding:2px 9px; border-radius:12px; font-size:12px; font-weight:700; border:1px solid; }}
+      .ca-grid {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:12px; }}
+    </style>
+    <div class="page-header"><h1>⚖️ Conselho de Classe — {html.escape(a["nome"])}</h1>
+      <p class="subtitle">Turma {html.escape(str(aluno["turma_nome"]))} · nº {a["numero"] if a["numero"] is not None else "—"} · {ano} ·
+      situação atual: {_rf_selo(a["resultado"])}</p></div>
+    {'<div style="background:var(--green-bg);color:var(--green);border:1px solid var(--green);padding:10px 14px;border-radius:6px;margin-bottom:12px;font-size:13px;">Decisão salva.</div>' if msg == "ok" else ''}
+    <form method="post" action="/conselho/aluno/{aluno_id}">
+      <input type="hidden" name="ano" value="{ano}">
+      <div class="card" style="padding:0;overflow-x:auto;margin-bottom:14px;">
+        <table class="ca-tab"><thead><tr><th>Componente</th><th class="c">1º</th><th class="c">2º</th><th class="c">3º</th><th class="c">Média anual</th>
+          <th class="c">PF</th><th class="c">Média final</th><th>Situação</th><th>Aprovar pelo Conselho (altera a nota)</th></tr></thead>
+        <tbody>{linhas}</tbody></table>
+      </div>
+      <div class="ca-grid">
+        <div class="card" style="padding:12px 14px;">
+          <div style="font-weight:700;margin-bottom:6px;">🗓️ Frequência</div>
+          <div style="font-size:13px;margin-bottom:8px;{'color:var(--red);font-weight:700;' if a['freq_baixa'] else ''}">{freq_txt}</div>
+          <label style="margin:0 0 6px;">Situação (só vale se a frequência estiver abaixo de 75%)<select name="freq_situacao">{fs_opts}</select></label>
+          <div style="display:flex;gap:8px;">
+            <label style="margin:0;flex:1;">Atestado de<input type="date" name="periodo_ini" value="{dec.get('periodo_ini') or ''}"></label>
+            <label style="margin:0;flex:1;">até<input type="date" name="periodo_fim" value="{dec.get('periodo_fim') or ''}"></label>
+          </div>
+          <div style="font-size:11px;color:var(--text-muted);margin-top:4px;">O período só é usado nos amparos legais (DL 1.044, Lei 6.202, Lei 14.952).
+            Na reclassificação sai o Relatório de Reclassificação (Anexo III). As faltas do diário não são alteradas.</div>
+        </div>
+        <div class="card" style="padding:12px 14px;">
+          <div style="font-weight:700;margin-bottom:6px;">🎓 Resultado</div>
+          <label style="margin:0 0 6px;">Resultado final<select name="resultado">{res_opts}</select></label>
+          <label style="margin:0 0 6px;display:flex;gap:6px;align-items:center;"><input type="checkbox" name="nao_fez_pf"{" checked" if dec.get("nao_fez_pf") else ""}>
+            Não compareceu à Prova Final</label>
+          <label style="margin:0 0 6px;">Educação Especial — currículo<select name="curriculo_ee">{ee_opts}</select></label>
+          <label style="margin:0;">Observação para a ata (opcional)<textarea name="observacao" rows="2" maxlength="500">{html.escape(dec.get("observacao") or "")}</textarea></label>
+        </div>
+      </div>
+      <div class="card" style="padding:12px 14px;margin-top:12px;">
+        <div style="font-weight:700;margin-bottom:6px;">📝 Observações que vão para a ata (como está salvo agora)</div>
+        <ul style="margin:0;padding-left:18px;font-size:13px;">{prev_obs}</ul>
+      </div>
+      <div class="page-actions" style="margin-top:14px;">
+        <button type="submit" class="btn btn-primary">💾 Salvar decisão do Conselho</button>
+        <a class="btn" href="/boletim/resultado-final?ano={ano}&turma_id={aluno['turma_id']}">← Voltar ao Resultado Final</a>
+        {f'<a class="btn" target="_blank" href="/conselho/reclassificacao?ano={ano}&aluno_id={aluno_id}">📄 Relatório de Reclassificação (Anexo III)</a>' if a["freq_situacao"] == "reclassificado" else ''}
+      </div>
+    </form>"""
+    return HTMLResponse(render_page("Conselho — aluno", content, active="boletim-resultado-final"))
+
+
+@app.post("/conselho/aluno/{aluno_id}")
+async def coc_aluno_salvar(request: Request, aluno_id: int):
+    prof = get_current_professor(request)
+    if not _coc_eh_gestao(prof):
+        return RedirectResponse("/boletim/resultado-final", status_code=303)
+    form = await request.form()
+    ano = int(form.get("ano") or 0)
+    conn = get_db()
+    for disc in COC_ATA_ORDEM:
+        v = form.get(f"aprov_{disc}")
+        if v is None:
+            continue
+        if v in ("3tri", "final"):
+            conn.execute("""INSERT INTO coc_aprovacao_disc (aluno_id, ano, disciplina, etapa, criado_por, criado_em)
+                            VALUES (?,?,?,?,?,CURRENT_TIMESTAMP)
+                            ON CONFLICT(aluno_id, ano, disciplina) DO UPDATE SET etapa = excluded.etapa,
+                                criado_por = excluded.criado_por, criado_em = CURRENT_TIMESTAMP""", (aluno_id, ano, disc, v, prof["id"]))
+        else:
+            conn.execute("DELETE FROM coc_aprovacao_disc WHERE aluno_id = ? AND ano = ? AND disciplina = ?", (aluno_id, ano, disc))
+    fs = str(form.get("freq_situacao") or "")
+    fs = fs if fs in COC_FREQ_SITUACOES else ""
+    res = str(form.get("resultado") or "")
+    res = res if res in ("AP", "AP/D", "REP") else ""
+    ee = str(form.get("curriculo_ee") or "")
+    ee = ee if ee in COC_CURRICULOS_EE else ""
+    vals = (res, fs, str(form.get("periodo_ini") or "")[:10] or None, str(form.get("periodo_fim") or "")[:10] or None,
+            1 if form.get("nao_fez_pf") else 0, ee, " ".join(str(form.get("observacao") or "").split())[:500] or None)
+    if any(vals[:2]) or any(vals[2:4]) or vals[4] or vals[5] or vals[6]:
+        conn.execute("""INSERT INTO coc_decisao_aluno (aluno_id, ano, resultado, freq_situacao, periodo_ini, periodo_fim, nao_fez_pf,
+                            curriculo_ee, observacao, decidido_por, decidido_em) VALUES (?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+                        ON CONFLICT(aluno_id, ano) DO UPDATE SET resultado = excluded.resultado, freq_situacao = excluded.freq_situacao,
+                            periodo_ini = excluded.periodo_ini, periodo_fim = excluded.periodo_fim, nao_fez_pf = excluded.nao_fez_pf,
+                            curriculo_ee = excluded.curriculo_ee, observacao = excluded.observacao,
+                            decidido_por = excluded.decidido_por, decidido_em = CURRENT_TIMESTAMP""",
+                     (aluno_id, ano) + vals + (prof["id"],))
+    else:
+        conn.execute("DELETE FROM coc_decisao_aluno WHERE aluno_id = ? AND ano = ?", (aluno_id, ano))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(f"/conselho/aluno/{aluno_id}?ano={ano}&msg=ok", status_code=303)
+
+
+# ---------------- FREQUÊNCIA / REPROVADOS POR FALTA ----------------
+@app.get("/conselho/frequencia", response_class=HTMLResponse)
+def coc_frequencia(request: Request, ano: Optional[int] = None, turma_id: Optional[str] = None, mostrar: str = "abaixo",
+                   msg: str = ""):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    sou_gestao = _coc_eh_gestao(prof)
+    turma_id = int(turma_id) if turma_id and str(turma_id).strip().isdigit() else None
+    conn = get_db()
+    if ano is None:
+        ano = _coc_ano_padrao(conn)
+    turmas = conn.execute("SELECT id, nome FROM turmas WHERE ano_letivo = ? ORDER BY nome", (ano,)).fetchall()
+    dias = _coc_dias(conn, ano)
+    per = _coc_periodos(conn, ano)
+    aulas = _coc_aulas(dias)
+    limite = _coc_limite_faltas(aulas["total"])
+    lista = []
+    for t in turmas:
+        if turma_id and t["id"] != turma_id:
+            continue
+        for a in _rf_calcular_turma(conn, ano, t["id"])["alunos"]:
+            if a["resultado"] == "saida" or a["freq"] is None:
+                continue
+            a["turma_nome"] = str(t["nome"])
+            lista.append(a)
+    conn.close()
+    limite80 = (aulas["total"] * 20) // 100
+    if mostrar == "atencao":
+        lista = [a for a in lista if a["faltas"] > limite80]
+    elif mostrar != "todos":
+        lista = [a for a in lista if a["freq_bruta_baixa"]]
+    lista.sort(key=lambda a: (-a["faltas"], a["nome"]))
+    ordem_disc = ["Português", "Matemática", "Ciências", "História", "Geografia", "Inglês", "Arte", "Ed. Física"]
+    linhas = ""
+    for a in lista:
+        tri = "".join(f'<td class="c">{a["faltas_tri"].get(t, 0)}</td>' for t in (1, 2, 3))
+        pior = ""
+        piores = sorted(((d, a["faltas_disc"].get(d, 0) / aulas["por_disc"][d] * 100) for d in ordem_disc if aulas["por_disc"].get(d)),
+                        key=lambda x: -x[1])[:2]
+        pior = " · ".join(f"{COC_ATA_ABREV[d]} {_rf_fmt(p, 1)}%" for d, p in piores if p > 0)
+        sit = COC_FREQ_SITUACOES.get(a["freq_situacao"], "").split(" (")[0] if a["freq_situacao"] else ""
+        if a["freq_baixa"]:
+            situacao = (f'<span style="color:#15803d;font-weight:600;">{html.escape(sit)}</span>' if sit else
+                        ('<span style="color:#b91c1c;font-weight:700;">Reprovado' + (' (decidido)' if a["resultado"] == "retido" else ' por falta — aguarda Conselho') + '</span>'))
+        elif a["usou_abono"]:
+            situacao = f'<span style="color:#0f766e;font-weight:700;">OK com abono de atestado ({_rf_fmt(a["freq_abono"], 1)}%)</span>'
+        else:
+            situacao = '<span class="rf-muted">frequência OK</span>' if a["faltas"] <= limite80 else '<span style="color:#b45309;font-weight:600;">atenção (75% a 80%)</span>'
+        acao = f'<a class="btn" style="padding:2px 10px;font-size:12px;" href="/conselho/aluno/{a["id"]}?ano={ano}">⚖️ Conselho</a>' if sou_gestao else ""
+        linhas += (f'<tr><td>{html.escape(a["turma_nome"])}</td><td class="c">{a["numero"] if a["numero"] is not None else ""}</td>'
+                   f'<td><strong>{html.escape(a["nome"])}</strong></td>{tri}<td class="c"><strong>{a["faltas"]}</strong></td>'
+                   f'<td class="c" style="font-weight:700;{"color:var(--red);" if a["freq_baixa"] else ""}">{_rf_fmt(a["freq"], 1)}%</td>'
+                   f'<td class="c">{max(0, a["faltas"] - a["limite"]) or "—"}</td>'
+                   f'<td class="c" style="color:#0f766e;">{a["abono"] or "—"}</td><td style="font-size:11.5px;">{pior}</td>'
+                   f'<td>{situacao}</td><td class="no-print">{acao}</td></tr>')
+    if not linhas:
+        linhas = '<tr><td colspan="12" style="padding:14px;color:var(--text-muted);">Nenhum aluno nesta seleção.</td></tr>'
+    turma_opts = '<option value="">Todas as turmas</option>' + "".join(
+        f'<option value="{t["id"]}"{" selected" if t["id"] == turma_id else ""}>Turma {html.escape(str(t["nome"]))}</option>' for t in turmas)
+    mostrar_opts = "".join(f'<option value="{k}"{" selected" if mostrar == k else ""}>{v}</option>' for k, v in (
+        ("abaixo", "Só quem está abaixo de 75% (reprovados por falta)"), ("atencao", "Abaixo de 80% (inclui atenção)"), ("todos", "Todos os alunos")))
+    tabela_aulas = "".join(f'<tr><td>{COC_NOME_COMPLETO[d]}</td><td class="c">{COC_AULAS_SEMANA[d]}</td><td class="c">{int(aulas["por_disc"][d])}</td></tr>'
+                           for d in ordem_disc)
+    form_dias = ""
+    if sou_gestao:
+        form_dias = f"""
+        <form method="post" action="/conselho/frequencia/dias" style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;margin-top:8px;">
+          <input type="hidden" name="ano" value="{ano}">
+          <label style="margin:0;width:110px;">1º tri (dias)<input type="number" name="d1" min="1" max="120" value="{dias[1]}"></label>
+          <label style="margin:0;width:110px;">2º tri (dias)<input type="number" name="d2" min="1" max="120" value="{dias[2]}"></label>
+          <label style="margin:0;width:110px;">3º tri (dias)<input type="number" name="d3" min="1" max="120" value="{dias[3]}"></label>
+          <div style="flex-basis:100%;font-size:12px;font-weight:600;margin-top:4px;">Datas dos trimestres (opcional — separa os abonos de atestado por trimestre e ignora férias)</div>
+          {"".join(f'<label style="margin:0;width:150px;">{t}º tri — início<input type="date" name="t{t}_ini" value="{per[t][0].isoformat() if t in per else ""}"></label>'
+                   f'<label style="margin:0;width:150px;">{t}º tri — fim<input type="date" name="t{t}_fim" value="{per[t][1].isoformat() if t in per else ""}"></label>' for t in (1, 2, 3))}
+          <button type="submit" class="btn">💾 Salvar dias letivos</button>
+        </form>"""
+    content = f"""
+    <style>
+      .fr-tab {{ width:100%; border-collapse:collapse; font-size:13px; }}
+      .fr-tab th {{ background:var(--bg-subtle); padding:6px 8px; text-align:left; font-size:12px; }}
+      .fr-tab td {{ padding:6px 8px; border-top:1px solid var(--border); }} .fr-tab .c {{ text-align:center; }}
+      .rf-muted {{ color:var(--text-muted); }}
+      @media print {{ .sidebar, .no-print {{ display:none !important; }} }}
+    </style>
+    <div class="page-header"><h1>🗓️ Frequência — reprovados por falta ({ano})</h1>
+      <p class="subtitle">Frequência anual = (aulas do ano − faltas) ÷ aulas do ano. Mínimo 75%: com {aulas["total"]} aulas no ano,
+      reprova por falta quem tem <strong>mais de {limite} faltas</strong> (mais de 25% de faltas). 🩺 <strong>Atestados médicos</strong> registrados
+      no sistema entram como faltas abonadas (6 aulas por dia útil do atestado): as faltas não mudam, mas quem ficaria reprovado por falta tem a conta
+      refeita sem as abonadas. O Conselho pode reclassificar
+      (Art. 171, I + Del. CME 48/2023) ou registrar amparo legal (DL 1.044/69, Lei 6.202/75, Lei 14.952/24).</p></div>
+    {'<div style="background:var(--green-bg);color:var(--green);border:1px solid var(--green);padding:10px 14px;border-radius:6px;margin-bottom:12px;font-size:13px;">Dias letivos salvos.</div>' if msg == "dias" else ''}
+    <form method="get" class="no-print" style="background:var(--bg-subtle);padding:12px 16px;border-radius:8px;margin-bottom:12px;display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;">
+      <input type="hidden" name="ano" value="{ano}">
+      <label style="margin:0;flex:1 1 170px;">Turma<select name="turma_id" onchange="this.form.submit()">{turma_opts}</select></label>
+      <label style="margin:0;flex:2 1 280px;">Mostrar<select name="mostrar" onchange="this.form.submit()">{mostrar_opts}</select></label>
+      <button type="button" class="btn" onclick="window.print()">🖨️ Imprimir</button>
+    </form>
+    <div class="card" style="padding:0;overflow-x:auto;margin-bottom:14px;">
+      <table class="fr-tab"><thead><tr><th>Turma</th><th class="c">Nº</th><th>Estudante</th><th class="c">Faltas 1º</th><th class="c">2º</th><th class="c">3º</th>
+        <th class="c">Total</th><th class="c">Frequência</th><th class="c">Faltas acima do limite</th><th class="c">🩺 Abonadas (atestado)</th><th>Componentes com mais faltas</th><th>Situação</th><th class="no-print"></th></tr></thead>
+      <tbody>{linhas}</tbody></table>
+    </div>
+    <div class="card no-print" style="padding:12px 14px;">
+      <div style="font-weight:700;margin-bottom:6px;">📐 Como a conta é feita</div>
+      <div style="font-size:13px;">{COC_AULAS_DIA} aulas por dia · dias letivos: 1º tri {dias[1]}, 2º tri {dias[2]}, 3º tri {dias[3]} = <strong>{aulas["dias"]} dias</strong>
+        → <strong>{aulas["total"]} aulas no ano</strong>. Faltas contadas nos 8 componentes abaixo (Educação Digital fica fora da conta).</div>
+      <table class="fr-tab" style="max-width:520px;margin-top:8px;"><thead><tr><th>Componente</th><th class="c">Aulas por semana</th><th class="c">Aulas no ano</th></tr></thead>
+        <tbody>{tabela_aulas}</tbody></table>
+      {form_dias}
+      <div style="font-size:11.5px;color:var(--text-muted);margin-top:6px;">Aluno recebido por transferência no meio do ano: a conta usa o ano inteiro — confira o caso no Conselho.</div>
+    </div>"""
+    return HTMLResponse(render_page("Frequência — Conselho", content, active="conselho-frequencia"))
+
+
+@app.post("/conselho/frequencia/dias")
+async def coc_frequencia_dias(request: Request):
+    prof = get_current_professor(request)
+    if not _coc_eh_gestao(prof):
+        return RedirectResponse("/conselho/frequencia", status_code=303)
+    form = await request.form()
+    ano = int(form.get("ano") or 0)
+    ds = []
+    for k in ("d1", "d2", "d3"):
+        v = str(form.get(k) or "").strip()
+        ds.append(int(v) if v.isdigit() and 0 < int(v) <= 120 else None)
+    if all(ds):
+        datas = []
+        for k in ("t1_ini", "t1_fim", "t2_ini", "t2_fim", "t3_ini", "t3_fim"):
+            v = str(form.get(k) or "").strip()[:10]
+            try:
+                date.fromisoformat(v)
+            except ValueError:
+                v = None
+            datas.append(v)
+        conn = get_db()
+        conn.execute("""INSERT INTO coc_config (ano, dias_t1, dias_t2, dias_t3, t1_ini, t1_fim, t2_ini, t2_fim, t3_ini, t3_fim)
+                        VALUES (?,?,?,?,?,?,?,?,?,?)
+                        ON CONFLICT(ano) DO UPDATE SET dias_t1 = excluded.dias_t1, dias_t2 = excluded.dias_t2, dias_t3 = excluded.dias_t3,
+                            t1_ini = excluded.t1_ini, t1_fim = excluded.t1_fim, t2_ini = excluded.t2_ini, t2_fim = excluded.t2_fim,
+                            t3_ini = excluded.t3_ini, t3_fim = excluded.t3_fim""",
+                     (ano, *ds, *datas))
+        conn.commit()
+        conn.close()
+    return RedirectResponse(f"/conselho/frequencia?ano={ano}&msg=dias", status_code=303)
+
+
+# ---------------- ATA DO CONSELHO (ANEXO II) ----------------
+def _coc_participantes_padrao(conn, turma_id):
+    por_prof = {}
+    for r in conn.execute("""SELECT p.nome AS prof, d.nome AS disc FROM boletim_professor_turma bpt
+                             JOIN professores p ON p.id = bpt.professor_id JOIN disciplinas d ON d.id = bpt.disciplina_id
+                             WHERE bpt.turma_id = ? ORDER BY p.nome""", (turma_id,)):
+        por_prof.setdefault(r["prof"], []).append(COC_ATA_ABREV.get(_boletim_normalizar_disciplina(r["disc"]), r["disc"]))
+    linhas = [f"{p} — Professor(a) {', '.join(ds)}" for p, ds in por_prof.items()]
+    return "\n".join(linhas)
+
+
+def _coc_participantes_lista(txt):
+    saida = []
+    for linha in (txt or "").splitlines():
+        linha = linha.strip()
+        if not linha:
+            continue
+        for sep in (" — ", " - ", ";", "|"):
+            if sep in linha:
+                n, f = linha.split(sep, 1)
+                saida.append((n.strip(), f.strip()))
+                break
+        else:
+            saida.append((linha, ""))
+    return saida
+
+
+def _coc_resumo(alunos):
+    ativos = [a for a in alunos if a["resultado"] != "saida"]
+    transf = sum(1 for a in alunos if a["resultado"] == "saida" and a["sigla_saida"] in ("TRANSF", "SAÍDA"))
+    evad = sum(1 for a in alunos if a["resultado"] == "saida" and a["sigla_saida"] in ("EVA", "DES"))
+    aval = len(ativos)
+    direto = sum(1 for a in ativos if a["final"] == "AP" and not a["teve_pf"])
+    pf_sem = sum(1 for a in ativos if a["final"] == "AP" and a["teve_pf"])
+    pf_com = sum(1 for a in ativos if a["final"] == "DP")
+    rep = sum(1 for a in ativos if a["final"] == "Rep")
+    pend = sum(1 for a in ativos if not a["final"])
+    return {"n": len(alunos), "transf": transf, "evad": evad, "aval": aval, "direto": direto, "pf_sem": pf_sem,
+            "pf_com": pf_com, "aprov": direto + pf_sem + pf_com, "rep": rep, "pend": pend}
+
+
+def _coc_pct(n, tot):
+    return _rf_fmt(100 * n / tot, 1) + "%" if tot else "—"
+
+
+def _coc_relatorio_rec_html(alunos, turma, ano):
+    """Relatório que acompanha a Ata do COC do 3º trimestre: quem está em Recuperação Final, em
+    quais disciplinas, com a média anual e a nota que precisa tirar na Prova Final (09/12/2026)."""
+    ativos = [a for a in alunos if a["resultado"] not in ("saida", "fora")]
+    em_rf = []
+    for a in ativos:
+        ds = {d["disc"]: d for d in a["discs"] if d["sit"] in ("rf_pendente", "aprovado_rf", "reprovado_rf", "cocf")}
+        if ds:
+            em_rf.append((a, ds))
+    sem_rf = [a for a in ativos if not any(d["sit"] in ("rf_pendente", "aprovado_rf", "reprovado_rf", "cocf") for d in a["discs"])
+              and not any(d["sit"] == "incompleta" for d in a["discs"])]
+    incompletos = [a for a in ativos if any(d["sit"] == "incompleta" for d in a["discs"])]
+    cab = "".join(f'<th>{COC_ATA_ABREV[d]}<div class="sub">MA → precisa</div></th>' for d in COC_ATA_ORDEM)
+    trs = ""
+    for a, ds in em_rf:
+        tds = ""
+        for disc in COC_ATA_ORDEM:
+            d = ds.get(disc)
+            if not d:
+                tds += '<td class="c"></td>'
+                continue
+            extra = ""
+            if d["sit"] == "cocf":
+                extra = '<div class="sub">aprovado pelo COC Final</div>'
+            elif d["rf"] is not None:
+                extra = f'<div class="sub">PF {_rf_fmt(d["rf"])} → MF {_rf_fmt(d["mf"])}</div>'
+            tds += f'<td class="c"><b>{_rf_fmt(d["ma"])}</b> → <b class="prec">{_rf_fmt(d["precisa"])}</b>{extra}</td>'
+        trs += (f'<tr><td class="c">{a["numero"] if a["numero"] is not None else ""}</td><td class="n">{html.escape(a["nome"])}</td>{tds}'
+                f'<td class="c"><b>{len(ds)}</b></td></tr>')
+    por_disc = "".join(
+        f'<td class="c"><b>{sum(1 for _a, ds in em_rf if disc in ds)}</b></td>' for disc in COC_ATA_ORDEM)
+    lista_ap = ", ".join(f'{a["numero"] if a["numero"] is not None else "—"} {html.escape(a["nome"])}' for a in sem_rf)
+    inc = ("<p class='rr-p'><b>Com nota incompleta</b> (falta nota de algum trimestre — conferir antes do COC): "
+           + ", ".join(html.escape(a["nome"]) for a in incompletos) + ".</p>") if incompletos else ""
+    return f"""
+    <section class="ata-pag">
+      {_coc_cabecalho_oficial()}
+      <div class="ata-tit">RELATÓRIO PARA O CONSELHO DE CLASSE DO 3º TRIMESTRE — RECUPERAÇÃO FINAL · {ano} · Turma <b>{html.escape(str(turma["nome"]))}</b></div>
+      <p class="rr-p">Média anual (MA) = (1º + 2º + 3º trimestre) ÷ 3, com 1 casa decimal cortada (sem arredondar). Nota necessária na Prova Final =
+        10 − MA (média final = (MA + Prova Final) ÷ 2 ≥ 5,0). <b>{len(sem_rf)}</b> aluno(s) aprovado(s) sem Prova Final ·
+        <b>{len(em_rf)}</b> aluno(s) em Recuperação Final.</p>
+      {inc}
+      <table class="ata rr"><thead><tr><th>Nº</th><th>NOME</th>{cab}<th>Nº de disc.</th></tr></thead>
+        <tbody>{trs or '<tr><td colspan="11" class="c">Nenhum aluno em Recuperação Final.</td></tr>'}</tbody>
+        <tfoot><tr><td></td><td class="n"><b>Alunos em recuperação por disciplina</b></td>{por_disc}<td class="c"><b>{len(em_rf)}</b></td></tr></tfoot></table>
+      <p class="rr-p" style="margin-top:8px;"><b>Aprovados sem Prova Final:</b> {lista_ap or "—"}.</p>
+    </section>"""
+
+
+def _coc_ata_html(conn, ano, turma, so_rec=False):
+    calc = _rf_calcular_turma(conn, ano, turma["id"], incluir_saidas=True)
+    if so_rec:
+        return _coc_relatorio_rec_html(calc["alunos"], turma, ano)
+    alunos, ata = calc["alunos"], calc["ata"]
+    discs = COC_ATA_ORDEM
+    cab1 = "".join(f'<th colspan="3">{COC_ATA_ABREV[d]}</th>' for d in discs)
+    cab2 = "".join('<th>MA</th><th>Rec</th><th>MF</th>' for _ in discs)
+    trs = ""
+    for a in alunos:
+        num = a["numero"] if a["numero"] is not None else ""
+        if a["resultado"] == "saida":
+            trs += (f'<tr><td class="c">{num}</td><td class="n">{html.escape(a["nome"])}</td><td></td><td></td><td></td>'
+                    + '<td></td>' * (3 * len(discs)) + f'<td colspan="3" class="c"><b>{a["sigla_saida"]}</b></td><td class="ob">{a["sigla_saida"]}</td></tr>')
+            continue
+        r3 = "".join(f'<td class="c">{"X" if a["res3"] == s else ""}</td>' for s in ("AP", "REC", "REP"))
+        dd = {d["disc"]: d for d in a["discs"]}
+        tds = ""
+        for disc in discs:
+            d = dd.get(disc)
+            if not d or d["sit"] == "incompleta":
+                tds += '<td></td><td></td><td></td>'
+                continue
+            ma = _rf_fmt(d["ma"])
+            rec = _rf_fmt(d["rf"]) if d["rf"] is not None else ""
+            mf = _rf_fmt(d["mf"]) if d["mf"] is not None else ""
+            tds += f'<td class="c">{ma}</td><td class="c">{rec}</td><td class="c">{mf}</td>'
+        rf_ = "".join(f'<td class="c">{"X" if a["final"] == s else ""}</td>' for s in ("Rep", "AP", "DP"))
+        trs += (f'<tr><td class="c">{num}</td><td class="n">{html.escape(a["nome"])}</td>{r3}{tds}{rf_}'
+                f'<td class="ob">{html.escape(a["obs_curta"])}</td></tr>')
+    rs = _coc_resumo(alunos)
+    part3 = _coc_participantes_lista(ata.get("participantes_coc3") if ata.get("participantes_coc3") is not None else _coc_participantes_padrao(conn, turma["id"]))
+    partf = _coc_participantes_lista(ata.get("participantes_final") if ata.get("participantes_final") is not None else _coc_participantes_padrao(conn, turma["id"]))
+    n_lin = max(8, len(part3), len(partf))
+    part3 += [("", "")] * (n_lin - len(part3))
+    partf += [("", "")] * (n_lin - len(partf))
+    assin = "".join(f'<tr><td>{html.escape(a[0])}</td><td>{html.escape(a[1])}</td><td></td>'
+                    f'<td class="sep">{html.escape(b[0])}</td><td>{html.escape(b[1])}</td><td></td></tr>' for a, b in zip(part3, partf))
+    obs3 = [o for a in alunos for o in a.get("obs3", [])]
+    obsf = [o for a in alunos for o in a.get("obsf", [])]
+    if ata.get("obs_coc3"):
+        obs3.append(ata["obs_coc3"])
+    if ata.get("obs_final"):
+        obsf.append(ata["obs_final"])
+    li3 = "".join(f"<li>{html.escape(o)}</li>" for o in obs3) or "<li>Sem observações.</li>"
+    lif = "".join(f"<li>{html.escape(o)}</li>" for o in obsf) or "<li>Sem observações.</li>"
+    aviso_pend = (f'<div class="no-print" style="background:#fef3c7;border:1px solid #f59e0b;padding:6px 10px;margin:6px 0;font-size:11px;">'
+                  f'⚠️ {rs["pend"]} aluno(s) ainda sem resultado final (Prova Final pendente, decisão do Conselho ou notas incompletas) — '
+                  f'as colunas de resultado deles saem em branco.</div>') if rs["pend"] else ""
+    return f"""
+    <section class="ata-pag">
+      {_coc_cabecalho_oficial("Anexo II")}
+      <div class="ata-tit">ATA DE CONSELHO DE CLASSE DO 3º TRIMESTRE E FINAL — {ano} · Turma <b>{html.escape(str(turma["nome"]))}</b>
+        · {_ent_serie(turma["nome"]) or ""}º ano do Ensino Fundamental</div>
+      {aviso_pend}
+      <table class="ata"><thead>
+        <tr><th rowspan="2">Nº</th><th rowspan="2">NOMES</th><th colspan="3">Resultado 3º Trimestre</th>{cab1}<th colspan="3">Resultado Final</th><th rowspan="2">Obs</th></tr>
+        <tr><th>AP</th><th>REC</th><th>REP</th>{cab2}<th>Rep</th><th>AP</th><th>DP</th></tr></thead>
+        <tbody>{trs}</tbody></table>
+    </section>
+    <section class="ata-pag">
+      {_coc_cabecalho_oficial()}
+      <div class="res-grid">
+        <table class="res"><tr><td>Nº de alunos</td><td class="c">{rs["n"]}</td></tr><tr><td>Total de transferidos</td><td class="c">{rs["transf"]}</td></tr>
+          <tr><td>Total de evadidos</td><td class="c">{rs["evad"]}</td></tr><tr><td>Nº de alunos avaliados</td><td class="c">{rs["aval"]}</td></tr></table>
+        <table class="res"><tr><th>APROVAÇÃO</th><th>Total</th><th>%</th></tr>
+          <tr><td>Aprovados diretamente</td><td class="c">{rs["direto"]}</td><td class="c">{_coc_pct(rs["direto"], rs["aval"])}</td></tr>
+          <tr><td>Aprovados após prova final sem Dependência</td><td class="c">{rs["pf_sem"]}</td><td class="c">{_coc_pct(rs["pf_sem"], rs["aval"])}</td></tr>
+          <tr><td>Aprovados após prova final com Dependência</td><td class="c">{rs["pf_com"]}</td><td class="c">{_coc_pct(rs["pf_com"], rs["aval"])}</td></tr>
+          <tr><td><b>Total de Aprovados</b></td><td class="c"><b>{rs["aprov"]}</b></td><td class="c">{_coc_pct(rs["aprov"], rs["aval"])}</td></tr>
+          <tr><td><b>Total de Reprovados</b></td><td class="c"><b>{rs["rep"]}</b></td><td class="c">{_coc_pct(rs["rep"], rs["aval"])}</td></tr></table>
+        <table class="res"><tr><td>Total de alunos de dependência em {ano}</td><td class="c"></td></tr>
+          <tr><td>Nº de alunos aprovados em {ano}</td><td class="c"></td></tr><tr><td>Nº de alunos reprovados em {ano}</td><td class="c"></td></tr>
+          <tr><td>Nº de alunos evadidos em {ano}</td><td class="c"></td></tr>
+          <tr><td>Total de alunos em dependência para {ano + 1}</td><td class="c">{rs["pf_com"]}</td></tr></table>
+      </div>
+      <table class="ass"><thead>
+        <tr><th colspan="3">Conselho de Classe do 3º Trimestre — {_coc_data_br(ata.get("data_coc3"))}</th>
+            <th colspan="3" class="sep">Conselho de Classe Final — {_coc_data_br(ata.get("data_final"))}</th></tr>
+        <tr><th>NOME</th><th>FUNÇÃO</th><th>ASSINATURA</th><th class="sep">NOME</th><th>FUNÇÃO</th><th>ASSINATURA</th></tr></thead>
+        <tbody>{assin}</tbody></table>
+      <div class="obs"><b>Observações COC 3º Trimestre:</b><ol>{li3}</ol></div>
+      <div class="obs"><b>Observações Conselho de Classe Final:</b><ol>{lif}</ol></div>
+    </section>
+    {_coc_relatorio_rec_html(alunos, turma, ano)}"""
+
+
+_COC_CSS_ATA = _COC_CSS_OFICIAL + """
+    @media print { @page { size: A4 landscape; margin: 7mm; } .ata-pag { break-after: page; } .ata-pag:last-child { break-after: auto; } }
+    /* 09/12/2026: letras maiores (a ata estava pequena demais para ler) — na impressão continua cabendo no A4 deitado */
+    .ata-pag { padding: 8px 14px; max-width: 1500px; margin: 0 auto; }
+    .ata-tit { text-align:center; font-weight:700; font-size:14px; margin:4px 0 8px; }
+    table.ata { width:100%; border-collapse:collapse; font-size:10.4px; }
+    table.ata th, table.ata td { border:1px solid #555; padding:2px 3px; }
+    table.ata th { background:#e5e7eb; font-size:9.8px; }
+    table.ata td.c { text-align:center; } table.ata td.n { white-space:nowrap; font-size:10.6px; }
+    table.ata td.ob { font-size:9px; max-width:120px; }
+    table.ata .sub { font-size:8.4px; font-weight:400; color:#333; }
+    table.rr td { padding:3px 4px; } table.rr b.prec { color:#b45309; }
+    .rr-p { font-size:11.5px; margin:4px 0; }
+    .res-grid { display:grid; grid-template-columns: 1fr 1.6fr 1.4fr; gap:10px; margin:6px 0 12px; align-items:start; }
+    table.res { width:100%; border-collapse:collapse; font-size:11.5px; } table.res td, table.res th { border:1px solid #555; padding:3px 6px; }
+    table.res td.c { text-align:center; width:50px; }
+    table.ass { width:100%; border-collapse:collapse; font-size:11.5px; } table.ass th, table.ass td { border:1px solid #555; padding:5px 6px; height:18px; }
+    table.ass .sep { border-left:3px solid #000; }
+    .obs { font-size:11.5px; margin-top:8px; } .obs ol { margin:3px 0 0; padding-left:18px; }
+    @media screen {
+      body { background:#f1f5f9; }
+      .ata-pag { background:#fff; margin:12px auto; box-shadow:0 1px 6px rgba(0,0,0,.12); border-radius:6px; padding:16px 20px; overflow-x:auto; }
+      .of-cab img { width:62px; } .of-cab-t { font-size:12.5px; } .of-sme { font-size:14px; }
+      .ata-tit { font-size:17px; }
+      table.ata { font-size:13.5px; } table.ata th { font-size:12.5px; } table.ata td.n { font-size:13.5px; }
+      table.ata td.ob { font-size:11.5px; } table.ata .sub { font-size:10.5px; }
+      table.res, table.ass, .obs { font-size:14px; } .rr-p { font-size:14px; }
+    }
+"""
+
+
+@app.get("/conselho/ata", response_class=HTMLResponse)
+def coc_ata(request: Request, ano: Optional[int] = None, turma_id: Optional[str] = None, imprimir: Optional[int] = None,
+            todas: Optional[int] = None, msg: str = "", so_rec: Optional[int] = None):
+    prof = get_current_professor(request)
+    if not _coc_eh_gestao(prof):
+        return RedirectResponse("/boletim/resultado-final", status_code=303)
+    turma_id = int(turma_id) if turma_id and str(turma_id).strip().isdigit() else None
+    conn = get_db()
+    if ano is None:
+        ano = _coc_ano_padrao(conn)
+    turmas = conn.execute("SELECT id, nome FROM turmas WHERE ano_letivo = ? ORDER BY nome", (ano,)).fetchall()
+    if turma_id is None and turmas:
+        turma_id = turmas[0]["id"]
+    turma = next((t for t in turmas if t["id"] == turma_id), None)
+    if imprimir:
+        alvo = turmas if todas else ([turma] if turma else [])
+        corpo = "".join(_coc_ata_html(conn, ano, t, so_rec=bool(so_rec)) for t in alvo)
+        conn.close()
+        titulo = f"Atas do Conselho — {ano}" if todas else f"Ata do Conselho — Turma {turma['nome'] if turma else ''} — {ano}"
+        return HTMLResponse(f"""<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><title>{html.escape(titulo)}</title>
+<style>{_COC_CSS_ATA}</style></head><body>
+<div class="acoes no-print"><button onclick="window.print()">🖨️ Imprimir / Salvar PDF</button>
+<a href="/conselho/ata?ano={ano}&turma_id={turma_id or ''}">← Voltar</a></div>
+{corpo}
+</body></html>""")
+    ata = _coc_ata_dados(conn, turma_id, ano) if turma_id else {}
+    calc = _rf_calcular_turma(conn, ano, turma_id, incluir_saidas=True) if turma_id else {"alunos": []}
+    padrao = _coc_participantes_padrao(conn, turma_id) if turma_id else ""
+    conn.close()
+    rs = _coc_resumo(calc["alunos"])
+    p3 = ata.get("participantes_coc3") if ata.get("participantes_coc3") is not None else padrao
+    pf = ata.get("participantes_final") if ata.get("participantes_final") is not None else padrao
+    turma_opts = "".join(f'<option value="{t["id"]}"{" selected" if t["id"] == turma_id else ""}>Turma {html.escape(str(t["nome"]))}</option>'
+                         for t in turmas)
+    reclass = [a for a in calc["alunos"] if a.get("freq_situacao") == "reclassificado" and a.get("freq_baixa")]
+    content = f"""
+    <div class="page-header"><h1>📜 Atas do Conselho de Classe ({ano})</h1>
+      <p class="subtitle">A Ata de Conselho de Classe do 3º Trimestre e Final (Anexo II) sai preenchida — junto com o relatório de Recuperação Final
+      (média anual e nota necessária de cada aluno, para o COC do 3º trimestre) — com as notas, a Prova Final, os resultados,
+      o resumo da turma, os participantes e as observações geradas pelas decisões do Conselho. O Relatório de Reclassificação (Anexo III) sai
+      para cada aluno reclassificado. A ata de dependência (Anexo I) não é gerada pelo sistema.</p></div>
+    {'<div style="background:var(--green-bg);color:var(--green);border:1px solid var(--green);padding:10px 14px;border-radius:6px;margin-bottom:12px;font-size:13px;">Dados da ata salvos.</div>' if msg == "ok" else ''}
+    <form method="get" style="background:var(--bg-subtle);padding:12px 16px;border-radius:8px;margin-bottom:14px;display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;">
+      <input type="hidden" name="ano" value="{ano}">
+      <label style="margin:0;flex:1 1 180px;">Turma<select name="turma_id" onchange="this.form.submit()">{turma_opts}</select></label>
+      <a class="btn btn-primary" target="_blank" href="/conselho/ata?ano={ano}&turma_id={turma_id or ''}&imprimir=1">🖨️ Imprimir ata desta turma</a>
+      <a class="btn" target="_blank" href="/conselho/ata?ano={ano}&imprimir=1&todas=1">🖨️ Imprimir atas de todas as turmas</a>
+      <a class="btn" target="_blank" href="/conselho/ata?ano={ano}&turma_id={turma_id or ''}&imprimir=1&so_rec=1">📝 Só o relatório de Recuperação Final</a>
+      <a class="btn" target="_blank" href="/conselho/reclassificacao?ano={ano}&turma_id={turma_id or ''}">📄 Anexo III desta turma ({len(reclass)})</a>
+      <a class="btn" target="_blank" href="/conselho/reclassificacao?ano={ano}">📄 Anexo III — escola toda</a>
+    </form>
+    <div class="card" style="padding:10px 14px;margin-bottom:14px;font-size:13px;">
+      <strong>Resumo da turma:</strong> {rs["n"]} alunos · {rs["transf"]} transferidos · {rs["evad"]} evadidos · {rs["aval"]} avaliados ·
+      {rs["direto"]} aprovados diretamente · {rs["pf_sem"]} após PF sem dependência · {rs["pf_com"]} com dependência · {rs["rep"]} reprovados
+      {f' · <span style="color:#b45309;font-weight:700;">{rs["pend"]} sem resultado ainda</span> (<a href="/boletim/resultado-final?ano={ano}&turma_id={turma_id}">ver</a>)' if rs["pend"] else ''}
+    </div>
+    <form method="post" action="/conselho/ata" class="card" style="padding:14px 16px;">
+      <input type="hidden" name="ano" value="{ano}"><input type="hidden" name="turma_id" value="{turma_id or ''}">
+      <div style="font-weight:700;margin-bottom:8px;">Dados da ata da turma</div>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px;">
+        <div>
+          <label>Data do Conselho de Classe do 3º Trimestre<input type="date" name="data_coc3" value="{ata.get('data_coc3') or ''}"></label>
+          <label>Participantes do COC do 3º trimestre (um por linha: Nome — Função)<textarea name="participantes_coc3" rows="8">{html.escape(p3 or "")}</textarea></label>
+          <label>Observações gerais do COC do 3º trimestre (opcional)<textarea name="obs_coc3" rows="3">{html.escape(ata.get("obs_coc3") or "")}</textarea></label>
+        </div>
+        <div>
+          <label>Data do Conselho de Classe Final<input type="date" name="data_final" value="{ata.get('data_final') or ''}"></label>
+          <label>Participantes do Conselho Final (um por linha: Nome — Função)<textarea name="participantes_final" rows="8">{html.escape(pf or "")}</textarea></label>
+          <label>Observações gerais do Conselho Final (opcional)<textarea name="obs_final" rows="3">{html.escape(ata.get("obs_final") or "")}</textarea></label>
+        </div>
+      </div>
+      <div style="font-size:12px;color:var(--text-muted);">Os participantes vêm preenchidos com os professores vinculados à turma — acrescente a equipe diretiva,
+        supervisão, orientação e secretaria. As observações de cada aluno (aprovação pelo COC, reclassificação, amparo legal, dependência,
+        não realizou a prova final, Educação Especial) entram sozinhas, com a data do COC acima.</div>
+      <div class="page-actions" style="margin-top:10px;"><button type="submit" class="btn btn-primary">💾 Salvar dados da ata</button></div>
+    </form>"""
+    return HTMLResponse(render_page("Atas do Conselho", content, active="conselho-ata"))
+
+
+@app.post("/conselho/ata")
+async def coc_ata_salvar(request: Request):
+    prof = get_current_professor(request)
+    if not _coc_eh_gestao(prof):
+        return RedirectResponse("/boletim/resultado-final", status_code=303)
+    form = await request.form()
+    ano = int(form.get("ano") or 0)
+    turma_id = int(form.get("turma_id") or 0)
+
+    def _t(k, n=4000):
+        return str(form.get(k) or "").strip()[:n]
+    conn = get_db()
+    conn.execute("""INSERT INTO coc_ata_turma (turma_id, ano, data_coc3, data_final, participantes_coc3, participantes_final,
+                        obs_coc3, obs_final, atualizado_em) VALUES (?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+                    ON CONFLICT(turma_id, ano) DO UPDATE SET data_coc3 = excluded.data_coc3, data_final = excluded.data_final,
+                        participantes_coc3 = excluded.participantes_coc3, participantes_final = excluded.participantes_final,
+                        obs_coc3 = excluded.obs_coc3, obs_final = excluded.obs_final, atualizado_em = CURRENT_TIMESTAMP""",
+                 (turma_id, ano, _t("data_coc3", 10) or None, _t("data_final", 10) or None, _t("participantes_coc3"),
+                  _t("participantes_final"), _t("obs_coc3", 2000) or None, _t("obs_final", 2000) or None))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(f"/conselho/ata?ano={ano}&turma_id={turma_id}&msg=ok", status_code=303)
+
+
+# ---------------- RELATÓRIO DE RECLASSIFICAÇÃO (ANEXO III) ----------------
+@app.get("/conselho/reclassificacoes", response_class=HTMLResponse)
+def coc_reclassificacoes_tela(request: Request, ano: Optional[int] = None, turma_id: Optional[str] = None):
+    """Tela da Reclassificação (09/12/2026): lista quem está abaixo de 75% de frequência (já
+    descontado o abono de atestados), mostra a situação de cada um e leva direto para a decisão
+    do Conselho e para a impressão do Anexo III."""
+    prof = get_current_professor(request)
+    if not _coc_eh_gestao(prof):
+        return RedirectResponse("/conselho", status_code=303)
+    turma_id = int(turma_id) if turma_id and str(turma_id).strip().isdigit() else None
+    conn = get_db()
+    if ano is None:
+        ano = _coc_ano_padrao(conn)
+    turmas = conn.execute("SELECT id, nome FROM turmas WHERE ano_letivo = ? ORDER BY nome", (ano,)).fetchall()
+    linhas = ""
+    n_reclass = n_pend = n_amparo = 0
+    for t in turmas:
+        if turma_id and t["id"] != turma_id:
+            continue
+        for a in _rf_calcular_turma(conn, ano, t["id"])["alunos"]:
+            if a["resultado"] == "saida" or a["freq"] is None or not a.get("freq_bruta_baixa"):
+                continue
+            fs = a["freq_situacao"]
+            if a["usou_abono"] and not fs:
+                continue  # o abono de atestado já resolveu: não precisa reclassificar
+            if fs == "reclassificado":
+                n_reclass += 1
+                sit = '<span style="color:#15803d;font-weight:700;">✅ Reclassificado</span>'
+                acao = (f'<a class="btn btn-primary" style="padding:3px 10px;font-size:12px;" target="_blank" '
+                        f'href="/conselho/reclassificacao?ano={ano}&aluno_id={a["id"]}">📄 Imprimir Anexo III</a>')
+            elif fs:
+                n_amparo += 1
+                sit = f'<span style="color:#0f766e;font-weight:600;">{html.escape(COC_FREQ_SITUACOES[fs].split(" (")[0])}</span>'
+                acao = '<span style="font-size:12px;color:var(--text-muted);">amparo legal (sem Anexo III)</span>'
+            else:
+                n_pend += 1
+                sit = '<span style="color:#b91c1c;font-weight:700;">⏳ Aguarda decisão do Conselho</span>'
+                acao = ""
+            freq_txt = f'{_rf_fmt(a["freq"], 1)}%'
+            if a["abono"]:
+                freq_txt += f'<div style="font-size:11px;color:#0f766e;">🩺 com abono: {_rf_fmt(a["freq_abono"], 1)}%</div>' if a["freq_abono"] is not None else ""
+            linhas += (f'<tr><td>{html.escape(str(t["nome"]))}</td><td class="c">{a["numero"] if a["numero"] is not None else ""}</td>'
+                       f'<td><strong>{html.escape(a["nome"])}</strong></td><td class="c">{a["faltas"]} / {a["aulas"]}</td>'
+                       f'<td class="c" style="font-weight:700;color:var(--red);">{freq_txt}</td><td>{sit}</td>'
+                       f'<td style="white-space:nowrap;"><a class="btn" style="padding:3px 10px;font-size:12px;" href="/conselho/aluno/{a["id"]}?ano={ano}">⚖️ Decidir</a> {acao}</td></tr>')
+    conn.close()
+    turma_opts = '<option value="">Todas as turmas</option>' + "".join(
+        f'<option value="{t["id"]}"{" selected" if t["id"] == turma_id else ""}>Turma {html.escape(str(t["nome"]))}</option>' for t in turmas)
+    content = f"""
+    <style>.rc-tab {{ width:100%; border-collapse:collapse; font-size:13px; }}
+      .rc-tab th {{ background:var(--bg-subtle); padding:7px 8px; text-align:left; font-size:12px; }}
+      .rc-tab td {{ padding:7px 8px; border-top:1px solid var(--border); }} .rc-tab .c {{ text-align:center; }}</style>
+    <div class="page-header"><h1>📄 Reclassificação (Anexo III) — {ano}</h1>
+      <p class="subtitle">Alunos com frequência anual abaixo de 75% (já descontadas as faltas abonadas por atestado). Para reclassificar: clique em
+      <strong>⚖️ Decidir</strong> → no quadro Frequência escolha <strong>“Reclassificado”</strong> → Salvar. Depois é só imprimir o Anexo III aqui.</p></div>
+    <form method="get" style="background:var(--bg-subtle);padding:12px 16px;border-radius:8px;margin-bottom:14px;display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end;">
+      <input type="hidden" name="ano" value="{ano}">
+      <label style="margin:0;flex:1 1 200px;">Turma<select name="turma_id" onchange="this.form.submit()">{turma_opts}</select></label>
+      <a class="btn btn-primary" target="_blank" href="/conselho/reclassificacao?ano={ano}{f'&turma_id={turma_id}' if turma_id else ''}">🖨️ Imprimir todos os Anexos III {"da turma" if turma_id else "da escola"} ({n_reclass})</a>
+    </form>
+    <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:14px;font-size:13px;">
+      <div class="card" style="padding:8px 14px;"><strong style="color:#15803d;font-size:20px;">{n_reclass}</strong> reclassificado(s)</div>
+      <div class="card" style="padding:8px 14px;"><strong style="color:#b91c1c;font-size:20px;">{n_pend}</strong> aguardando decisão</div>
+      <div class="card" style="padding:8px 14px;"><strong style="color:#0f766e;font-size:20px;">{n_amparo}</strong> com amparo legal</div>
+    </div>
+    <div class="card" style="padding:0;overflow-x:auto;">
+      <table class="rc-tab"><thead><tr><th>Turma</th><th class="c">Nº</th><th>Estudante</th><th class="c">Faltas / aulas</th><th class="c">Frequência</th>
+        <th>Situação</th><th></th></tr></thead>
+      <tbody>{linhas or '<tr><td colspan="7" style="padding:14px;color:var(--text-muted);">Nenhum aluno abaixo de 75% de frequência. Se as faltas do 3º trimestre ainda não foram importadas do e-cidade, importe primeiro.</td></tr>'}</tbody></table>
+    </div>"""
+    return HTMLResponse(render_page("Reclassificação", content, active="conselho-reclassificacao"))
+
+
+@app.get("/conselho/reclassificacao", response_class=HTMLResponse)
+def coc_reclassificacao(request: Request, ano: Optional[int] = None, aluno_id: Optional[str] = None, turma_id: Optional[str] = None):
+    prof = get_current_professor(request)
+    if not _coc_eh_gestao(prof):
+        return RedirectResponse("/boletim/resultado-final", status_code=303)
+    conn = get_db()
+    if ano is None:
+        ano = _coc_ano_padrao(conn)
+    turmas = conn.execute("SELECT id, nome FROM turmas WHERE ano_letivo = ? ORDER BY nome", (ano,)).fetchall()
+    alvo_aluno = int(aluno_id) if aluno_id and str(aluno_id).isdigit() else None
+    alvo_turma = int(turma_id) if turma_id and str(turma_id).isdigit() else None
+    if alvo_aluno:
+        r = conn.execute("SELECT turma_id FROM alunos WHERE id = ?", (alvo_aluno,)).fetchone()
+        alvo_turma = r["turma_id"] if r else None
+    paginas = ""
+    for t in turmas:
+        if alvo_turma and t["id"] != alvo_turma:
+            continue
+        calc = _rf_calcular_turma(conn, ano, t["id"])
+        part = _coc_participantes_lista(calc["ata"].get("participantes_final") if calc["ata"].get("participantes_final") is not None
+                                        else _coc_participantes_padrao(conn, t["id"]))
+        ed_dig = {}
+        ids = [a["id"] for a in calc["alunos"]]
+        if ids:
+            ph = ",".join("?" * len(ids))
+            for r in conn.execute(f"""SELECT bm.aluno_id, bm.trimestre, bm.nota, bm.nota_texto FROM boletim_medias bm
+                                      JOIN disciplinas d ON d.id = bm.disciplina_id WHERE bm.ano = ? AND d.nome = 'Educação Digital'
+                                      AND bm.aluno_id IN ({ph}) ORDER BY bm.trimestre""", [ano] + ids):
+                ed_dig.setdefault(r["aluno_id"], []).append((r["nota"], r["nota_texto"]))
+        for a in calc["alunos"]:
+            if alvo_aluno and a["id"] != alvo_aluno:
+                continue
+            if not (a.get("freq_situacao") == "reclassificado" and a.get("freq_baixa")) and not alvo_aluno:
+                continue
+            dd = {d["disc"]: d for d in a["discs"]}
+            linhas = ""
+            for disc in ["Português", "Ed. Física", "Arte", "Matemática", "Ciências", "História", "Geografia", "Inglês"]:
+                d = dd.get(disc)
+                linhas += f'<tr><td>{COC_NOME_COMPLETO[disc]}</td><td class="c">{_rf_fmt(d["mf"]) if d and d["mf"] is not None else ""}</td></tr>'
+            eds = ed_dig.get(a["id"], [])
+            nums = [n for n, _ in eds if n is not None]
+            ed_txt = (_rf_fmt(sum(_rf_decimos(n) for n in nums) // len(nums) / 10) if len(nums) == 3
+                      else (eds[-1][1] or "") if eds else "")
+            linhas += f'<tr><td>Educação Digital</td><td class="c">{html.escape(str(ed_txt))}</td></tr>'
+            freq_real = _rf_fmt(a["freq"], 1) + "%" if a["freq"] is not None else ""
+            assin = "".join(f'<div class="lin">{html.escape(p[0])}</div>' for p in part) + '<div class="lin"></div>' * max(2, 9 - len(part))
+            paginas += f"""
+            <section class="rc-pag">
+              {_coc_cabecalho_oficial("Anexo III")}
+              <p><b>Unidade Educacional:</b> {COC_ESCOLA}</p>
+              <h3>RELATÓRIO DE RECLASSIFICAÇÃO – {_ent_serie(t["nome"]) or "___"}º ano do Ensino Fundamental (anos finais)</h3>
+              <p class="pc">PROCEDIMENTO AMPARADO PELA DELIBERAÇÃO CME/VR Nº: 48/2023 DE 23/05/23 E PELO INCISO I, ARTIGO 138
+                 DO REGIMENTO ÚNICO DA REDE MUNICIPAL DE ENSINO</p>
+              <p class="al"><b>ALUNO:</b> {html.escape(a["nome"])}</p>
+              <p class="li"><span><b>ANO LETIVO:</b> {ano}</span><span><b>ANO DE ESCOLARIDADE:</b> {_ent_serie(t["nome"]) or ""}º ano</span>
+                 <span><b>TURMA:</b> {html.escape(str(t["nome"]))}</span></p>
+              <div class="rc-grid">
+                <table class="rc"><thead><tr><th>COMPONENTE CURRICULAR</th><th>MÉDIA FINAL</th></tr></thead>
+                  <tbody>{linhas}<tr><td><b>FREQUÊNCIA ANUAL</b></td><td class="c">{freq_real}</td></tr></tbody></table>
+                <div class="rc-box"><p><b>RESULTADO:</b> <u>APROVADO(A)</u> pelo Conselho de Classe.</p>
+                  <p><b>FREQUÊNCIA:</b> <u>75% (reajustada)</u></p>
+                  <p style="font-size:11px;">Frequência apurada: {freq_real} ({a["faltas"]} faltas). Aluno(a) reclassificado(a) conforme o inciso I,
+                  Art. 171 do Regimento Único da Rede Municipal de Ensino de Volta Redonda e Art. 17 da Deliberação CME/VR nº 48/2023,
+                  sendo sua frequência anual reajustada para 75%. Não há alteração do registro de faltas nos diários.</p></div>
+              </div>
+              <p style="margin-top:16px;">PARTICIPANTES DO CONSELHO DE CLASSE (assinaturas por extenso):</p>
+              {assin}
+              <p style="margin-top:14px;">Volta Redonda, {_coc_data_br(calc["ata"].get("data_final"))}.</p>
+            </section>"""
+    conn.close()
+    if not paginas:
+        paginas = ('<section class="rc-pag"><p>Nenhum aluno reclassificado nesta seleção. A reclassificação é marcada em '
+                   '<b>Resultado Final → ⚖️ Conselho</b>, no campo de frequência (só para quem está abaixo de 75%).</p></section>')
+    return HTMLResponse(f"""<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><title>Relatório de Reclassificação — {ano}</title>
+<style>{_COC_CSS_OFICIAL}
+  @media print {{ @page {{ size: A4 portrait; margin: 14mm; }} .rc-pag {{ break-after: page; }} .rc-pag:last-child {{ break-after: auto; }} }}
+  .rc-pag {{ max-width: 760px; margin: 0 auto; padding: 10px 18px; font-size: 12.5px; }}
+  .rc-pag h3 {{ text-align:center; font-size:14px; margin:14px 0 6px; }} .pc {{ text-align:center; font-weight:700; font-size:11.5px; }}
+  .al {{ font-size:14px; margin-top:18px; }} .li {{ display:flex; justify-content:space-between; gap:10px; }}
+  .rc-grid {{ display:grid; grid-template-columns: 1fr 1.2fr; gap:16px; }}
+  table.rc {{ width:100%; border-collapse:collapse; }} table.rc th, table.rc td {{ border:1px solid #333; padding:3px 6px; }}
+  table.rc td.c {{ text-align:center; width:80px; }}
+  .rc-box {{ border:1px solid #333; padding:10px 12px; }}
+  .lin {{ border-bottom:1px solid #333; height:24px; font-size:10px; color:#555; padding-top:10px; }}
+</style></head><body>
+<div class="acoes no-print"><button onclick="window.print()">🖨️ Imprimir / Salvar PDF</button></div>
+{paginas}
+</body></html>""")
+
+
+# ---------------- PARTICULARIDADES DOS ALUNOS (matrícula em curso etc.) ----------------
+@app.get("/conselho/particularidades", response_class=HTMLResponse)
+def coc_particularidades(request: Request, ano: Optional[int] = None, aluno_id: Optional[str] = None, msg: str = ""):
+    prof = get_current_professor(request)
+    if not _coc_eh_gestao(prof):
+        return RedirectResponse("/conselho", status_code=303)
+    conn = get_db()
+    if ano is None:
+        ano = _coc_ano_padrao(conn)
+    turmas = conn.execute("SELECT id, nome FROM turmas WHERE ano_letivo = ? ORDER BY nome", (ano,)).fetchall()
+    tnome = {t["id"]: str(t["nome"]) for t in turmas}
+    alvo = int(aluno_id) if aluno_id and str(aluno_id).isdigit() else None
+    parts = _coc_particularidades(conn, ano)
+    alunos_info = {}
+    if parts:
+        for r in conn.execute(f"SELECT id, nome, numero, turma_id FROM alunos WHERE id IN ({','.join('?' * len(parts))})", list(parts)):
+            alunos_info[r["id"]] = r
+    # sugestões: alunos com nota faltando em algum trimestre
+    sugestoes = []
+    for t in turmas:
+        for a in _rf_calcular_turma(conn, ano, t["id"])["alunos"]:
+            if a["resultado"] == "incompleto" and a["id"] not in parts:
+                faltas_txt = {}
+                for d in a["discs"]:
+                    for tr in d["faltam"]:
+                        faltas_txt.setdefault(tr, []).append(COC_ATA_ABREV.get(d["disc"], d["disc"]))
+                sugestoes.append((t["nome"], a, faltas_txt))
+    form_html = ""
+    if alvo:
+        al = conn.execute("SELECT a.id, a.nome, a.numero, t.nome AS turma_nome FROM alunos a JOIN turmas t ON t.id = a.turma_id WHERE a.id = ?",
+                          (alvo,)).fetchone()
+        if al:
+            pa = parts.get(alvo) or {"tri": {1, 2, 3}, "exc": {}, "data": "", "origem": "", "obs": ""}
+            tri_chk = "".join(f'<label style="margin:0;display:inline-flex;gap:4px;align-items:center;font-weight:600;"><input type="checkbox" name="tri" value="{t}"'
+                              f'{" checked" if t in pa["tri"] else ""}> {t}º trimestre</label>' for t in (1, 2, 3))
+            org = "".join(f'<option value="{k}"{" selected" if pa["origem"] == k else ""}>{html.escape(v)}</option>' for k, v in COC_ORIGENS.items())
+            exc_rows = "".join(
+                f'<tr><td style="padding:3px 8px;">{COC_NOME_COMPLETO[d]}</td>'
+                + "".join(f'<td style="text-align:center;"><input type="checkbox" name="exc_{html.escape(d)}" value="{t}"'
+                          f'{" checked" if t in pa["exc"].get(d, set()) else ""}></td>' for t in (1, 2, 3)) + '</tr>'
+                for d in COC_ATA_ORDEM)
+            form_html = f"""
+            <form method="post" action="/conselho/particularidades" class="card" style="padding:14px 16px;margin-bottom:16px;border:2px solid var(--accent);">
+              <input type="hidden" name="ano" value="{ano}"><input type="hidden" name="aluno_id" value="{alvo}">
+              <div style="font-weight:800;font-size:15px;margin-bottom:8px;">📌 {html.escape(al["nome"])} — Turma {html.escape(str(al["turma_nome"]))}, nº {al["numero"] if al["numero"] is not None else "—"}</div>
+              <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;">
+                <div>
+                  <label>Data da matrícula<input type="date" name="data_matricula" value="{pa["data"] or ""}"></label>
+                  <label>Origem<select name="origem">{org}</select></label>
+                  <div style="font-weight:600;font-size:13px;margin:6px 0 4px;">Trimestres em que foi avaliado(a) nesta escola</div>
+                  <div style="display:flex;gap:12px;flex-wrap:wrap;">{tri_chk}</div>
+                  <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px;">Ex.: veio de outra rede em agosto → marque só 2º e 3º. Aluno da rede com notas do
+                    1º trimestre no e-cidade → deixe os três marcados. A média e a frequência passam a usar só os trimestres marcados.</div>
+                </div>
+                <div>
+                  <div style="font-weight:600;font-size:13px;margin-bottom:4px;">Disciplina sem nota em algum trimestre (não entra na média dela)</div>
+                  <table style="font-size:12.5px;border-collapse:collapse;"><thead><tr><th style="text-align:left;padding:3px 8px;">Componente</th>
+                    <th>1º</th><th>2º</th><th>3º</th></tr></thead><tbody>{exc_rows}</tbody></table>
+                  <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px;">Ex.: Arte do 1º trimestre sem professor na disciplina.</div>
+                </div>
+              </div>
+              <label style="margin-top:8px;">Observação (vai para a ata; ex.: "Sem professor na disciplina", "Não foi avaliada no 2º trimestre")
+                <input type="text" name="observacao" maxlength="300" value="{html.escape(pa["obs"] or "")}"></label>
+              <div class="page-actions" style="margin-top:10px;">
+                <button type="submit" class="btn btn-primary">💾 Salvar particularidade</button>
+                {'<button type="submit" name="excluir" value="1" class="btn" style="color:var(--red);" onclick="return confirm(&quot;Apagar a particularidade deste aluno?&quot;);">🗑️ Apagar</button>' if alvo in parts else ''}
+                <a class="btn" href="/conselho/particularidades?ano={ano}">Cancelar</a>
+              </div>
+            </form>"""
+    conn.close()
+    linhas = ""
+    for aid, pa in sorted(parts.items(), key=lambda x: (tnome.get(alunos_info[x[0]]["turma_id"], "") if x[0] in alunos_info else "",
+                                                       (alunos_info[x[0]]["numero"] or 0) if x[0] in alunos_info else 0)):
+        al = alunos_info.get(aid)
+        if not al:
+            continue
+        exc = "; ".join(f'{COC_ATA_ABREV.get(d, d)}: sem {"/".join(f"{t}º" for t in sorted(ts))}' for d, ts in pa["exc"].items() if ts)
+        linhas += (f'<tr><td>{html.escape(tnome.get(al["turma_id"], "?"))}</td><td class="c">{al["numero"] if al["numero"] is not None else ""}</td>'
+                   f'<td><strong>{html.escape(al["nome"])}</strong></td><td>{_coc_data_br(pa["data"]) if pa["data"] else "—"}</td>'
+                   f'<td style="font-size:12px;">{html.escape(COC_ORIGENS.get(pa["origem"], "")) if pa["origem"] else "—"}</td>'
+                   f'<td style="font-size:12px;">{_coc_texto_trimestres(pa["tri"])}</td><td style="font-size:12px;">{html.escape(exc) or "—"}</td>'
+                   f'<td style="font-size:12px;">{html.escape(pa["obs"])}</td>'
+                   f'<td><a class="btn" style="padding:2px 10px;font-size:12px;" href="/conselho/particularidades?ano={ano}&aluno_id={aid}">✏️</a></td></tr>')
+    sug_html = ""
+    if sugestoes:
+        itens = "".join(
+            f'<li><strong>{html.escape(a["nome"])}</strong> ({html.escape(str(tn))}, nº {a["numero"] if a["numero"] is not None else "—"}) — falta nota: '
+            + "; ".join(f'{t}º tri ({", ".join(ds)})' for t, ds in sorted(ft.items()))
+            + f' · <a href="/conselho/particularidades?ano={ano}&aluno_id={a["id"]}">📌 registrar</a></li>'
+            for tn, a, ft in sugestoes)
+        sug_html = f"""
+        <div class="card" style="padding:12px 16px;margin-bottom:16px;border:1px solid #f59e0b;">
+          <div style="font-weight:700;margin-bottom:4px;">⏳ Alunos com nota faltando em algum trimestre ({len(sugestoes)})</div>
+          <div style="font-size:12px;color:var(--text-muted);margin-bottom:6px;">Se o aluno chegou no meio do ano ou não foi avaliado em algum trimestre/disciplina,
+            registre a particularidade. Se for nota que ainda vai ser lançada/importada, é só aguardar.</div>
+          <ul style="margin:0;padding-left:18px;font-size:13px;line-height:1.7;">{itens}</ul></div>"""
+    escolher = ""
+    content = f"""
+    <style>.pt-tab {{ width:100%; border-collapse:collapse; font-size:13px; }}
+      .pt-tab th {{ background:var(--bg-subtle); padding:6px 8px; text-align:left; font-size:12px; }}
+      .pt-tab td {{ padding:6px 8px; border-top:1px solid var(--border); }} .pt-tab .c {{ text-align:center; }}</style>
+    <div class="page-header"><h1>📌 Particularidades dos alunos ({ano})</h1>
+      <p class="subtitle">Alunos matriculados em curso, vindos de outra rede ou da rede, que não foram avaliados em algum trimestre ou ficaram sem nota em
+      alguma disciplina. O Resultado Final e as atas usam só os trimestres cursados (doc. Encerramento {ano}: “o cômputo das médias será feito com base
+      nas notas obtidas nos trimestres cursados na Unidade Escolar atual”) e o texto entra nas observações da ata.</p></div>
+    {'<div style="background:var(--green-bg);color:var(--green);border:1px solid var(--green);padding:10px 14px;border-radius:6px;margin-bottom:12px;font-size:13px;">Particularidade salva.</div>' if msg == "ok" else ''}
+    {form_html}
+    {sug_html}
+    <div class="card" style="padding:0;overflow-x:auto;">
+      <div style="padding:10px 14px;font-weight:700;">Particularidades registradas ({len(linhas and parts)})</div>
+      <table class="pt-tab"><thead><tr><th>Turma</th><th class="c">Nº</th><th>Aluno</th><th>Matrícula</th><th>Origem</th><th>Avaliação</th>
+        <th>Disciplina sem nota</th><th>Observação</th><th></th></tr></thead>
+      <tbody>{linhas or '<tr><td colspan="9" style="padding:12px;color:var(--text-muted);">Nenhuma ainda. Para registrar, use o link 📌 ao lado do aluno (aqui em cima, no Resultado Final ou na tela ⚖️ Conselho do aluno), ou procure o aluno abaixo.</td></tr>'}</tbody></table>
+    </div>
+    <form method="get" class="card" style="padding:12px 16px;margin-top:14px;display:flex;gap:10px;align-items:flex-end;flex-wrap:wrap;">
+      <input type="hidden" name="ano" value="{ano}">
+      <label style="margin:0;flex:1 1 320px;">Registrar para outro aluno (escolha)
+        <select name="aluno_id" id="pt-aluno"><option value="">— escolha a turma e o aluno —</option>{escolher}</select></label>
+      <button type="submit" class="btn">📌 Abrir</button>
+    </form>
+    <script>
+    fetch('/conselho/particularidades/alunos?ano={ano}').then(r => r.json()).then(function(lista) {{
+        var s = document.getElementById('pt-aluno');
+        lista.forEach(function(a) {{ var o = document.createElement('option'); o.value = a[0]; o.textContent = a[1]; s.appendChild(o); }});
+    }});
+    </script>"""
+    return HTMLResponse(render_page("Particularidades", content, active="conselho-particularidades"))
+
+
+@app.get("/conselho/particularidades/alunos")
+def coc_particularidades_alunos(request: Request, ano: int):
+    prof = get_current_professor(request)
+    if not _coc_eh_gestao(prof):
+        return JSONResponse([])
+    conn = get_db()
+    rows = conn.execute("""SELECT a.id, a.nome, a.numero, t.nome AS turma FROM alunos a JOIN turmas t ON t.id = a.turma_id
+                           WHERE t.ano_letivo = ? AND COALESCE(a.status,'ativo')='ativo' AND COALESCE(a.remanejado,0)=0
+                           ORDER BY t.nome, a.numero, a.nome""", (ano,)).fetchall()
+    conn.close()
+    return JSONResponse([[r["id"], f'{r["turma"]} · nº {r["numero"] if r["numero"] is not None else "—"} · {r["nome"]}'] for r in rows])
+
+
+@app.post("/conselho/particularidades")
+async def coc_particularidades_salvar(request: Request):
+    prof = get_current_professor(request)
+    if not _coc_eh_gestao(prof):
+        return RedirectResponse("/conselho", status_code=303)
+    form = await request.form()
+    ano = int(form.get("ano") or 0)
+    aid = int(form.get("aluno_id") or 0)
+    conn = get_db()
+    if form.get("excluir"):
+        conn.execute("DELETE FROM coc_particularidade WHERE aluno_id = ? AND ano = ?", (aid, ano))
+    else:
+        tri = sorted({int(t) for t in form.getlist("tri") if str(t) in ("1", "2", "3")}) or [1, 2, 3]
+        exc = {}
+        for d in COC_ATA_ORDEM:
+            ts = sorted({int(t) for t in form.getlist(f"exc_{d}") if str(t) in ("1", "2", "3")})
+            if ts:
+                exc[d] = ts
+        org = str(form.get("origem") or "")
+        org = org if org in COC_ORIGENS else ""
+        conn.execute("""INSERT INTO coc_particularidade (aluno_id, ano, data_matricula, origem, tri_avaliados, excecoes_json, observacao,
+                            atualizado_por, atualizado_em) VALUES (?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP)
+                        ON CONFLICT(aluno_id, ano) DO UPDATE SET data_matricula = excluded.data_matricula, origem = excluded.origem,
+                            tri_avaliados = excluded.tri_avaliados, excecoes_json = excluded.excecoes_json,
+                            observacao = excluded.observacao, atualizado_por = excluded.atualizado_por, atualizado_em = CURRENT_TIMESTAMP""",
+                     (aid, ano, str(form.get("data_matricula") or "")[:10] or None, org, ",".join(map(str, tri)),
+                      json.dumps(exc, ensure_ascii=False), " ".join(str(form.get("observacao") or "").split())[:300] or None, prof["id"]))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(f"/conselho/particularidades?ano={ano}&msg=ok", status_code=303)
+
+
+# ---------------- PAINEL DO CONSELHO DE CLASSE ----------------
+@app.get("/conselho", response_class=HTMLResponse)
+def coc_painel(request: Request, ano: Optional[int] = None):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    sou_gestao = _coc_eh_gestao(prof)
+    conn = get_db()
+    if ano is None:
+        ano = _coc_ano_padrao(conn)
+    turmas = conn.execute("SELECT id, nome FROM turmas WHERE ano_letivo = ? ORDER BY nome", (ano,)).fetchall()
+    linhas = ""
+    tot = {}
+    calcs = {}
+    for t in turmas:
+        calc = _rf_calcular_turma(conn, ano, t["id"])
+        al = calc["alunos"]
+        calcs[t["id"]] = al
+        c = {k: sum(1 for a in al if a["resultado"] == k) for k in RF_RESULTADOS}
+        freq_b = sum(1 for a in al if a.get("freq_baixa"))
+        for k, v in c.items():
+            tot[k] = tot.get(k, 0) + v
+        tot["freq"] = tot.get("freq", 0) + freq_b
+        aprov = c["aprovado"] + c["aprovado_rf"] + c["aprovado_conselho"] + c["fora"]  # AEE/parecer = aprovados
+        pend = c["recuperacao"] + c["conselho"] + c["incompleto"]
+        linhas += (f'<tr><td><strong>{html.escape(str(t["nome"]))}</strong></td><td class="c">{len(al)}</td><td class="c">{aprov}</td>'
+                   f'<td class="c">{c["aprovado_dep"]}</td><td class="c">{c["retido"]}</td>'
+                   f'<td class="c" style="{"color:#b45309;font-weight:700;" if pend else ""}">{pend}</td>'
+                   f'<td class="c" style="{"color:var(--red);font-weight:700;" if freq_b else ""}">{freq_b}</td>'
+                   f'<td><a href="/boletim/resultado-final?ano={ano}&turma_id={t["id"]}">Resultado</a>'
+                   + (f' · <a href="/conselho/ata?ano={ano}&turma_id={t["id"]}">Ata</a>' if sou_gestao else "") + '</td></tr>')
+    sintese_html = _coc_sintese_anos_html(conn, ano, turmas, calcs, sou_gestao, dict(request.query_params)) if turmas else ""
+    conn.close()
+    passos = [
+        ("📝", "Análise COC", "/boletim/analise", "Cada professor registra a análise da turma e, no 3º trimestre, a indicação de enturmação."),
+        ("👥", "Mapa de notas", "/boletim/estudantes", "Notas dos trimestres por turma (base do COC)."),
+        ("➕", "Soma dos trimestres", "/boletim/soma-trimestres", "Quanto falta para cada aluno chegar à média anual."),
+        ("🗓️", "Frequência", "/conselho/frequencia", "Reprovados por falta (abaixo de 75%) e alunos em atenção."),
+        ("🎓", "Resultado Final e Prova Final", "/boletim/resultado-final", "Médias anuais, lançamento da Prova Final, AP / AP-D / Rep."),
+    ]
+    if sou_gestao:
+        passos += [("📌", "Particularidades dos alunos", "/conselho/particularidades", "Matrícula em curso, trimestres avaliados, disciplina sem nota."),
+                   ("📄", "Reclassificação (Anexo III)", "/conselho/reclassificacoes", "Quem está abaixo de 75%, reclassificar e imprimir o Relatório de Reclassificação."),
+                   ("⚖️", "Decisões do Conselho", "/boletim/resultado-final", "Em cada aluno: aprovar alterando a nota, reclassificar, amparo legal."),
+                   ("📜", "Atas (Anexo II e III)", "/conselho/ata", "Ata do COC do 3º trimestre e Final preenchida e Relatório de Reclassificação."),
+                   ("🧭", "Enturmação do próximo ano", "/boletim/enturmacao", "Possível montagem das turmas a partir das indicações.")]
+    cards = "".join(f'<a href="{u}" class="coc-passo"><div class="coc-n">{i + 1}</div><div><div class="coc-t">{e} {t}</div>'
+                    f'<div class="coc-d">{d}</div></div></a>' for i, (e, t, u, d) in enumerate(passos))
+    content = f"""
+    <style>
+      .coc-passos {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(260px,1fr)); gap:10px; margin-bottom:18px; }}
+      .coc-passo {{ display:flex; gap:10px; align-items:flex-start; border:1px solid var(--border); border-radius:10px; padding:10px 12px;
+                   background:var(--card); text-decoration:none; color:inherit; }}
+      .coc-passo:hover {{ border-color:var(--accent); }}
+      .coc-n {{ width:26px; height:26px; border-radius:50%; background:var(--accent); color:#fff; display:flex; align-items:center;
+               justify-content:center; font-weight:800; flex:none; }}
+      .coc-t {{ font-weight:700; font-size:14px; }} .coc-d {{ font-size:12px; color:var(--text-muted); }}
+      .coc-tab {{ width:100%; border-collapse:collapse; font-size:13px; }}
+      .coc-tab th {{ background:var(--bg-subtle); padding:6px 8px; text-align:left; font-size:12px; }}
+      .coc-tab td {{ padding:6px 8px; border-top:1px solid var(--border); }} .coc-tab .c {{ text-align:center; }}
+    </style>
+    <div class="page-header"><h1>🏛️ Conselho de Classe — encerramento {ano}</h1>
+      <p class="subtitle">Tudo o que é usado no Conselho de Classe, na ordem de trabalho. Regras do documento “Procedimentos de Encerramento do
+      Ano Letivo {ano}” (SME — Anos Finais).</p></div>
+    <div class="coc-passos">{cards}</div>
+    <div class="card" style="padding:0;overflow-x:auto;">
+      <table class="coc-tab"><thead><tr><th>Turma</th><th class="c">Alunos</th><th class="c">Aprovados</th><th class="c">AP/D</th>
+        <th class="c">Reprovados</th><th class="c">Pendentes</th><th class="c">Freq. &lt; 75%</th><th></th></tr></thead>
+      <tbody>{linhas or '<tr><td colspan="8" style="padding:12px;">Nenhuma turma neste ano.</td></tr>'}</tbody></table>
+    </div>
+    <div class="tip" style="font-size:12px;margin-top:12px;">“Pendentes” = Prova Final sem nota, decisão do Conselho em aberto ou notas incompletas.</div>
+    {sintese_html}"""
+    return HTMLResponse(render_page("Conselho de Classe", content, active="conselho-painel"))
+
+
+# ---------- Síntese por ano de escolaridade e turno (organização das turmas do ano seguinte) — 14/12/2026 ----------
+COC_TURNOS = {"m": "Manhã", "t": "Tarde"}
+COC_APROVADOS = ("aprovado", "aprovado_rf", "aprovado_conselho")
+
+
+def _coc_turnos(conn, ano, turmas) -> dict:
+    """Turno de cada turma: o que a gestão marcou no painel (turmas.turno); se vazio, o do módulo de Horários (mesmo nome e ano)."""
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(turmas)")}
+    if "turno" not in cols:
+        conn.execute("ALTER TABLE turmas ADD COLUMN turno TEXT")
+        conn.commit()
+    out = {}
+    for t in turmas:
+        r = conn.execute("SELECT turno FROM turmas WHERE id = ?", (t["id"],)).fetchone()
+        tu = (r["turno"] if r else "") or ""
+        if not tu:
+            try:
+                h = conn.execute("SELECT turno FROM horario_turmas WHERE ano_letivo = ? AND nome = ?", (ano, str(t["nome"]))).fetchone()
+                tu = (h["turno"] if h else "") or ""
+            except Exception:
+                tu = ""
+        out[t["id"]] = tu if tu in COC_TURNOS else ""
+    return out
+
+
+def _coc_sintese_anos_html(conn, ano, turmas, calcs, sou_gestao, params=None) -> str:
+    turnos = _coc_turnos(conn, ano, turmas)
+    series = ["6°", "7°", "8°", "9°"]
+    chaves = ["turmas", "alunos", "aprov", "dep", "rec", "rep_poss", "pend", "ret", "fora"]
+
+    def vazio():
+        return {k: 0 for k in chaves}
+
+    def soma(dst, al, n_turmas=0):
+        dst["turmas"] += n_turmas
+        for a in al:
+            r = a["resultado"]
+            dst["alunos"] += 1
+            dst["aprov"] += r in COC_APROVADOS or r == "fora"  # AEE/parecer contam sempre como aprovados
+            dst["dep"] += r == "aprovado_dep"
+            dst["rec"] += r == "recuperacao"
+            # possível repetente: mais de 2 disciplinas em recuperação (a dependência só aceita até 2) — 14/12/2026
+            n_rec = sum(1 for d in a["discs"] if d["sit"] in ("rf_pendente", "reprovado_rf"))
+            dst["rep_poss"] += r in ("recuperacao", "conselho") and n_rec > 2
+            dst["pend"] += r in ("conselho", "incompleto")
+            dst["ret"] += r == "retido"
+            dst["fora"] += r == "fora"
+
+    por = {}  # (série, turno) -> contagem
+    for t in turmas:
+        se = _boletim_ano_da_turma(t["nome"])
+        if se not in series:
+            continue
+        soma(por.setdefault((se, turnos[t["id"]]), vazio()), calcs.get(t["id"], []), 1)
+
+    def linha(rot, c, estilo=""):
+        pct = f'{round((c["aprov"] + c["dep"]) / c["alunos"] * 100)}%' if c["alunos"] else "—"
+        return (f'<tr style="{estilo}"><td style="white-space:nowrap;">{rot}</td><td class="c">{c["turmas"]}</td><td class="c">{c["alunos"]}</td>'
+                f'<td class="c" style="color:#15803d;font-weight:700;">{c["aprov"]}</td><td class="c">{c["dep"]}</td>'
+                f'<td class="c" style="{"color:#b45309;font-weight:700;" if c["rec"] else ""}">{c["rec"]}</td>'
+                f'<td class="c" style="{"color:#be123c;font-weight:800;background:#fff1f2;" if c["rep_poss"] else ""}">{c["rep_poss"]}</td>'
+                f'<td class="c" style="{"color:#7c3aed;font-weight:700;" if c["pend"] else ""}">{c["pend"]}</td>'
+                f'<td class="c" style="{"color:var(--red);font-weight:700;" if c["ret"] else ""}">{c["ret"]}</td>'
+                f'<td class="c">{c["fora"]}</td><td class="c" style="font-weight:700;">{pct}</td></tr>')
+
+    corpo = ""
+    tot_turno = {tu: vazio() for tu in ("m", "t", "")}
+    tot_serie = {}
+    tot_geral = vazio()
+    for se in series:
+        tu_da_serie = [tu for tu in ("m", "t", "") if (se, tu) in por]
+        if not tu_da_serie:
+            continue
+        sub = vazio()
+        for tu in tu_da_serie:
+            c = por[(se, tu)]
+            corpo += linha(f'<span style="padding-left:14px;">{se} ano — {COC_TURNOS.get(tu, "<em>turno não informado</em>")}</span>', c)
+            for k in chaves:
+                sub[k] += c[k]
+                tot_turno[tu][k] += c[k]
+                tot_geral[k] += c[k]
+        tot_serie[se] = sub
+        corpo += linha(f"<strong>{se} ano — total</strong>", sub, "background:var(--bg-subtle);font-weight:700;")
+    rodape = "".join(linha(f"<strong>Total {COC_TURNOS.get(tu, 'sem turno')}</strong>", tot_turno[tu], "border-top:2px solid var(--border);")
+                     for tu in ("m", "t", "") if tot_turno[tu]["alunos"])
+    rodape += linha("<strong>TOTAL DA ESCOLA</strong>", tot_geral, "background:var(--bg-subtle);font-weight:800;border-top:2px solid var(--text);")
+
+    # projeção do ano seguinte: quem sobe + quem fica + novos da pré-matrícula
+    novos = {}
+    try:
+        for r in conn.execute("""SELECT ano_solicitado, COALESCE(turno_pref, '') AS tp, COUNT(*) AS n FROM prematriculas
+                                 WHERE ano_letivo = ? AND COALESCE(status, 'recebida') != 'cancelada' GROUP BY ano_solicitado, tp""", (ano + 1,)):
+            d = novos.setdefault(f'{r["ano_solicitado"]}°', {"n": 0, "manha": 0, "tarde": 0})
+            d["n"] += r["n"]
+            if r["tp"] in ("manha", "tarde"):
+                d[r["tp"]] += r["n"]
+    except Exception:
+        pass
+    proj = ""
+    previsao = {}
+    for i, se in enumerate(series):
+        ant = tot_serie.get(series[i - 1]) if i else None
+        cur = tot_serie.get(se, vazio())
+        sobem = (ant["aprov"] + ant["dep"]) if ant else 0
+        ficam = cur["ret"]
+        nv = novos.get(se, {"n": 0, "manha": 0, "tarde": 0})
+        incertos = ((ant["rec"] + ant["pend"]) if ant else 0) + cur["rec"] + cur["pend"]
+        minimo = sobem + ficam + nv["n"]
+        previsao[se] = {"min": minimo, "max": minimo + incertos, "novos": nv}
+        prev = f"{minimo}" if not incertos else f"{minimo} a {minimo + incertos}"
+        pref = f' <span style="font-size:11px;color:var(--text-muted);">(manhã {nv["manha"]} · tarde {nv["tarde"]})</span>' if nv["n"] else ""
+        proj += (f'<tr><td><strong>{se} ano {ano + 1}</strong></td>'
+                 f'<td class="c">{sobem if i else "—"}{f" <span style=font-size:11px;color:var(--text-muted);>(do {series[i - 1]})</span>" if i else ""}</td>'
+                 f'<td class="c">{ficam}</td><td class="c">{nv["n"]}{pref}</td>'
+                 f'<td class="c" style="{"color:#b45309;font-weight:700;" if incertos else ""}">{incertos}</td>'
+                 f'<td class="c" style="font-weight:800;font-size:14px;">{prev}</td></tr>')
+    concl = tot_serie.get("9°", vazio())
+    sem_turno = [t for t in turmas if _boletim_ano_da_turma(t["nome"]) in series and not turnos[t["id"]]]
+    form_turnos = ""
+    if sou_gestao:
+        sels = "".join(
+            f'<label style="display:inline-flex;align-items:center;gap:4px;margin:3px 10px 3px 0;font-size:12.5px;">{html.escape(str(t["nome"]))}'
+            f'<select name="turno_{t["id"]}" style="width:auto;padding:2px 6px;"><option value="">—</option>'
+            + "".join(f'<option value="{k}"{" selected" if turnos[t["id"]] == k else ""}>{v}</option>' for k, v in COC_TURNOS.items())
+           
