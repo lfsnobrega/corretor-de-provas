@@ -19520,6 +19520,27 @@ def _coc_sintese_anos_html(conn, ano, turmas, calcs, sou_gestao, params=None) ->
                 d[r["tp"]] += r["n"]
     except Exception:
         pass
+    # Cada ano tem turmas na manhã E na tarde: a previsão é feita por turno, mantendo o aluno no turno em que está
+    # (quem sobe vai para o ano seguinte no mesmo turno). Turmas sem turno informado entram na proporção manhã/tarde do ano.
+    def _por_turno(se):
+        m, t_, u = por.get((se, "m"), vazio()), por.get((se, "t"), vazio()), por.get((se, ""), vazio())
+        base = m["alunos"] + t_["alunos"]
+        fm = m["alunos"] / base if base else 0.5
+        return {"m": {k: m[k] + u[k] * fm for k in chaves}, "t": {k: t_[k] + u[k] * (1 - fm) for k in chaves}}
+    cap32 = {tu: COC_SALAS[tu][32] for tu in ("m", "t")}
+    frac_m = cap32["m"] / (cap32["m"] + cap32["t"])
+    prev_turno = {}
+    for i, se in enumerate(series):
+        cur_t = _por_turno(se)
+        ant_t = _por_turno(series[i - 1]) if i else None
+        nv = novos.get(se, {"n": 0, "manha": 0, "tarde": 0})
+        sem_pref = nv["n"] - nv["manha"] - nv["tarde"]
+        for tu in ("m", "t"):
+            sob = (ant_t[tu]["aprov"] + ant_t[tu]["dep"]) if ant_t else 0
+            fic = cur_t[tu]["ret"]
+            inc = ((ant_t[tu]["rec"] + ant_t[tu]["pend"]) if ant_t else 0) + cur_t[tu]["rec"] + cur_t[tu]["pend"]
+            nov = nv["manha" if tu == "m" else "tarde"] + sem_pref * (frac_m if tu == "m" else 1 - frac_m)
+            prev_turno[(se, tu)] = {"min": round(sob + fic + nov), "max": round(sob + fic + nov + inc)}
     proj = ""
     previsao = {}
     for i, se in enumerate(series):
@@ -19532,12 +19553,14 @@ def _coc_sintese_anos_html(conn, ano, turmas, calcs, sou_gestao, params=None) ->
         minimo = sobem + ficam + nv["n"]
         previsao[se] = {"min": minimo, "max": minimo + incertos, "novos": nv}
         prev = f"{minimo}" if not incertos else f"{minimo} a {minimo + incertos}"
+        _fx = lambda v: f'{v["min"]}' if v["min"] == v["max"] else f'{v["min"]}–{v["max"]}'
+        por_tu = f'manhã {_fx(prev_turno[(se, "m")])} · tarde {_fx(prev_turno[(se, "t")])}'
         pref = f' <span style="font-size:11px;color:var(--text-muted);">(manhã {nv["manha"]} · tarde {nv["tarde"]})</span>' if nv["n"] else ""
         proj += (f'<tr><td><strong>{se} ano {ano + 1}</strong></td>'
                  f'<td class="c">{sobem if i else "—"}{f" <span style=font-size:11px;color:var(--text-muted);>(do {series[i - 1]})</span>" if i else ""}</td>'
                  f'<td class="c">{ficam}</td><td class="c">{nv["n"]}{pref}</td>'
                  f'<td class="c" style="{"color:#b45309;font-weight:700;" if incertos else ""}">{incertos}</td>'
-                 f'<td class="c" style="font-weight:800;font-size:14px;">{prev}</td></tr>')
+                 f'<td class="c" style="font-weight:800;font-size:14px;">{prev}</td><td class="c" style="font-size:12.5px;white-space:nowrap;">{por_tu}</td></tr>')
     concl = tot_serie.get("9°", vazio())
     sem_turno = [t for t in turmas if _boletim_ano_da_turma(t["nome"]) in series and not turnos[t["id"]]]
     form_turnos = ""
@@ -19565,11 +19588,12 @@ def _coc_sintese_anos_html(conn, ano, turmas, calcs, sou_gestao, params=None) ->
       {form_turnos}
       <h3 style="margin:18px 0 4px;font-size:15px;">🧭 Previsão de estudantes por ano em {ano + 1}</h3>
       <p style="font-size:12.5px;color:var(--text-muted);margin:0 0 8px;">Sobem = aprovados (inclui AEE/parecer) + AP/D do ano anterior · Ficam = reprovados do próprio ano ·
-      Novos = pré-matrículas/matrículas de {ano + 1} (sem as canceladas, com o turno preferido) · “A definir” = em recuperação ou aguardando o Conselho
+      Novos = pré-matrículas/matrículas de {ano + 1} (sem as canceladas, pelo turno preferido; sem preferência, na proporção das salas) ·
+      “Por turno”: o aluno continua no turno em que está · “A definir” = em recuperação ou aguardando o Conselho
       (podem subir ou ficar), por isso a previsão aparece como faixa. {concl["aprov"] + concl["dep"]} estudante(s) do 9º ano concluem o Ensino Fundamental.</p>
       <div style="overflow-x:auto;"><table class="coc-tab"><thead><tr><th>Ano em {ano + 1}</th><th class="c">Sobem</th><th class="c">Ficam (retidos)</th>
-        <th class="c">Novos</th><th class="c">A definir</th><th class="c">Previsão de alunos</th></tr></thead><tbody>{proj}</tbody></table></div>
-      {_coc_distribuicao_html(ano + 1, previsao, params or {})}
+        <th class="c">Novos</th><th class="c">A definir</th><th class="c">Previsão de alunos</th><th class="c">Por turno</th></tr></thead><tbody>{proj}</tbody></table></div>
+      {_coc_distribuicao_html(ano + 1, prev_turno, params or {})}
     </div>"""
 
 
@@ -19586,152 +19610,156 @@ def _coc_dividir(n, k):
     return [base + 1] * resto + [base] * (k - resto)
 
 
-def _coc_distribuir(prev_n: dict, escolha: dict):
-    """prev_n = {'6°': alunos, ...}; escolha = {'6°': 'auto'|'m'|'t'}.
-    Devolve (plano, sobra, livres) — plano[(série, turno)] = [(alunos, lugares da sala), ...]; sobra = alunos sem sala por série."""
-    import itertools
+def _coc_distribuir(dem: dict):
+    """dem[(série, turno)] = alunos previstos. Todos os anos têm turmas nos dois turnos.
+    9º ano: salas de 20 do turno (se não couber, salas de 32). 6º, 7º e 8º: salas de 32.
+    Se faltar sala de 32 num turno e sobrar no outro, passa o MENOR número possível de alunos de um ano para o outro turno.
+    Devolve (plano, mudancas, sobra, livres): plano[(série, turno)] = [(alunos, lugares), ...]."""
+    n = {k: int(v) for k, v in dem.items()}
+    teto = lambda q, c: -(-q // c) if q > 0 else 0
+
+    def k20(tu):
+        return min(teto(n.get(("9°", tu), 0), 20), COC_SALAS[tu][20])
+
+    def resto9(tu):
+        return max(0, n.get(("9°", tu), 0) - 20 * k20(tu))
+
+    def usa32(tu):
+        return sum(teto(n.get((s, tu), 0), 32) for s in ("6°", "7°", "8°")) + teto(resto9(tu), 32)
+
+    mudancas = []
+    for _ in range(60):
+        excesso = {tu: usa32(tu) - COC_SALAS[tu][32] for tu in ("m", "t")}
+        mexeu = False
+        for de, para in (("m", "t"), ("t", "m")):
+            if excesso[de] <= 0 or excesso[para] >= 0:
+                continue
+            melhor = None
+            for s in ("6°", "7°", "8°"):
+                q = n.get((s, de), 0)
+                r = teto(q, 32)
+                if not r:
+                    continue
+                mover = q - 32 * (r - 1)  # quantos alunos saem para liberar 1 sala
+                ganho = teto(n.get((s, para), 0) + mover, 32) - teto(n.get((s, para), 0), 32)
+                if excesso[para] + ganho > 0:
+                    continue
+                if melhor is None or mover < melhor[0]:
+                    melhor = (mover, s)
+            if melhor:
+                mv, s = melhor
+                n[(s, de)] -= mv
+                n[(s, para)] = n.get((s, para), 0) + mv
+                mudancas.append((s, de, para, mv))
+                mexeu = True
+                break
+        if not mexeu:
+            break
+    # monta as turmas sala a sala
     livres = {tu: dict(v) for tu, v in COC_SALAS.items()}
-    plano = {}
-    sobra = {}
-    # 1) 9º ano nas salas de 20 lugares (as duas turnos, ou só o turno escolhido)
-    n9 = prev_n.get("9°", 0)
-    if n9:
-        turnos9 = [escolha.get("9°")] if escolha.get("9°") in ("m", "t") else ["m", "t"]
-        k20 = min(-(-n9 // 20), sum(livres[tu][20] for tu in turnos9))
-        cap20 = k20 * 20
-        no20 = min(n9, cap20)
-        # reparte as turmas de 20 entre os turnos (metade e metade, tarde fica com a sobra)
-        if len(turnos9) == 2:
-            km = min(livres["m"][20], k20 // 2)
-            kt = min(livres["t"][20], k20 - km)
-            km = k20 - kt
-            partes = {"m": km, "t": kt}
-        else:
-            partes = {turnos9[0]: k20}
-        tamanhos = _coc_dividir(no20, k20)
-        pos = 0
-        for tu, k in partes.items():
+    plano, sobra = {}, {}
+    for tu in ("m", "t"):
+        q9 = n.get(("9°", tu), 0)
+        k = k20(tu)
+        if k:
+            no20 = min(q9, 20 * k)
+            plano[("9°", tu)] = [(x, 20) for x in _coc_dividir(no20, k)]
+            livres[tu][20] -= k
+        for s in ("6°", "7°", "8°"):
+            q = n.get((s, tu), 0)
+            if q <= 0:
+                continue
+            k = min(teto(q, 32), livres[tu][32])
             if k:
-                plano[("9°", tu)] = [(t_, 20) for t_ in tamanhos[pos:pos + k]]
-                livres[tu][20] -= k
-                pos += k
-        resto9 = n9 - no20
-        if resto9:  # não coube nas salas de 20: usa salas de 32 no turno com mais salas livres
-            tu = turnos9[0] if len(turnos9) == 1 else max(("m", "t"), key=lambda x: livres[x][32])
-            k = min(-(-resto9 // 32), livres[tu][32])
-            if k:
-                plano[("9°", tu)] = plano.get(("9°", tu), []) + [(t_, 32) for t_ in _coc_dividir(min(resto9, 32 * k), k)]
+                cabe = min(q, 32 * k)
+                plano[(s, tu)] = [(x, 32) for x in _coc_dividir(cabe, k)]
                 livres[tu][32] -= k
-            if resto9 > 32 * k:
-                sobra["9°"] = resto9 - 32 * k
-    # 2) 6º, 7º e 8º nas salas de 32 — cada ano inteiro num turno, quando possível
-    outros = [s for s in ("6°", "7°", "8°") if prev_n.get(s, 0)]
-    precisa = {s: -(-prev_n[s] // 32) for s in outros}
-    melhor = None
-    for combo in itertools.product(("m", "t"), repeat=len(outros)):
-        if any(escolha.get(s) in ("m", "t") and escolha[s] != tu for s, tu in zip(outros, combo)):
-            continue
-        uso = {"m": 0, "t": 0}
-        for s, tu in zip(outros, combo):
-            uso[tu] += precisa[s]
-        if uso["m"] <= livres["m"][32] and uso["t"] <= livres["t"][32]:
-            # equilíbrio: ocupação parecida nos dois turnos
-            om = uso["m"] / max(livres["m"][32], 1)
-            ot = uso["t"] / max(livres["t"][32], 1)
-            nota = abs(om - ot)
-            if melhor is None or nota < melhor[0]:
-                melhor = (nota, combo)
-    if melhor:
-        for s, tu in zip(outros, melhor[1]):
-            plano[(s, tu)] = [(t_, 32) for t_ in _coc_dividir(prev_n[s], precisa[s])]
-            livres[tu][32] -= precisa[s]
-    else:
-        # não cabe com cada ano inteiro num turno: divide os anos entre os turnos (escolhas respeitadas primeiro)
-        ordem = sorted(outros, key=lambda s: 0 if escolha.get(s) in ("m", "t") else 1)
-        for s in ordem:
-            faltam = prev_n[s]
-            turnos_s = [escolha[s]] if escolha.get(s) in ("m", "t") else sorted(("m", "t"), key=lambda x: -livres[x][32])
-            for tu in turnos_s + [x for x in ("m", "t") if x not in turnos_s]:
-                if faltam <= 0:
-                    break
-                k = min(-(-faltam // 32), livres[tu][32])
-                if k:
-                    n_aqui = min(faltam, 32 * k)
-                    plano[(s, tu)] = plano.get((s, tu), []) + [(t_, 32) for t_ in _coc_dividir(n_aqui, k)]
-                    livres[tu][32] -= k
-                    faltam -= n_aqui
-            if faltam > 0:
-                sobra[s] = faltam
-    return plano, sobra, livres
+            if q > 32 * k:
+                sobra[(s, tu)] = q - 32 * k
+        r9 = resto9(tu)
+        if r9:
+            k = min(teto(r9, 32), livres[tu][32])
+            if k:
+                plano[("9°", tu)] = plano.get(("9°", tu), []) + [(x, 32) for x in _coc_dividir(min(r9, 32 * k), k)]
+                livres[tu][32] -= k
+            if r9 > 32 * k:
+                sobra[("9°", tu)] = r9 - 32 * k
+    return plano, mudancas, sobra, livres
 
 
-def _coc_distribuicao_html(ano_prox, previsao: dict, params: dict) -> str:
-    if not previsao:
+def _coc_distribuicao_html(ano_prox, prev_turno: dict, params: dict) -> str:
+    if not prev_turno:
         return ""
     cenario = params.get("cenario") if params.get("cenario") in ("min", "max") else "max"
-    escolha = {s: params.get(f"t{s[0]}", "auto") for s in ("6°", "7°", "8°", "9°")}
-    prev_n = {s: v[cenario] for s, v in previsao.items()}
-    plano, sobra, livres = _coc_distribuir(prev_n, escolha)
+    dem = {k: v[cenario] for k, v in prev_turno.items()}
+    plano, mudancas, sobra, livres = _coc_distribuir(dem)
     nomes_turno = {"m": "Manhã", "t": "Tarde"}
     linhas = ""
     resumo = {tu: {"salas": 0, "lugares": 0, "alunos": 0} for tu in ("m", "t")}
     for s in ("6°", "7°", "8°", "9°"):
-        n = prev_n.get(s, 0)
-        if not n:
+        total_s = dem.get((s, "m"), 0) + dem.get((s, "t"), 0)
+        if not total_s:
             continue
-        celulas = []
-        cap_s = 0
+        cel = {}
+        n_turmas = 0
+        vagas = 0
         for tu in ("m", "t"):
             tur = plano.get((s, tu), [])
-            if not tur:
-                continue
-            turmas_txt = " · ".join(f'<span style="white-space:nowrap;"><strong>{s[0]}{(1 if tu == "m" else 5) + i:02d}</strong>: {t_}/{c}</span>'
-                                    for i, (t_, c) in enumerate(tur))
+            n_turmas += len(tur)
+            vagas += sum(c - x for x, c in tur)
             resumo[tu]["salas"] += len(tur)
             resumo[tu]["lugares"] += sum(c for _, c in tur)
-            resumo[tu]["alunos"] += sum(t_ for t_, _ in tur)
-            cap_s += sum(c for _, c in tur)
-            celulas.append(f'<div><span style="font-weight:700;">{nomes_turno[tu]}</span> — {len(tur)} turma(s): {turmas_txt}</div>')
-        alerta = f'<div style="color:var(--red);font-weight:700;">⚠️ {sobra[s]} aluno(s) sem sala — faltam salas!</div>' if sobra.get(s) else ""
-        linhas += (f'<tr><td><strong>{s} ano</strong></td><td class="c">{n}</td><td class="c">{sum(len(plano.get((s, tu), [])) for tu in ("m", "t"))}</td>'
-                   f'<td style="font-size:12.5px;">{"".join(celulas)}{alerta}</td><td class="c">{cap_s - (n - sobra.get(s, 0))}</td></tr>')
+            resumo[tu]["alunos"] += sum(x for x, _ in tur)
+            inicio = 1 if tu == "m" else 1 + len(plano.get((s, "m"), []))
+            txt = "<br>".join(f'<strong>{s[0]}{inicio + i:02d}</strong>: {x}/{c}' for i, (x, c) in enumerate(tur)) or '<span style="color:var(--text-muted);">—</span>'
+            if sobra.get((s, tu)):
+                txt += f'<div style="color:var(--red);font-weight:700;">⚠️ {sobra[(s, tu)]} sem sala</div>'
+            cel[tu] = (f'<div style="font-size:11.5px;color:var(--text-muted);">{sum(x for x, _ in tur)} alunos · {len(tur)} turma(s)</div>'
+                       f'<div style="font-size:12.5px;line-height:1.5;">{txt}</div>')
+        linhas += (f'<tr><td><strong>{s} ano</strong></td><td class="c">{total_s}</td><td class="c">{n_turmas}</td>'
+                   f'<td>{cel["m"]}</td><td>{cel["t"]}</td><td class="c">{vagas}</td></tr>')
     resumo_html = ""
     for tu in ("m", "t"):
         tot_salas = sum(COC_SALAS[tu].values())
         tot_lug = sum(k * v for k, v in COC_SALAS[tu].items())
         r = resumo[tu]
-        ociosas = tot_salas - r["salas"]
+        livres_tu = tot_salas - r["salas"]
         resumo_html += (f'<div style="flex:1 1 300px;border:1px solid var(--border);border-radius:10px;padding:10px 12px;">'
                         f'<div style="font-size:12px;font-weight:700;color:var(--text-muted);">🏫 {nomes_turno[tu].upper()} — {COC_SALAS[tu][20]} salas de 20 (9º) + {COC_SALAS[tu][32]} de 32</div>'
                         f'<div style="font-size:22px;font-weight:800;margin:2px 0;">{r["salas"]} de {tot_salas} salas ocupadas</div>'
                         f'<div style="font-size:12px;color:var(--text-muted);">{r["alunos"]} alunos em {r["lugares"]} lugares das turmas formadas '
                         f'({round(r["alunos"] / r["lugares"] * 100) if r["lugares"] else 0}% de ocupação) · {tot_lug} lugares no turno · '
-                        f'<strong style="color:{"#15803d" if ociosas >= 0 else "var(--red)"};">{ociosas} sala(s) livre(s)</strong> '
-                        f'(livres: {livres[tu][20]} de 20 e {livres[tu][32]} de 32)</div></div>')
-    def sel(s):
-        v = escolha.get(s, "auto")
-        return (f'<label style="display:inline-flex;gap:4px;align-items:center;margin:0 12px 4px 0;font-size:12.5px;">{s} ano'
-                f'<select name="t{s[0]}" style="width:auto;padding:2px 6px;">'
-                + "".join(f'<option value="{k}"{" selected" if v == k else ""}>{r}</option>' for k, r in (("auto", "automático"), ("m", "Manhã"), ("t", "Tarde")))
-                + '</select></label>')
+                        f'<strong style="color:#15803d;">{livres_tu} sala(s) livre(s)</strong> (de 20: {livres[tu][20]} · de 32: {livres[tu][32]})</div></div>')
+    avisos = ""
+    if mudancas:
+        agrup = {}
+        for s, de, para, mv in mudancas:
+            agrup[(s, de, para)] = agrup.get((s, de, para), 0) + mv
+        itens = "".join(f"<li><strong>{mv} aluno(s) do {s} ano</strong> precisam passar da <strong>{nomes_turno[de].lower()}</strong> para a "
+                        f"<strong>{nomes_turno[para].lower()}</strong></li>" for (s, de, para), mv in agrup.items())
+        avisos += ('<div style="background:#fffbeb;border:1px solid #f59e0b;color:#92400e;padding:8px 12px;border-radius:6px;margin-bottom:8px;font-size:13px;">'
+                   f'🔁 Para caber nas salas, foi preciso mudar alunos de turno:<ul style="margin:4px 0 0 18px;">{itens}</ul>'
+                   '<span style="font-size:12px;">Sugestão: priorizar quem pediu troca de turno ou quem mora mais perto.</span></div>')
     total_sobra = sum(sobra.values())
+    if total_sobra:
+        avisos += (f'<div style="background:#fef2f2;border:1px solid #fca5a5;color:#991b1b;padding:8px 12px;border-radius:6px;margin-bottom:8px;font-size:13px;">'
+                   f'⚠️ <strong>{total_sobra} aluno(s) não cabem</strong> nas salas da escola neste cenário — será preciso rever a capacidade, as salas ou o atendimento.</div>')
     return f"""
       <h3 style="margin:20px 0 4px;font-size:15px;">🏫 Distribuição das turmas de {ano_prox} pelas salas</h3>
       <p style="font-size:12.5px;color:var(--text-muted);margin:0 0 8px;">Salas: <strong>Manhã</strong> {COC_SALAS["m"][20]} de 20 lugares (9º ano) + {COC_SALAS["m"][32]} de 32 ·
-      <strong>Tarde</strong> {COC_SALAS["t"][20]} de 20 lugares (9º ano) + {COC_SALAS["t"][32]} de 32. O 9º ano ocupa primeiro as salas de 20 (se não couber, usa salas de 32);
-      6º, 7º e 8º ficam nas salas de 32, cada ano inteiro num turno sempre que possível, equilibrando a ocupação dos dois turnos. Os alunos são divididos
-      por igual entre as turmas (ex.: 95 em 3 turmas = 32, 32 e 31). Números das turmas: 01–04 manhã, 05 em diante tarde (só sugestão).</p>
+      <strong>Tarde</strong> {COC_SALAS["t"][20]} de 20 lugares (9º ano) + {COC_SALAS["t"][32]} de 32. Todos os anos têm turmas nos dois turnos e cada aluno continua no
+      turno em que está (quem sobe vai para o ano seguinte no mesmo turno). O 9º ano ocupa primeiro as salas de 20 do seu turno (se não couber, usa salas de 32);
+      6º, 7º e 8º ficam nas salas de 32. Se faltar sala num turno e sobrar no outro, o sistema passa o <strong>menor número possível</strong> de alunos para o outro turno.
+      Em cada turno os alunos são divididos por igual entre as turmas (ex.: 95 em 3 turmas = 32, 32 e 31). Números das turmas: só sugestão (manhã primeiro).</p>
       <form method="get" action="/conselho" style="display:flex;flex-wrap:wrap;align-items:center;gap:4px 14px;margin-bottom:8px;font-size:12.5px;">
         <input type="hidden" name="ano" value="{ano_prox - 1}">
         <label style="display:inline-flex;gap:4px;align-items:center;margin:0;">Cenário
-          <select name="cenario" style="width:auto;padding:2px 6px;"><option value="max"{" selected" if cenario == "max" else ""}>máximo (todos os “a definir” ficam/sobem)</option>
-          <option value="min"{" selected" if cenario == "min" else ""}>mínimo (sem os “a definir”)</option></select></label>
-        <span>Turno de cada ano:</span>{"".join(sel(s) for s in ("6°", "7°", "8°", "9°"))}
-        <button class="btn" style="padding:3px 12px;font-size:12.5px;">🔄 Recalcular</button></form>
+          <select name="cenario" style="width:auto;padding:2px 6px;" onchange="this.form.submit()"><option value="max"{" selected" if cenario == "max" else ""}>máximo (todos os “a definir” ocupam vaga)</option>
+          <option value="min"{" selected" if cenario == "min" else ""}>mínimo (só os alunos já certos)</option></select></label></form>
       <div style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:10px;">{resumo_html}</div>
-      {f'<div style="background:#fef2f2;border:1px solid #fca5a5;color:#991b1b;padding:8px 12px;border-radius:6px;margin-bottom:8px;font-size:13px;">⚠️ <strong>{total_sobra} aluno(s) não cabem</strong> nas salas da escola neste cenário — será preciso rever a capacidade, as salas ou o atendimento.</div>' if total_sobra else ""}
+      {avisos}
       <div style="overflow-x:auto;"><table class="coc-tab"><thead><tr><th>Ano em {ano_prox}</th><th class="c">Alunos previstos<br><span style="font-weight:400;">({"máximo" if cenario == "max" else "mínimo"})</span></th>
-        <th class="c">Turmas</th><th>Turmas por turno — alunos/lugares</th><th class="c">Vagas<br>sobrando</th></tr></thead><tbody>{linhas}</tbody></table></div>"""
+        <th class="c">Turmas</th><th>☀️ Manhã — alunos/lugares</th><th>🌙 Tarde — alunos/lugares</th><th class="c">Vagas<br>sobrando</th></tr></thead><tbody>{linhas}</tbody></table></div>"""
 
 
 @app.post("/conselho/turnos")
