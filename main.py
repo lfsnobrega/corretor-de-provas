@@ -16600,6 +16600,7 @@ BOLETIM_FINAL_APROVADO = ("aprovado", "aprovado_rf", "aprovado_conselho", "aprov
 
 
 BOLETIM_LIMITE_ALERTA_FALTAS = 60  # acima disso, alerta à família (6º, 7º e 8º ano) — 14/12/2026
+BOLETIM_LIMITE_PARABENS_FALTAS = 50  # abaixo disso (faltas do ano), parabéns pela frequência — todos os anos — 14/12/2026
 
 
 def _boletim_final_html(rfa, nome, ano, nono=False, alerta_faltas=False):
@@ -16687,10 +16688,25 @@ def _boletim_final_html(rfa, nome, ano, nono=False, alerta_faltas=False):
             det.append(f"frequência de {_rf_fmt(freq, 1)}%")
         if abon:
             det.append(f"{abon} abonada(s) por atestado médico")
-        mensagem += f"""
+        if faltas == 0:
+            # frequência perfeita
+            mensagem += f"""
+            <div style="background:#ecfdf5; border:1.5px solid #10b981; border-radius:8px; padding:4px 10px; margin-bottom:6px; font-size:10.8px; line-height:1.4;">
+                🏅 <strong>Frequência exemplar!</strong> Em {ano}, {primeiro} <strong>não teve nenhuma falta</strong>. Parabéns pela assiduidade e pelo
+                compromisso ao longo de todo o ano letivo — e parabéns à família, que garantiu essa presença diária na escola!
+            </div>"""
+        elif faltas < BOLETIM_LIMITE_PARABENS_FALTAS:
+            # menos de 50 faltas no ano: parabéns pela frequência (14/12/2026)
+            mensagem += f"""
+            <div style="background:#ecfdf5; border:1.5px solid #10b981; border-radius:8px; padding:4px 10px; margin-bottom:6px; font-size:10.8px; line-height:1.4;">
+                🏅 <strong>Parabéns pela frequência!</strong> Em {ano}, {primeiro} teve apenas <strong>{faltas} falta(s)</strong> no ano{(" (" + "; ".join(det) + ")") if det else ""}.
+                Estar presente na escola todos os dias faz toda a diferença na aprendizagem. Continue assim em {prox}!
+            </div>"""
+        else:
+            mensagem += f"""
             <div style="background:#f8fafc; border:1px solid #cbd5e1; border-radius:8px; padding:4px 10px; margin-bottom:6px; font-size:10.5px; line-height:1.35;">
                 📅 <strong>Recado sobre a frequência:</strong> em {ano}, {primeiro} teve <strong>{faltas} falta(s)</strong> no ano{(" (" + "; ".join(det) + ")") if det else ""}.
-                {"A presença diária é fundamental para a aprendizagem — contamos com a família para garantir a frequência em " + str(prox) + "." if liquidas else "Parabéns pela assiduidade!"}
+                A presença diária é fundamental para a aprendizagem — contamos com a família para garantir a frequência em {prox}.
             </div>"""
         if alerta_faltas and liquidas > BOLETIM_LIMITE_ALERTA_FALTAS:
             mensagem += f"""
