@@ -16599,14 +16599,19 @@ def _boletim_abono_html(ab, faltas_total):
 BOLETIM_FINAL_APROVADO = ("aprovado", "aprovado_rf", "aprovado_conselho", "aprovado_dep")
 
 
-def _boletim_final_html(rfa, nome, ano, nono=False):
+BOLETIM_LIMITE_ALERTA_FALTAS = 60  # acima disso, alerta à família (6º, 7º e 8º ano) — 14/12/2026
+
+
+def _boletim_final_html(rfa, nome, ano, nono=False, alerta_faltas=False):
     """Peças do boletim de Resultado Final (3º trimestre — 14/12/2026): selo do resultado, quadro da recuperação,
     cartão no lugar do estado emocional e a mensagem para o(a) estudante e a família, conforme a proficiência do ano.
     Proficiência: nível SAEB (N1–N4) da média anual de cada disciplina numérica.
       • maioria (mais da metade) em Adequado + Avançado → parabéns, entre os melhores da escola, parabéns à família;
       • ao menos 1/4 das disciplinas em Adequado/Avançado (mistura Básico + Adequado) → elogio, “tem tudo para brilhar” com mais apoio da família;
       • o resto (predominância do Básico) → apesar da aprovação, mais dedicação e maior apoio familiar.
-    9º ano aprovado (nono=True): além da mensagem da proficiência, votos de boa sorte na nova caminhada em outra escola (14/12/2026)."""
+    9º ano aprovado (nono=True): além da mensagem da proficiência, votos de boa sorte na nova caminhada em outra escola (14/12/2026).
+    Recado de frequência para todos (faltas do ano) e, no 6º, 7º e 8º ano (alerta_faltas=True), alerta à família quando as faltas
+    do ano (sem contar as abonadas por atestado médico) passam de BOLETIM_LIMITE_ALERTA_FALTAS (14/12/2026)."""
     if not rfa:
         return None
     res = rfa["resultado"]
@@ -16668,13 +16673,38 @@ def _boletim_final_html(rfa, nome, ano, nono=False):
             estilo = ("#fff7ed", "#ea580c", "💪")
     if mensagem:
         mensagem = f"""
-            <div style="background:{estilo[0]}; border:1.5px solid {estilo[1]}; border-radius:8px; padding:9px 12px; margin-bottom:10px; font-size:12px; line-height:1.5; display:flex; gap:10px; align-items:flex-start;">
-                <div style="font-size:24px; line-height:1;">{estilo[2]}</div><div>{mensagem}</div>
+            <div style="background:{estilo[0]}; border:1.5px solid {estilo[1]}; border-radius:8px; padding:6px 10px; margin-bottom:6px; font-size:11px; line-height:1.4; display:flex; gap:8px; align-items:flex-start;">
+                <div style="font-size:20px; line-height:1;">{estilo[2]}</div><div>{mensagem}</div>
+            </div>"""
+    # recado de frequência (todos) + alerta de faltas (6º ao 8º ano)
+    if res != "saida" and rfa.get("faltas") is not None:
+        faltas = int(rfa.get("faltas") or 0)
+        abon = min(int(rfa.get("abono") or 0), faltas)
+        liquidas = faltas - abon
+        freq = rfa.get("freq")
+        det = []
+        if freq is not None:
+            det.append(f"frequência de {_rf_fmt(freq, 1)}%")
+        if abon:
+            det.append(f"{abon} abonada(s) por atestado médico")
+        mensagem += f"""
+            <div style="background:#f8fafc; border:1px solid #cbd5e1; border-radius:8px; padding:4px 10px; margin-bottom:6px; font-size:10.5px; line-height:1.35;">
+                📅 <strong>Recado sobre a frequência:</strong> em {ano}, {primeiro} teve <strong>{faltas} falta(s)</strong> no ano{(" (" + "; ".join(det) + ")") if det else ""}.
+                {"A presença diária é fundamental para a aprendizagem — contamos com a família para garantir a frequência em " + str(prox) + "." if liquidas else "Parabéns pela assiduidade!"}
+            </div>"""
+        if alerta_faltas and liquidas > BOLETIM_LIMITE_ALERTA_FALTAS:
+            mensagem += f"""
+            <div style="background:#fef2f2; border:2px solid #dc2626; border-radius:8px; padding:6px 10px; margin-bottom:6px; font-size:10.8px; line-height:1.4; display:flex; gap:8px; align-items:flex-start;">
+                <div style="font-size:18px; line-height:1;">⚠️</div><div><strong style="color:#b91c1c;">ALERTA À FAMÍLIA — EXCESSO DE FALTAS.</strong>
+                {primeiro} teve <strong>{liquidas} faltas</strong> em {ano}{" (sem contar as abonadas por atestado)" if abon else ""}, número muito acima do aceitável.
+                Informamos que, no próximo ano letivo, a <strong>família será responsabilizada</strong>, juntamente com os <strong>órgãos de acompanhamento
+                da criança e do adolescente</strong> (Conselho Tutelar), pelo elevado número de faltas, sendo chamada a prestar <strong>esclarecimentos
+                perante a autoridade judiciária</strong> (Estatuto da Criança e do Adolescente — Lei nº 8.069/1990, art. 56, II).</div>
             </div>"""
     if nono and res in BOLETIM_FINAL_APROVADO:
         mensagem += f"""
-            <div style="background:#f0f9ff; border:1.5px solid #0284c7; border-radius:8px; padding:9px 12px; margin-bottom:10px; font-size:12px; line-height:1.5; display:flex; gap:10px; align-items:flex-start;">
-                <div style="font-size:24px; line-height:1;">🎓</div><div><strong>Boa sorte na nova caminhada, {primeiro}!</strong> Você conclui o Ensino Fundamental
+            <div style="background:#f0f9ff; border:1.5px solid #0284c7; border-radius:8px; padding:6px 10px; margin-bottom:6px; font-size:11px; line-height:1.4; display:flex; gap:8px; align-items:flex-start;">
+                <div style="font-size:20px; line-height:1;">🎓</div><div><strong>Boa sorte na nova caminhada, {primeiro}!</strong> Você conclui o Ensino Fundamental
                 na E.M. Walmir de Freitas Monteiro e segue agora para uma nova escola. Foi uma alegria acompanhar o seu crescimento até aqui.
                 Desejamos muito sucesso nos estudos e nos seus sonhos — leve com você tudo o que aprendeu e saiba que esta escola sempre
                 será a sua casa. <strong>Boa sorte!</strong></div>
@@ -16853,7 +16883,10 @@ def gerar_boletim_individual(ano: int, turma_id: str, aluno_id: Optional[str] = 
 
         media_geral_str = _rf_fmt(e["media_geral"]) if e["media_geral"] is not None else "—"
 
-        bloco_final = (_boletim_final_html(rf_bol.get(e["id"]), e["nome"], ano, nono=_boletim_ano_da_turma(turma["nome"]) == "9°")
+        _serie = _boletim_ano_da_turma(turma["nome"])
+        if modo_final:  # boletim final tem mais recados: tabela mais compacta para caber numa folha A4
+            linhas_disc = linhas_disc.replace("padding:6px 8px;", "padding:3px 8px;")
+        bloco_final = (_boletim_final_html(rf_bol.get(e["id"]), e["nome"], ano, nono=_serie == "9°", alerta_faltas=_serie in ("6°", "7°", "8°"))
                        if modo_final else None)
         if bloco_final:
             situacao_html = bloco_final["selo"]
@@ -16868,7 +16901,7 @@ def gerar_boletim_individual(ano: int, turma_id: str, aluno_id: Optional[str] = 
             mensagem_final_html = ""
 
         quebra = "page-break-after: always;" if i < len(dados_turma) - 1 else ""
-        paginas_html += f"""
+        _pagina = f"""
         <div style="{quebra} padding:14px 20px; font-family: Helvetica, Arial, sans-serif; max-width:760px; margin:0 auto; font-size:12px;">
             <div style="display:flex; align-items:center; justify-content:center; gap:12px; margin-bottom:4px;">
                 <img src="/static/imagens/logo_walmir.png" alt="" style="height:38px; width:auto;">
@@ -16937,6 +16970,12 @@ def gerar_boletim_individual(ano: int, turma_id: str, aluno_id: Optional[str] = 
             </div>
         </div>
         """
+        if modo_final:  # boletim final (mais recados): margens e escala SAEB mais enxutas para caber numa folha A4
+            _pagina = (_pagina.replace("padding:14px 20px; font-family", "padding:4px 20px; font-family", 1)
+                       .replace("padding:3px 5px;", "padding:1px 5px;")
+                       .replace("margin:10px 0 6px 0;", "margin:6px 0 4px 0;")
+                       .replace("padding-top:5px; margin-top:8px;", "padding-top:3px; margin-top:4px;"))
+        paginas_html += _pagina
 
     html_completo = f"""<!DOCTYPE html>
 <html lang="pt-BR"><head><meta charset="utf-8">
