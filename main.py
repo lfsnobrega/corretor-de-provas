@@ -16599,13 +16599,14 @@ def _boletim_abono_html(ab, faltas_total):
 BOLETIM_FINAL_APROVADO = ("aprovado", "aprovado_rf", "aprovado_conselho", "aprovado_dep")
 
 
-def _boletim_final_html(rfa, nome, ano):
+def _boletim_final_html(rfa, nome, ano, nono=False):
     """Peças do boletim de Resultado Final (3º trimestre — 14/12/2026): selo do resultado, quadro da recuperação,
     cartão no lugar do estado emocional e a mensagem para o(a) estudante e a família, conforme a proficiência do ano.
     Proficiência: nível SAEB (N1–N4) da média anual de cada disciplina numérica.
       • maioria (mais da metade) em Adequado + Avançado → parabéns, entre os melhores da escola, parabéns à família;
       • ao menos 1/4 das disciplinas em Adequado/Avançado (mistura Básico + Adequado) → elogio, “tem tudo para brilhar” com mais apoio da família;
-      • o resto (predominância do Básico) → apesar da aprovação, mais dedicação e maior apoio familiar."""
+      • o resto (predominância do Básico) → apesar da aprovação, mais dedicação e maior apoio familiar.
+    9º ano aprovado (nono=True): além da mensagem da proficiência, votos de boa sorte na nova caminhada em outra escola (14/12/2026)."""
     if not rfa:
         return None
     res = rfa["resultado"]
@@ -16669,6 +16670,14 @@ def _boletim_final_html(rfa, nome, ano):
         mensagem = f"""
             <div style="background:{estilo[0]}; border:1.5px solid {estilo[1]}; border-radius:8px; padding:9px 12px; margin-bottom:10px; font-size:12px; line-height:1.5; display:flex; gap:10px; align-items:flex-start;">
                 <div style="font-size:24px; line-height:1;">{estilo[2]}</div><div>{mensagem}</div>
+            </div>"""
+    if nono and res in BOLETIM_FINAL_APROVADO:
+        mensagem += f"""
+            <div style="background:#f0f9ff; border:1.5px solid #0284c7; border-radius:8px; padding:9px 12px; margin-bottom:10px; font-size:12px; line-height:1.5; display:flex; gap:10px; align-items:flex-start;">
+                <div style="font-size:24px; line-height:1;">🎓</div><div><strong>Boa sorte na nova caminhada, {primeiro}!</strong> Você conclui o Ensino Fundamental
+                na E.M. Walmir de Freitas Monteiro e segue agora para uma nova escola. Foi uma alegria acompanhar o seu crescimento até aqui.
+                Desejamos muito sucesso nos estudos e nos seus sonhos — leve com você tudo o que aprendeu e saiba que esta escola sempre
+                será a sua casa. <strong>Boa sorte!</strong></div>
             </div>"""
     return {"selo": selo, "card": card, "recuperacao": recuperacao, "mensagem": mensagem}
 
@@ -16844,7 +16853,8 @@ def gerar_boletim_individual(ano: int, turma_id: str, aluno_id: Optional[str] = 
 
         media_geral_str = _rf_fmt(e["media_geral"]) if e["media_geral"] is not None else "—"
 
-        bloco_final = _boletim_final_html(rf_bol.get(e["id"]), e["nome"], ano) if modo_final else None
+        bloco_final = (_boletim_final_html(rf_bol.get(e["id"]), e["nome"], ano, nono=_boletim_ano_da_turma(turma["nome"]) == "9°")
+                       if modo_final else None)
         if bloco_final:
             situacao_html = bloco_final["selo"]
             alerta_repetente_html = bloco_final["recuperacao"]
