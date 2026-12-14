@@ -13479,6 +13479,7 @@ def _ecidade_parse_csv(content_bytes):
     def _norm(x):
         return " ".join(str(x or "").replace('"', "").split()).upper()
 
+    import html as _html_ec
     linhas = texto.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     avisos = []
 
@@ -13597,14 +13598,21 @@ def _ecidade_parse_csv(content_bytes):
                            "notas": {canon: "PD" for _, canon in ECIDADE_COLUNAS_DISCIPLINA},
                            "faltas": {canon: None for _, canon in ECIDADE_COLUNAS_DISCIPLINA}, "tf": None, "pd": True})
 
-    # notas em branco por disciplina (o professor ainda não lançou no e-cidade)
+    # notas em branco por disciplina (o professor ainda não lançou no e-cidade) — sempre com o nome de cada aluno (14/12/2026).
+    # Não entram na conta: parecer descritivo (PD) e quem saiu (TR, TF…) sem nenhuma nota no arquivo (esses são ignorados na importação).
     if alunos:
+        def _saiu_sem_nota(a):
+            return (a["situacao"] or "") not in ("MA", "") and all(v is None for v in a["notas"].values())
+        avaliaveis = [a for a in alunos if not a["pd"] and not _saiu_sem_nota(a)]
         for _, canon in ECIDADE_COLUNAS_DISCIPLINA:
-            vazios = sum(1 for a in alunos if not a["pd"] and a["notas"].get(canon) is None)
-            if vazios and vazios == sum(1 for a in alunos if not a["pd"]):
+            sem = [a for a in avaliaveis if a["notas"].get(canon) is None]
+            if not sem:
+                continue
+            if len(sem) == len(avaliaveis):
                 avisos.append(f"{canon}: nenhuma nota veio no arquivo (só as faltas). As notas que já estavam no sistema foram mantidas.")
-            elif vazios >= 3:
-                avisos.append(f"{canon}: {vazios} aluno(s) sem nota no arquivo — as notas que já estavam no sistema foram mantidas.")
+            else:
+                nomes = ", ".join(f"<strong>{_html_ec.escape(a['nome'])}</strong> (nº{a['num']})" for a in sem)
+                avisos.append(f"{canon}: {len(sem)} aluno(s) sem nota no arquivo — {nomes}. As notas que já estavam no sistema foram mantidas.")
     fora = [f"{a['nome']} ({a['situacao']})" for a in alunos if a["situacao"] and a["situacao"] not in ("MA", "")]
     if fora:
         avisos.append("Alunos com situação diferente de MATRICULADO no e-cidade: " + "; ".join(fora) + ".")
@@ -14248,11 +14256,44 @@ async def importar_ecidade(request: Request, trimestre: int = Form(...), ano: in
         conn.close()
         return RedirectResponse("/boletim/importar-ecidade", status_code=303)
 
-    if resultado.get("periodo_detectado") and resultado["periodo_detectado"] != trimestre:
-        avisos.append(
-            f"⚠️ O arquivo é do {resultado['periodo_detectado']}º trimestre, mas você escolheu o {trimestre}º trimestre. "
-            f"As notas foram gravadas no {trimestre}º — se foi engano, importe de novo escolhendo o trimestre certo."
-        )
+    # Trava (14/12/2026): arquivo de outro trimestre NÃO é aceito — nada é gravado.
+    bloqueio = ""
+    per = resultado.get("periodo_detectado")
+    if per and per != trimestre:
+        bloqueio = (f"O arquivo enviado é do <strong>{per}º trimestre</strong> (está escrito no cabeçalho do arquivo do e-cidade), "
+                    f"mas você escolheu importar o <strong>{trimestre}º trimestre</strong>."
+                    + (" Parece um arquivo de <strong>trimestre anterior</strong>." if per < trimestre else ""))
+    elif not per and trimestre > 1:
+        # arquivo sem a linha "Período": compara com as notas do trimestre anterior já gravadas
+        cod_ec = {a["codigo_rede"]: a["id"] for a in conn.execute("SELECT id, codigo_rede FROM alunos WHERE turma_id = ? AND codigo_rede IS NOT NULL AND codigo_rede != ''", (turma_id,))}
+        nom_ec = {_loc_chave(a["nome"]): a["id"] for a in conn.execute("SELECT id, nome FROM alunos WHERE turma_id = ?", (turma_id,))}
+        disc_ec = _ecidade_disc_ids(conn)
+        iguais = total_cmp = 0
+        for a in resultado["alunos"]:
+            aid_ec = cod_ec.get(a["codigo_rede"]) if a["codigo_rede"] else None
+            aid_ec = aid_ec or nom_ec.get(_loc_chave(a["nome"]))
+            if not aid_ec:
+                continue
+            for canon, valor in a["notas"].items():
+                if not isinstance(valor, (int, float)) or canon not in disc_ec:
+                    continue
+                r_ant = conn.execute("SELECT nota FROM boletim_medias WHERE aluno_id=? AND disciplina_id=? AND trimestre=? AND ano=?",
+                                     (aid_ec, disc_ec[canon], trimestre - 1, ano)).fetchone()
+                if r_ant and r_ant["nota"] is not None:
+                    total_cmp += 1
+                    iguais += 1 if abs(float(r_ant["nota"]) - float(valor)) < 0.001 else 0
+        if total_cmp >= 10 and iguais / total_cmp >= 0.9:
+            bloqueio = (f"O arquivo não diz de qual trimestre é, mas <strong>{iguais} de {total_cmp} notas são idênticas às do {trimestre - 1}º trimestre</strong> "
+                        f"já gravadas no sistema. Parece um arquivo de <strong>trimestre anterior</strong>.")
+    if bloqueio:
+        conn.close()
+        content = f"""<div class="page-header"><h1>❌ Importação não realizada</h1></div>
+            <div class="tip" style="background:var(--red-bg, #fef2f2); border-color:var(--red, #dc2626); font-size:14px; line-height:1.6;">
+              <strong>Turma {html.escape(str(turma['nome']))} — nada foi gravado.</strong><br>{bloqueio}<br><br>
+              Confira no e-cidade se exportou o relatório do trimestre certo (campo “Período”) e importe de novo.
+              Se o arquivo estiver certo, volte e escolha o trimestre correspondente.</div>
+            <p style="margin-top:14px;"><a href="/boletim/importar-ecidade" class="btn btn-primary">↩️ Voltar para a importação</a></p>"""
+        return HTMLResponse(render_page("Importação não realizada", content, active="boletim-importar"))
     if resultado["turma_detectada"] and str(resultado["turma_detectada"]) != str(turma["nome"]):
         avisos.append(
             f"O arquivo indica turma '{resultado['turma_detectada']}', mas você selecionou "
