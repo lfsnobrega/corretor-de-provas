@@ -19447,7 +19447,7 @@ def _coc_turnos(conn, ano, turmas) -> dict:
     return out
 
 
-def _coc_sintese_anos_html(conn, ano, turmas, calcs, sou_gestao, params=None) -> str:
+def _coc_sintese_anos_html(conn, ano, turmas, calcs, sou_gestao, params=None, retornar_dados=False):
     turnos = _coc_turnos(conn, ano, turmas)
     series = ["6°", "7°", "8°", "9°"]
     chaves = ["turmas", "alunos", "aprov", "dep", "rec", "rep_poss", "pend", "ret", "fora"]
@@ -19561,6 +19561,8 @@ def _coc_sintese_anos_html(conn, ano, turmas, calcs, sou_gestao, params=None) ->
                  f'<td class="c">{ficam}</td><td class="c">{nv["n"]}{pref}</td>'
                  f'<td class="c" style="{"color:#b45309;font-weight:700;" if incertos else ""}">{incertos}</td>'
                  f'<td class="c" style="font-weight:800;font-size:14px;">{prev}</td><td class="c" style="font-size:12.5px;white-space:nowrap;">{por_tu}</td></tr>')
+    if retornar_dados:  # usado pelo Planejamento das salas
+        return {"previsao": previsao, "prev_turno": prev_turno, "tot_serie": tot_serie}
     concl = tot_serie.get("9°", vazio())
     sem_turno = [t for t in turmas if _boletim_ano_da_turma(t["nome"]) in series and not turnos[t["id"]]]
     form_turnos = ""
@@ -19593,7 +19595,11 @@ def _coc_sintese_anos_html(conn, ano, turmas, calcs, sou_gestao, params=None) ->
       (podem subir ou ficar), por isso a previsão aparece como faixa. {concl["aprov"] + concl["dep"]} estudante(s) do 9º ano concluem o Ensino Fundamental.</p>
       <div style="overflow-x:auto;"><table class="coc-tab"><thead><tr><th>Ano em {ano + 1}</th><th class="c">Sobem</th><th class="c">Ficam (retidos)</th>
         <th class="c">Novos</th><th class="c">A definir</th><th class="c">Previsão de alunos</th><th class="c">Por turno</th></tr></thead><tbody>{proj}</tbody></table></div>
-      {_coc_distribuicao_html(ano + 1, prev_turno, params or {})}
+      <div style="margin-top:16px; padding:12px 14px; border:2px dashed var(--accent); border-radius:10px; display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+        <div style="flex:1 1 380px; font-size:13px;"><strong style="font-size:15px;">🏫 Planejamento das turmas de {ano + 1} pelas salas</strong><br>
+        Monte à mão, sala a sala (manhã e tarde): o ano, o nome da turma e quantos alunos — comparando na hora com esta previsão. Guarde vários cenários.</div>
+        {f'<a class="btn btn-primary" href="/conselho/planejamento-salas?ano={ano}">Abrir o planejamento das salas</a>' if sou_gestao else '<span style="font-size:12px;color:var(--text-muted);">(acesso da gestão)</span>'}
+      </div>
     </div>"""
 
 
@@ -19760,6 +19766,337 @@ def _coc_distribuicao_html(ano_prox, prev_turno: dict, params: dict) -> str:
       {avisos}
       <div style="overflow-x:auto;"><table class="coc-tab"><thead><tr><th>Ano em {ano_prox}</th><th class="c">Alunos previstos<br><span style="font-weight:400;">({"máximo" if cenario == "max" else "mínimo"})</span></th>
         <th class="c">Turmas</th><th>☀️ Manhã — alunos/lugares</th><th>🌙 Tarde — alunos/lugares</th><th class="c">Vagas<br>sobrando</th></tr></thead><tbody>{linhas}</tbody></table></div>"""
+
+
+# ---------- Planejamento MANUAL das turmas pelas salas (14/12/2026) ----------
+# A gestão monta, sala a sala, quais turmas do ano seguinte ficam em cada sala (série, nome da turma e nº de alunos),
+# vendo na hora: quanto de cada ano já foi colocado × a previsão, ocupação de cada sala e de cada turno.
+# Dá para guardar vários cenários (Cenário A, B…), duplicar, começar pela sugestão automática e imprimir.
+
+def _coc_plano_tabelas(conn):
+    conn.execute("""CREATE TABLE IF NOT EXISTS coc_plano (id INTEGER PRIMARY KEY AUTOINCREMENT, ano INTEGER NOT NULL, nome TEXT NOT NULL,
+                    criado_em TEXT DEFAULT CURRENT_TIMESTAMP, atualizado_em TEXT DEFAULT CURRENT_TIMESTAMP)""")
+    conn.execute("""CREATE TABLE IF NOT EXISTS coc_plano_sala (id INTEGER PRIMARY KEY AUTOINCREMENT, plano_id INTEGER NOT NULL, turno TEXT NOT NULL,
+                    ordem INTEGER, sala TEXT, capacidade INTEGER, serie TEXT, turma TEXT, alunos INTEGER, obs TEXT)""")
+    conn.commit()
+
+
+def _coc_salas_padrao() -> list:
+    """Salas da escola: por turno, primeiro as de 20 lugares (9º ano) e depois as de 32."""
+    out = []
+    for tu in ("m", "t"):
+        n = 0
+        for cap in (20, 32):
+            for _ in range(COC_SALAS[tu][cap]):
+                n += 1
+                out.append({"turno": tu, "ordem": n, "sala": f"Sala {n}", "capacidade": cap,
+                            "serie": "9" if cap == 20 else "", "turma": "", "alunos": 0, "obs": ""})
+    return out
+
+
+@app.get("/conselho/planejamento-salas", response_class=HTMLResponse)
+def coc_planejamento_salas(request: Request, ano: Optional[int] = None, plano: Optional[int] = None):
+    prof = get_current_professor(request)
+    if not _coc_eh_gestao(prof):
+        return RedirectResponse("/conselho", status_code=303)
+    conn = get_db()
+    _coc_plano_tabelas(conn)
+    if ano is None:
+        ano = _coc_ano_padrao(conn)
+    prox = ano + 1
+    turmas = conn.execute("SELECT id, nome FROM turmas WHERE ano_letivo = ? ORDER BY nome", (ano,)).fetchall()
+    calcs = {t["id"]: _rf_calcular_turma(conn, ano, t["id"])["alunos"] for t in turmas}
+    dados = _coc_sintese_anos_html(conn, ano, turmas, calcs, True, {}, retornar_dados=True) if turmas else {"previsao": {}, "prev_turno": {}}
+    planos = conn.execute("SELECT * FROM coc_plano WHERE ano = ? ORDER BY id", (prox,)).fetchall()
+    atual = None
+    if plano:
+        atual = next((p for p in planos if p["id"] == plano), None)
+    if not atual and planos:
+        atual = planos[-1]
+    if atual:
+        salas = [dict(r) for r in conn.execute("SELECT turno, ordem, sala, capacidade, serie, turma, alunos, obs FROM coc_plano_sala WHERE plano_id = ? ORDER BY turno, ordem",
+                                               (atual["id"],))]
+    else:
+        salas = _coc_salas_padrao()
+    conn.close()
+    # sugestão automática (ponto de partida opcional)
+    sug = {}
+    for cen in ("min", "max"):
+        dem = {k: v[cen] for k, v in dados["prev_turno"].items()}
+        pl, _m, _s, _l = _coc_distribuir(dem)
+        sug[cen] = {f"{s[0]}|{tu}": [x for x, _c in lst] for (s, tu), lst in pl.items()}
+    alvo = {s[0]: {"min": v["min"], "max": v["max"],
+                   "m": [dados["prev_turno"].get((s, "m"), {}).get("min", 0), dados["prev_turno"].get((s, "m"), {}).get("max", 0)],
+                   "t": [dados["prev_turno"].get((s, "t"), {}).get("min", 0), dados["prev_turno"].get((s, "t"), {}).get("max", 0)]}
+            for s, v in dados["previsao"].items()}
+    estado = {"salas": salas, "alvo": alvo, "sugestao": sug, "plano_id": atual["id"] if atual else None,
+              "nome": atual["nome"] if atual else "Cenário A", "ano": ano, "prox": prox}
+    opts = "".join(f'<option value="{p["id"]}"{" selected" if atual and p["id"] == atual["id"] else ""}>{html.escape(p["nome"])}</option>' for p in planos)
+    content = f"""
+    <div class="page-header no-print"><h1>🏫 Planejamento das turmas de {prox} pelas salas</h1>
+      <p class="subtitle">Monte à mão: em cada sala escolha o ano, o nome da turma e quantos alunos. Os números ao lado mostram, na hora, quanto de cada ano
+      já foi colocado em relação à previsão. Guarde quantos cenários quiser. <a href="/conselho?ano={ano}">← voltar ao painel</a></p></div>
+    <div class="pl-barra no-print">
+      <label>Cenário <select id="pl-planos" onchange="location.href='/conselho/planejamento-salas?ano={ano}&plano='+this.value">
+        {opts or '<option>(ainda não salvo)</option>'}</select></label>
+      <label>Nome <input id="pl-nome" value="{html.escape(estado['nome'], quote=True)}" style="width:160px;"></label>
+      <label>Comparar com <select id="pl-cen" onchange="plRender()"><option value="max">previsão máxima</option><option value="min">previsão mínima</option></select></label>
+      <button class="btn btn-primary" onclick="plSalvar(false)">💾 Salvar</button>
+      <button class="btn" onclick="plSalvar(true)">📑 Salvar como novo cenário</button>
+      <button class="btn" onclick="plSugestao()">✨ Usar sugestão automática</button>
+      <button class="btn" onclick="plRenumerar()">🔢 Renumerar turmas</button>
+      <button class="btn" onclick="window.print()">🖨️ Imprimir</button>
+      {f'<button class="btn" style="color:var(--red);" onclick="plExcluir()">🗑️ Excluir cenário</button>' if atual else ''}
+      <span id="pl-msg" style="font-size:12.5px;"></span>
+    </div>
+    <h2 class="so-print" style="display:none;">Planejamento das turmas de {prox} — <span id="pl-nome-print"></span></h2>
+    <div class="card" style="padding:0; overflow-x:auto; margin-bottom:14px;"><table class="pl-tab" id="pl-resumo"></table></div>
+    <div class="pl-turnos">
+      <div><div class="pl-tt">☀️ Manhã <span id="pl-oc-m"></span></div><div class="pl-grade" id="pl-g-m"></div>
+        <button class="btn no-print" style="margin-top:6px;" onclick="plNovaSala('m')">➕ Sala na manhã</button></div>
+      <div><div class="pl-tt">🌙 Tarde <span id="pl-oc-t"></span></div><div class="pl-grade" id="pl-g-t"></div>
+        <button class="btn no-print" style="margin-top:6px;" onclick="plNovaSala('t')">➕ Sala na tarde</button></div>
+    </div>
+    <script id="pl-dados" type="application/json">{json.dumps(estado, ensure_ascii=False).replace("</", "<\\/")}</script>
+    {_COC_PLANO_CSS}{_COC_PLANO_JS}"""
+    return HTMLResponse(render_page("Planejamento das salas", content, active="conselho-painel"))
+
+
+@app.post("/conselho/planejamento-salas/salvar")
+async def coc_planejamento_salvar(request: Request):
+    prof = get_current_professor(request)
+    if not _coc_eh_gestao(prof):
+        return JSONResponse({"erro": "sem permissão"}, status_code=403)
+    try:
+        d = await request.json()
+    except Exception:
+        return JSONResponse({"erro": "dados inválidos"}, status_code=400)
+    prox = int(d.get("prox") or 0)
+    nome = " ".join(str(d.get("nome") or "Cenário").split())[:60] or "Cenário"
+    conn = get_db()
+    _coc_plano_tabelas(conn)
+    pid = d.get("plano_id") if not d.get("novo") else None
+    if pid and conn.execute("SELECT 1 FROM coc_plano WHERE id = ?", (pid,)).fetchone():
+        conn.execute("UPDATE coc_plano SET nome = ?, atualizado_em = CURRENT_TIMESTAMP WHERE id = ?", (nome, pid))
+    else:
+        pid = conn.execute("INSERT INTO coc_plano (ano, nome) VALUES (?, ?)", (prox, nome)).lastrowid
+    conn.execute("DELETE FROM coc_plano_sala WHERE plano_id = ?", (pid,))
+    for i, s in enumerate(d.get("salas") or []):
+        tu = s.get("turno") if s.get("turno") in ("m", "t") else "m"
+        def inteiro(v, lim):
+            try:
+                return max(0, min(int(float(v or 0)), lim))
+            except (TypeError, ValueError):
+                return 0
+        conn.execute("""INSERT INTO coc_plano_sala (plano_id, turno, ordem, sala, capacidade, serie, turma, alunos, obs)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                     (pid, tu, i + 1, str(s.get("sala") or "")[:30], inteiro(s.get("capacidade"), 80),
+                      str(s.get("serie") or "") if str(s.get("serie") or "") in ("6", "7", "8", "9") else "",
+                      str(s.get("turma") or "")[:20], inteiro(s.get("alunos"), 99), str(s.get("obs") or "")[:120]))
+    conn.commit()
+    conn.close()
+    return JSONResponse({"ok": True, "plano_id": pid})
+
+
+@app.post("/conselho/planejamento-salas/excluir")
+async def coc_planejamento_excluir(request: Request):
+    prof = get_current_professor(request)
+    if not _coc_eh_gestao(prof):
+        return JSONResponse({"erro": "sem permissão"}, status_code=403)
+    d = await request.json()
+    conn = get_db()
+    _coc_plano_tabelas(conn)
+    conn.execute("DELETE FROM coc_plano_sala WHERE plano_id = ?", (d.get("plano_id"),))
+    conn.execute("DELETE FROM coc_plano WHERE id = ?", (d.get("plano_id"),))
+    conn.commit()
+    conn.close()
+    return JSONResponse({"ok": True})
+
+
+_COC_PLANO_CSS = """<style>
+.pl-barra { display:flex; flex-wrap:wrap; gap:8px 12px; align-items:center; margin-bottom:12px; font-size:13px; position:sticky; top:0; z-index:5;
+            background:var(--bg); padding:8px 0; border-bottom:1px solid var(--border); }
+.pl-barra label { display:inline-flex; gap:4px; align-items:center; margin:0; }
+.pl-barra select, .pl-barra input { width:auto; padding:3px 6px; margin:0; }
+.pl-tab { width:100%; border-collapse:collapse; font-size:13px; }
+.pl-tab th { background:var(--bg-subtle); padding:6px 8px; font-size:11.5px; text-align:center; }
+.pl-tab td { padding:6px 8px; border-top:1px solid var(--border); text-align:center; }
+.pl-tab td:first-child, .pl-tab th:first-child { text-align:left; }
+.pl-turnos { display:grid; grid-template-columns:1fr 1fr; gap:16px; }
+@media (max-width:1000px) { .pl-turnos { grid-template-columns:1fr; } }
+.pl-tt { font-weight:800; font-size:16px; margin-bottom:6px; }
+.pl-tt span { font-weight:400; font-size:12.5px; color:var(--text-muted); }
+.pl-grade { display:grid; grid-template-columns:repeat(auto-fill, minmax(170px, 1fr)); gap:8px; }
+.pl-sala { border:2px solid var(--border); border-radius:10px; padding:7px 8px; background:var(--card); font-size:12px; position:relative; }
+.pl-sala .top { display:flex; justify-content:space-between; align-items:center; gap:4px; margin-bottom:4px; }
+.pl-sala .top input.nome { font-weight:700; border:none; background:transparent; width:70px; padding:0; font-size:12.5px; color:inherit; }
+.pl-sala .cap { display:inline-flex; align-items:center; gap:2px; color:var(--text-muted); }
+.pl-sala .cap input { width:36px; padding:1px 2px; font-size:11.5px; margin:0; }
+.pl-sala .x { cursor:pointer; color:var(--text-muted); border:none; background:none; font-size:12px; padding:0 2px; position:absolute; top:3px; right:3px; }
+.pl-sala .top { padding-right:14px; }
+.pl-sala .lin { display:flex; gap:4px; margin-bottom:4px; }
+.pl-sala select, .pl-sala input.tu, .pl-sala input.al { padding:3px 4px; font-size:12.5px; margin:0; }
+.pl-sala select { flex:1; } .pl-sala input.tu { width:62px; } .pl-sala input.al { width:52px; text-align:center; font-weight:700; }
+.pl-bar { height:7px; border-radius:4px; background:var(--border); overflow:hidden; }
+.pl-bar div { height:100%; }
+.pl-oc { font-size:11px; color:var(--text-muted); margin-top:2px; }
+.pl-s6 { border-color:#60a5fa; background:#eff6ff; } .pl-s7 { border-color:#34d399; background:#ecfdf5; }
+.pl-s8 { border-color:#fbbf24; background:#fffbeb; } .pl-s9 { border-color:#c084fc; background:#faf5ff; }
+html[data-theme=dark] .pl-s6, html[data-theme=dark] .pl-s7, html[data-theme=dark] .pl-s8, html[data-theme=dark] .pl-s9 { background:transparent; }
+.pl-acima { box-shadow:0 0 0 2px #dc2626 inset; }
+.pl-ok { color:#15803d; font-weight:700; } .pl-falta { color:#b91c1c; font-weight:700; } .pl-sobra { color:#b45309; font-weight:700; }
+@media print {
+  .no-print, .sidebar, nav, header, .topbar { display:none !important; } .so-print { display:block !important; }
+  .pl-sala input, .pl-sala select { border:none !important; -webkit-appearance:none; appearance:none; background:transparent !important; }
+  .pl-sala .x { display:none; } .pl-turnos { grid-template-columns:1fr 1fr; } .pl-grade { grid-template-columns:repeat(3, 1fr); }
+  body { -webkit-print-color-adjust:exact; print-color-adjust:exact; }
+}
+</style>"""
+
+_COC_PLANO_JS = r"""<script>
+(function(){
+var D = JSON.parse(document.getElementById('pl-dados').textContent);
+var SALAS = D.salas;
+var SERIES = ['6','7','8','9'];
+var NT = {m:'Manhã', t:'Tarde'};
+window.plRender = function(){
+  ['m','t'].forEach(function(tu){
+    var g = document.getElementById('pl-g-'+tu); g.innerHTML = '';
+    var cap = 0, al = 0, usadas = 0, total = 0;
+    SALAS.forEach(function(s, i){
+      if (s.turno !== tu) return;
+      total++;
+      if (s.serie) { usadas++; cap += +s.capacidade || 0; al += +s.alunos || 0; }
+      var pct = s.capacidade ? Math.round((+s.alunos||0) / s.capacidade * 100) : 0;
+      var acima = (+s.alunos||0) > (+s.capacidade||0);
+      var cor = acima ? '#dc2626' : (pct >= 90 ? '#16a34a' : (pct >= 60 ? '#65a30d' : '#f59e0b'));
+      var d = document.createElement('div');
+      d.className = 'pl-sala' + (s.serie ? ' pl-s'+s.serie : '') + (acima ? ' pl-acima' : '');
+      d.innerHTML =
+        '<div class="top"><input class="nome" value="'+esc(s.sala)+'" data-i="'+i+'" data-k="sala">' +
+        '<span class="cap">lugares <input type="number" min="0" max="80" value="'+s.capacidade+'" data-i="'+i+'" data-k="capacidade"></span>' +
+        '<button class="x" title="Remover sala" data-del="'+i+'">✕</button></div>' +
+        '<div class="lin"><select data-i="'+i+'" data-k="serie"><option value="">— livre —</option>' +
+          SERIES.map(function(x){ return '<option value="'+x+'"'+(s.serie===x?' selected':'')+'>'+x+'º ano</option>'; }).join('') + '</select>' +
+          '<input class="tu" placeholder="turma" value="'+esc(s.turma)+'" data-i="'+i+'" data-k="turma"></div>' +
+        '<div class="lin" style="align-items:center;"><span>alunos</span><input class="al" type="number" min="0" max="99" value="'+(s.alunos||0)+'" data-i="'+i+'" data-k="alunos">' +
+          '<span style="color:var(--text-muted);">/ '+s.capacidade+'</span></div>' +
+        '<div class="pl-bar"><div style="width:'+Math.min(pct,100)+'%;background:'+cor+';"></div></div>' +
+        '<div class="pl-oc">'+(s.serie ? (acima ? '⚠️ '+((+s.alunos)-(+s.capacidade))+' acima da capacidade' : pct+'% ocupada · '+((+s.capacidade)-(+s.alunos||0))+' vaga(s)') : 'sala livre')+'</div>';
+      g.appendChild(d);
+    });
+    document.getElementById('pl-oc-'+tu).textContent = '— ' + usadas + ' de ' + total + ' salas com turma · ' + al + ' alunos em ' + cap + ' lugares' + (cap ? ' ('+Math.round(al/cap*100)+'%)' : '');
+  });
+  resumo();
+  document.getElementById('pl-nome-print').textContent = document.getElementById('pl-nome').value;
+};
+function resumo(){
+  var cen = document.getElementById('pl-cen').value;
+  var h = '<thead><tr><th>Ano em '+D.prox+'</th><th>Previsão total<br><span style="font-weight:400;">(mín–máx)</span></th><th>Previsão manhã</th><th>Previsão tarde</th>' +
+          '<th>Turmas manhã</th><th>Alunos manhã</th><th>Turmas tarde</th><th>Alunos tarde</th><th>Total colocado</th><th>Lugares</th><th>Situação ('+(cen==='max'?'máx.':'mín.')+')</th><th class="no-print"></th></tr></thead><tbody>';
+  var T = {tm:0, am:0, tt:0, at:0, lug:0, alvo:0};
+  SERIES.forEach(function(se){
+    var a = D.alvo[se] || {min:0,max:0,m:[0,0],t:[0,0]};
+    var c = {tm:0, am:0, tt:0, at:0, lug:0};
+    SALAS.forEach(function(s){ if (s.serie !== se) return;
+      if (s.turno==='m'){ c.tm++; c.am += +s.alunos||0; } else { c.tt++; c.at += +s.alunos||0; }
+      c.lug += +s.capacidade||0; });
+    var alvo = a[cen], tot = c.am + c.at, dif = tot - alvo;
+    var sit = (!alvo && !tot) ? '—' : (dif === 0 ? '<span class="pl-ok">✔ bate com a previsão</span>' :
+              (dif < 0 ? '<span class="pl-falta">faltam '+(-dif)+' aluno(s)</span>' : '<span class="pl-sobra">'+dif+' acima da previsão</span>'));
+    if (c.lug && c.lug < alvo) sit += '<div class="pl-falta" style="font-size:11px;">lugares insuficientes: precisa de +'+(alvo-c.lug)+'</div>';
+    var fx = function(p){ return p[0]===p[1] ? p[0] : p[0]+'–'+p[1]; };
+    h += '<tr><td><strong>'+se+'º ano</strong></td><td>'+(a.min===a.max ? a.min : a.min+'–'+a.max)+'</td><td>'+fx(a.m)+'</td><td>'+fx(a.t)+'</td>' +
+         '<td>'+c.tm+'</td><td>'+c.am+'</td><td>'+c.tt+'</td><td>'+c.at+'</td><td><strong>'+tot+'</strong></td><td>'+c.lug+'</td><td>'+sit+'</td>' +
+         '<td class="no-print"><button class="btn" style="padding:2px 8px;font-size:11.5px;" onclick="plRepartir(\''+se+'\')" title="Divide a previsão deste ano entre as salas já marcadas com ele (respeitando a previsão de cada turno)">⚖️ Repartir</button></td></tr>';
+    T.tm += c.tm; T.am += c.am; T.tt += c.tt; T.at += c.at; T.lug += c.lug; T.alvo += alvo;
+  });
+  var dif = T.am + T.at - T.alvo;
+  h += '<tr style="font-weight:800;border-top:2px solid var(--text);"><td>TOTAL</td><td colspan="3">'+T.alvo+' ('+(cen==='max'?'máx.':'mín.')+')</td><td>'+T.tm+'</td><td>'+T.am+'</td><td>'+T.tt+'</td><td>'+T.at+'</td>' +
+       '<td>'+(T.am+T.at)+'</td><td>'+T.lug+'</td><td>'+(dif===0?'<span class="pl-ok">✔</span>':(dif<0?'<span class="pl-falta">faltam '+(-dif)+'</span>':'<span class="pl-sobra">+'+dif+'</span>'))+'</td><td class="no-print"></td></tr></tbody>';
+  document.getElementById('pl-resumo').innerHTML = h;
+}
+function esc(v){ return String(v==null?'':v).replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;'); }
+document.addEventListener('change', function(ev){
+  var el = ev.target, i = el.getAttribute('data-i'), k = el.getAttribute('data-k');
+  if (i === null || !k) return;
+  var s = SALAS[+i];
+  s[k] = (k === 'alunos' || k === 'capacidade') ? (parseInt(el.value, 10) || 0) : el.value;
+  if (k === 'serie' && !s.serie) { s.turma = ''; s.alunos = 0; }
+  if (k === 'serie' && s.serie && !s.turma) { s.turma = proximoNome(s.serie, s.turno); }
+  plRender();
+});
+document.addEventListener('click', function(ev){
+  var b = ev.target.closest('[data-del]'); if (!b) return;
+  var s = SALAS[+b.getAttribute('data-del')];
+  if (!confirm('Remover a '+s.sala+' ('+NT[s.turno]+') deste cenário?')) return;
+  SALAS.splice(+b.getAttribute('data-del'), 1); plRender();
+});
+function proximoNome(se, tu){
+  var usados = SALAS.filter(function(s){ return s.serie===se && s.turma; }).map(function(s){ return s.turma; });
+  for (var n = 1; n < 40; n++) { var nome = se + (n < 10 ? '0' : '') + n; if (usados.indexOf(nome) < 0) return nome; }
+  return '';
+}
+window.plRenumerar = function(){
+  SERIES.forEach(function(se){
+    var n = 1;
+    ['m','t'].forEach(function(tu){ SALAS.forEach(function(s){ if (s.serie===se && s.turno===tu){ s.turma = se + (n<10?'0':'') + n; n++; } }); });
+  });
+  plRender();
+};
+window.plNovaSala = function(tu){
+  var n = SALAS.filter(function(s){ return s.turno===tu; }).length + 1;
+  SALAS.push({turno:tu, ordem:n, sala:'Sala '+n, capacidade:32, serie:'', turma:'', alunos:0, obs:''}); plRender();
+};
+function dividir(n, k){ var b = Math.floor(n/k), r = n % k, o = []; for (var i=0;i<k;i++) o.push(b + (i<r?1:0)); return o; }
+window.plRepartir = function(se){
+  var cen = document.getElementById('pl-cen').value, a = D.alvo[se]; if (!a) return;
+  var porTurno = {m:[], t:[]};
+  SALAS.forEach(function(s){ if (s.serie===se) porTurno[s.turno].push(s); });
+  var nT = porTurno.m.length + porTurno.t.length;
+  if (!nT) { alert('Marque antes, nas salas, onde ficará o '+se+'º ano.'); return; }
+  var alvoM = a.m[cen==='max'?1:0], alvoT = a.t[cen==='max'?1:0];
+  if (!porTurno.m.length) { alvoT += alvoM; alvoM = 0; }
+  if (!porTurno.t.length) { alvoM += alvoT; alvoT = 0; }
+  ['m','t'].forEach(function(tu){
+    var lst = porTurno[tu]; if (!lst.length) return;
+    var v = dividir(tu==='m'?alvoM:alvoT, lst.length);
+    lst.forEach(function(s, i){ s.alunos = v[i]; });
+  });
+  plRender();
+};
+window.plSugestao = function(){
+  if (!confirm('Substituir as salas deste cenário pela sugestão automática? (as salas e capacidades continuam; muda ano, turma e alunos)')) return;
+  var cen = document.getElementById('pl-cen').value, sug = D.sugestao[cen] || {};
+  SALAS.forEach(function(s){ s.serie=''; s.turma=''; s.alunos=0; });
+  ['m','t'].forEach(function(tu){
+    var de20 = SALAS.filter(function(s){ return s.turno===tu && +s.capacidade<=20; });
+    var de32 = SALAS.filter(function(s){ return s.turno===tu && +s.capacidade>20; });
+    (sug['9|'+tu]||[]).forEach(function(x){ var s = (x<=20 && de20.length) ? de20.shift() : de32.shift(); if (s){ s.serie='9'; s.alunos=x; } });
+    ['6','7','8'].forEach(function(se){ (sug[se+'|'+tu]||[]).forEach(function(x){ var s = de32.shift(); if (s){ s.serie=se; s.alunos=x; } }); });
+  });
+  plRenumerar();
+};
+window.plSalvar = function(novo){
+  var nome = document.getElementById('pl-nome').value || 'Cenário';
+  if (novo) { var n2 = prompt('Nome do novo cenário:', nome + ' (cópia)'); if (!n2) return; nome = n2; }
+  var msg = document.getElementById('pl-msg'); msg.textContent = 'Salvando…';
+  fetch('/conselho/planejamento-salas/salvar', {method:'POST', headers:{'Content-Type':'application/json'},
+    body: JSON.stringify({plano_id: D.plano_id, novo: !!novo, nome: nome, prox: D.prox, salas: SALAS})})
+  .then(function(r){ return r.json(); }).then(function(j){
+    if (j.ok) { msg.innerHTML = '<span class="pl-ok">✔ Salvo</span>'; if (novo || !D.plano_id) location.href = '/conselho/planejamento-salas?ano='+D.ano+'&plano='+j.plano_id; else D.plano_id = j.plano_id; }
+    else msg.innerHTML = '<span class="pl-falta">Erro: '+(j.erro||'?')+'</span>';
+  }).catch(function(){ msg.innerHTML = '<span class="pl-falta">Erro ao salvar (sem conexão?)</span>'; });
+};
+window.plExcluir = function(){
+  if (!D.plano_id || !confirm('Excluir este cenário? Não dá para desfazer.')) return;
+  fetch('/conselho/planejamento-salas/excluir', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({plano_id: D.plano_id})})
+  .then(function(){ location.href = '/conselho/planejamento-salas?ano='+D.ano; });
+};
+window.addEventListener('beforeunload', function(){});
+plRender();
+})();
+</script>"""
 
 
 @app.post("/conselho/turnos")
