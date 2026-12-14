@@ -15363,11 +15363,11 @@ def _dash_resultado_ano_html(conn, ano, turma_id, ano_esc):
     if not todos:
         return ""
     cont = {k: sum(1 for a in todos if a["resultado"] == k) for k in RF_RESULTADOS}
-    aprov_direto = sum(1 for a in todos if a["resultado"] in ("aprovado", "aprovado_conselho", "aprovado_rf", "aprovado_dep") and not a["teve_pf"])
+    aprov_direto = sum(1 for a in todos if a["resultado"] in ("aprovado", "aprovado_conselho", "aprovado_rf", "aprovado_dep", "fora") and not a["teve_pf"])
     em_rec = [a for a in todos if a["resultado"] != "fora" and (a["resultado"] == "recuperacao" or any(d["sit"] == "rf_pendente" for d in a["discs"]))]
-    aprov_total = cont["aprovado"] + cont["aprovado_rf"] + cont["aprovado_conselho"] + cont["aprovado_dep"]
+    aprov_total = cont["aprovado"] + cont["aprovado_rf"] + cont["aprovado_conselho"] + cont["aprovado_dep"] + cont["fora"]  # AEE/parecer = aprovados
     freq_baixa = sum(1 for a in todos if a.get("freq_baixa"))
-    avaliados = len([a for a in todos if a["resultado"] != "fora"]) or 1
+    avaliados = len(todos) or 1
     cards = [
         ("👥", "Alunos avaliados", len(todos), "var(--accent)"),
         ("✅", "Aprovados direto (sem Prova Final)", aprov_direto, "#16a34a"),
@@ -15391,7 +15391,7 @@ def _dash_resultado_ano_html(conn, ano, turma_id, ano_esc):
         for t, al, _d in por_turma:
             if not al:
                 continue
-            ap_d = sum(1 for a in al if a["resultado"] in ("aprovado", "aprovado_conselho", "aprovado_rf", "aprovado_dep") and not a["teve_pf"])
+            ap_d = sum(1 for a in al if a["resultado"] in ("aprovado", "aprovado_conselho", "aprovado_rf", "aprovado_dep", "fora") and not a["teve_pf"])
             rec = sum(1 for a in al if a["resultado"] != "fora" and (a["resultado"] == "recuperacao" or any(d["sit"] == "rf_pendente" for d in a["discs"])))
             mas = [d["ma_original"] for a in al for d in a["discs"] if d["ma_original"] is not None]
             media = sum(mas) / len(mas) if mas else None
@@ -16618,7 +16618,7 @@ def _boletim_final_html(rfa, nome, ano, nono=False, alerta_faltas=False):
     res = rfa["resultado"]
     primeiro = html.escape((nome or "").split()[0].title() if nome else "Estudante")
     prox = ano + 1
-    if res in BOLETIM_FINAL_APROVADO:
+    if res in BOLETIM_FINAL_APROVADO or res == "fora":  # AEE/parecer: sempre aprovados
         rot, cor, fundo = ("✅ APROVADO(A)" + (" COM DEPENDÊNCIA" if res == "aprovado_dep" else ""), "#15803d", "#dcfce7")
     elif res == "recuperacao":
         rot, cor, fundo = ("📝 EM RECUPERAÇÃO FINAL", "#b45309", "#fef3c7")
@@ -16717,7 +16717,7 @@ def _boletim_final_html(rfa, nome, ano, nono=False, alerta_faltas=False):
                 da criança e do adolescente</strong> (Conselho Tutelar), pelo elevado número de faltas, sendo chamada a prestar <strong>esclarecimentos
                 perante a autoridade judiciária</strong> (Estatuto da Criança e do Adolescente — Lei nº 8.069/1990, art. 56, II).</div>
             </div>"""
-    if nono and res in BOLETIM_FINAL_APROVADO:
+    if nono and (res in BOLETIM_FINAL_APROVADO or res == "fora"):
         mensagem += f"""
             <div style="background:#f0f9ff; border:1.5px solid #0284c7; border-radius:8px; padding:6px 10px; margin-bottom:6px; font-size:11px; line-height:1.4; display:flex; gap:8px; align-items:flex-start;">
                 <div style="font-size:20px; line-height:1;">🎓</div><div><strong>Boa sorte na nova caminhada, {primeiro}!</strong> Você conclui o Ensino Fundamental
@@ -17548,12 +17548,13 @@ RF_RESULTADOS = {
     "conselho": ("⚖️ Decisão do Conselho", "#7c3aed", "#ede9fe"),
     "retido": ("❌ Reprovado", "#b91c1c", "#fee2e2"),
     "incompleto": ("⏳ Notas incompletas", "#475569", "#f1f5f9"),
-    "fora": ("📄 Educação Especial / parecer", "#64748b", "#f8fafc"),
+    "fora": ("✅ Aprovado — AEE / parecer", "#15803d", "#dcfce7"),  # AEE/parecer contam sempre como aprovados (14/12/2026)
     "saida": ("↪️ Saiu da escola", "#64748b", "#f8fafc"),
 }
 RF_ORDEM_RESUMO = ["aprovado", "aprovado_rf", "aprovado_conselho", "aprovado_dep", "recuperacao", "conselho", "retido",
                    "incompleto", "fora"]
-COC_SIGLA_FINAL = {"aprovado": "AP", "aprovado_rf": "AP", "aprovado_conselho": "AP", "aprovado_dep": "DP", "retido": "Rep"}
+COC_SIGLA_FINAL = {"aprovado": "AP", "aprovado_rf": "AP", "aprovado_conselho": "AP", "aprovado_dep": "DP", "retido": "Rep",
+                   "fora": "AP"}  # AEE/parecer: sempre aprovados (14/12/2026)
 
 # Situações do e-cidade (legenda do relatório "Conselho de Classe") — 09/12/2026
 ECIDADE_SITUACOES = {
@@ -17981,7 +17982,9 @@ def _rf_calcular_turma(conn, ano, turma_id, incluir_saidas=False):
         manual = decd.get("resultado") or ""
 
         # resultado do 3º trimestre (coluna da ata)
-        if fora or any(s == "incompleta" for s in sits) or not discs:
+        if fora:
+            res3 = "AP"  # AEE/parecer: sempre aprovados (14/12/2026)
+        elif any(s == "incompleta" for s in sits) or not discs:
             res3 = ""
         elif any(s in ("rf_pendente", "aprovado_rf", "reprovado_rf", "cocf") for s in sits):
             res3 = "REC"
@@ -18192,7 +18195,7 @@ def boletim_resultado_final(request: Request, ano: Optional[int] = None, turma_i
                               f'🩺 {a["abono"]} abonada(s)' + (f' → {_rf_fmt(a["freq_abono"], 1)}%' if a["freq_abono"] is not None else "") + '</div>')
         res_html = _rf_selo(a["resultado"])
         if a["fora_motivo"]:
-            res_html += f'<div class="rf-sub rf-muted">{a["fora_motivo"]} — o Conselho define o resultado</div>'
+            res_html += f'<div class="rf-sub rf-muted">{a["fora_motivo"]} — aprovado(a), avaliação por relatório</div>'
         if a["motivos"]:
             res_html += f'<div class="rf-sub" style="color:var(--text-muted);">{html.escape("; ".join(a["motivos"]))}</div>'
         if a["obs_curta"]:
@@ -19367,7 +19370,7 @@ def coc_painel(request: Request, ano: Optional[int] = None):
         for k, v in c.items():
             tot[k] = tot.get(k, 0) + v
         tot["freq"] = tot.get("freq", 0) + freq_b
-        aprov = c["aprovado"] + c["aprovado_rf"] + c["aprovado_conselho"]
+        aprov = c["aprovado"] + c["aprovado_rf"] + c["aprovado_conselho"] + c["fora"]  # AEE/parecer = aprovados
         pend = c["recuperacao"] + c["conselho"] + c["incompleto"]
         linhas += (f'<tr><td><strong>{html.escape(str(t["nome"]))}</strong></td><td class="c">{len(al)}</td><td class="c">{aprov}</td>'
                    f'<td class="c">{c["aprovado_dep"]}</td><td class="c">{c["retido"]}</td>'
@@ -19457,7 +19460,7 @@ def _coc_sintese_anos_html(conn, ano, turmas, calcs, sou_gestao) -> str:
         for a in al:
             r = a["resultado"]
             dst["alunos"] += 1
-            dst["aprov"] += r in COC_APROVADOS
+            dst["aprov"] += r in COC_APROVADOS or r == "fora"  # AEE/parecer contam sempre como aprovados
             dst["dep"] += r == "aprovado_dep"
             dst["rec"] += r == "recuperacao"
             dst["pend"] += r in ("conselho", "incompleto")
@@ -19472,8 +19475,7 @@ def _coc_sintese_anos_html(conn, ano, turmas, calcs, sou_gestao) -> str:
         soma(por.setdefault((se, turnos[t["id"]]), vazio()), calcs.get(t["id"], []), 1)
 
     def linha(rot, c, estilo=""):
-        aval = c["alunos"] - c["fora"]
-        pct = f'{round((c["aprov"] + c["dep"]) / aval * 100)}%' if aval else "—"
+        pct = f'{round((c["aprov"] + c["dep"]) / c["alunos"] * 100)}%' if c["alunos"] else "—"
         return (f'<tr style="{estilo}"><td>{rot}</td><td class="c">{c["turmas"]}</td><td class="c">{c["alunos"]}</td>'
                 f'<td class="c" style="color:#15803d;font-weight:700;">{c["aprov"]}</td><td class="c">{c["dep"]}</td>'
                 f'<td class="c" style="{"color:#b45309;font-weight:700;" if c["rec"] else ""}">{c["rec"]}</td>'
@@ -19518,7 +19520,7 @@ def _coc_sintese_anos_html(conn, ano, turmas, calcs, sou_gestao) -> str:
     for i, se in enumerate(series):
         ant = tot_serie.get(series[i - 1]) if i else None
         cur = tot_serie.get(se, vazio())
-        sobem = (ant["aprov"] + ant["dep"] + ant["fora"]) if ant else 0
+        sobem = (ant["aprov"] + ant["dep"]) if ant else 0
         ficam = cur["ret"]
         nv = novos.get(se, {"n": 0, "manha": 0, "tarde": 0})
         incertos = ((ant["rec"] + ant["pend"]) if ant else 0) + cur["rec"] + cur["pend"]
@@ -19547,16 +19549,16 @@ def _coc_sintese_anos_html(conn, ano, turmas, calcs, sou_gestao) -> str:
     <div class="card" style="margin-top:18px;">
       <h2 style="margin:0 0 4px;font-size:18px;">📊 Síntese dos resultados por ano de escolaridade e turno — {ano}</h2>
       <p style="font-size:12.5px;color:var(--text-muted);margin:0 0 10px;">Para organizar as turmas de {ano + 1}. “Aprovados” inclui aprovação direta, após a Prova Final e pelo Conselho;
-      AP/D = aprovado com dependência; “Aguardando” = decisão do Conselho em aberto ou notas incompletas; “AEE/parecer” = avaliação por relatório.
-      % aprovação = (aprovados + AP/D) ÷ alunos avaliados por nota.</p>
+      AP/D = aprovado com dependência; “Aguardando” = decisão do Conselho em aberto ou notas incompletas; AEE/parecer (avaliação por relatório)
+      <strong>conta sempre como aprovado</strong> — a coluna só mostra quantos são. % aprovação = (aprovados + AP/D) ÷ alunos.</p>
       <div style="overflow-x:auto;"><table class="coc-tab"><thead><tr><th>Ano / turno</th><th class="c">Turmas</th><th class="c">Alunos</th><th class="c">Aprovados</th>
-        <th class="c">AP/D</th><th class="c">Em recuperação</th><th class="c">Aguardando</th><th class="c">Reprovados</th><th class="c">AEE/parecer</th><th class="c">% aprovação</th></tr></thead>
+        <th class="c">AP/D</th><th class="c">Em recuperação</th><th class="c">Aguardando</th><th class="c">Reprovados</th><th class="c">AEE/parecer<br><span style="font-weight:400;">(já nos aprovados)</span></th><th class="c">% aprovação</th></tr></thead>
         <tbody>{corpo}{rodape}</tbody></table></div>
       {form_turnos}
       <h3 style="margin:18px 0 4px;font-size:15px;">🧭 Previsão de estudantes por ano em {ano + 1}</h3>
-      <p style="font-size:12.5px;color:var(--text-muted);margin:0 0 8px;">Sobem = aprovados + AP/D + AEE/parecer do ano anterior · Ficam = reprovados do próprio ano ·
+      <p style="font-size:12.5px;color:var(--text-muted);margin:0 0 8px;">Sobem = aprovados (inclui AEE/parecer) + AP/D do ano anterior · Ficam = reprovados do próprio ano ·
       Novos = pré-matrículas/matrículas de {ano + 1} (sem as canceladas, com o turno preferido) · “A definir” = em recuperação ou aguardando o Conselho
-      (podem subir ou ficar), por isso a previsão aparece como faixa. {concl["aprov"] + concl["dep"] + concl["fora"]} estudante(s) do 9º ano concluem o Ensino Fundamental.</p>
+      (podem subir ou ficar), por isso a previsão aparece como faixa. {concl["aprov"] + concl["dep"]} estudante(s) do 9º ano concluem o Ensino Fundamental.</p>
       <div style="overflow-x:auto;"><table class="coc-tab"><thead><tr><th>Ano em {ano + 1}</th><th class="c">Sobem</th><th class="c">Ficam (retidos)</th>
         <th class="c">Novos</th><th class="c">A definir</th><th class="c">Previsão de alunos</th></tr></thead><tbody>{proj}</tbody></table></div>
     </div>"""
