@@ -1305,19 +1305,34 @@ def pc_despesas_lista(request: Request):
                f'<span class="pc-selo" style="background:#fef3c7; color:#92400e;" title="{html.escape(" · ".join(erros), quote=True)}">⚠️ {len(erros)} pendência(s)</span>')
         nums = numeros.get(d["id"], {})
         rot_num = f"7_despesa_{nums[grupo]:03d}" if grupo in nums else _pc_rotulo_numero(nums)
-        linhas += f"""<tr><td style="white-space:nowrap;">{rot_num}</td>
+        _desc_conf = html.escape(f"{d['doc_tipo'] or 'NF'} {d['doc_numero'] or ''} — {d['fornecedor_nome'] or 'sem fornecedor'}".replace("'", " ").replace('"', " "), quote=True)
+        linhas += f"""<tr><td style="text-align:center;"><input type="checkbox" name="ids" value="{d['id']}" class="pc-sel" style="width:auto;" onchange="pcSelConta()"></td>
+            <td style="white-space:nowrap;">{rot_num}</td>
             <td><strong>{html.escape(d['fornecedor_nome'] or '—')}</strong><div style="font-size:11.5px; color:var(--text-muted);">{_pc_fmt_cnpj(d['fornecedor_cnpj'])} · {html.escape(d['especificacao'] or '')}</div></td>
             <td style="white-space:nowrap;">{html.escape(d['doc_tipo'] or 'NF')} {html.escape(d['doc_numero'] or '')}<div style="font-size:11.5px;">{_pc_br(d['doc_data'])}</div></td>
             <td style="white-space:nowrap;">{_pc_br(d['pag_data']) or '<span class="pc-erro">—</span>'}</td>
             <td style="font-size:12px;">{nomes_c}</td>
             <td class="dir" style="white-space:nowrap; text-align:right;">R$ {_pc_moeda(d['valor_total'])}<div style="font-size:11px; color:var(--text-muted);">C {_pc_moeda(c_tot)} · K {_pc_moeda(k_tot)}</div></td>
-            <td>{sel}</td><td><a class="btn pc-mini" href="/prestacao-contas/despesas/{d['id']}?ano={ano}">✏️ Abrir</a></td></tr>"""
+            <td>{sel}</td><td style="white-space:nowrap;"><a class="btn pc-mini" href="/prestacao-contas/despesas/{d['id']}?ano={ano}">✏️ Abrir</a>
+              <button type="submit" class="btn pc-mini" style="color:var(--red);" title="Excluir esta despesa"
+                formaction="/prestacao-contas/despesas/{d['id']}/excluir?volta={urllib.parse.quote(f'/prestacao-contas/despesas?ano={ano}&grupo={grupo}', safe='')}"
+                onclick="return confirm('Excluir a despesa {_desc_conf} e todos os arquivos dela?\\n\\nNão dá para desfazer.');">🗑️</button></td></tr>"""
     conn.close()
     filtro = "".join(f'<a href="?ano={ano}&grupo={g}" class="btn pc-mini{" btn-primary" if g == grupo else ""}">{n}</a>' for g, n in [("", "Todas")] + list(PC_GRUPOS.items()))
     content = _pc_nav(ano, "despesas") + _pc_msg(request) + f"""
       <div style="display:flex; gap:6px; flex-wrap:wrap; margin-bottom:10px;">{filtro}</div>
-      <div class="pc-card" style="padding:0; overflow-x:auto;"><table class="pc-tab"><thead><tr><th>Arquivo</th><th>Fornecedor</th><th>Documento</th><th>Pagamento</th><th>Conta</th><th style="text-align:right;">Valor</th><th>Situação</th><th></th></tr></thead>
-      <tbody>{linhas or '<tr><td colspan="8" style="padding:18px; text-align:center; color:var(--text-muted);">Nenhuma despesa ainda — clique em ➕ Subir nota fiscal.</td></tr>'}</tbody></table></div>
+      <form method="post" action="/prestacao-contas/despesas/excluir-lote?ano={ano}&grupo={grupo}" id="pc-lista-form">
+      <div style="display:flex; gap:8px; align-items:center; margin-bottom:6px;">
+        <button type="submit" class="btn pc-mini" id="pc-excluir-sel" style="color:var(--red);" disabled
+          onclick="return confirm('Excluir as ' + document.querySelectorAll('.pc-sel:checked').length + ' despesa(s) marcada(s) e todos os arquivos delas?\\n\\nNão dá para desfazer.');">🗑️ Excluir selecionadas</button>
+        <span id="pc-sel-n" style="font-size:12px; color:var(--text-muted);"></span></div>
+      <div class="pc-card" style="padding:0; overflow-x:auto;"><table class="pc-tab"><thead><tr>
+        <th style="width:30px; text-align:center;"><input type="checkbox" style="width:auto;" title="Marcar todas" onchange="document.querySelectorAll('.pc-sel').forEach(function(c){{ c.checked = this.checked; }}, this); pcSelConta();"></th>
+        <th>Arquivo</th><th>Fornecedor</th><th>Documento</th><th>Pagamento</th><th>Conta</th><th style="text-align:right;">Valor</th><th>Situação</th><th></th></tr></thead>
+      <tbody>{linhas or '<tr><td colspan="9" style="padding:18px; text-align:center; color:var(--text-muted);">Nenhuma despesa ainda — clique em ➕ Subir nota fiscal.</td></tr>'}</tbody></table></div>
+      </form>
+      <script>function pcSelConta() {{ var n = document.querySelectorAll('.pc-sel:checked').length;
+        document.getElementById('pc-excluir-sel').disabled = !n; document.getElementById('pc-sel-n').textContent = n ? n + ' marcada(s)' : ''; }}</script>
       <p style="font-size:12px; color:var(--text-muted);">A numeração (7_despesa_001, 002…) segue a ordem do extrato: data do pagamento. Para mudar, use o campo “Ordem” dentro da despesa.</p>"""
     return HTMLResponse(_ctx["render_page"]("Prestação de Contas", content, active="prestacao-contas"))
 
@@ -1599,7 +1614,10 @@ def pc_despesa_tela(request: Request, did: int):
         <a class="btn pc-mini" target="_blank" href="/prestacao-contas/despesas/{did}/carimbo">🖨️ Identificação + atesto (verso da NF)</a>
         <a class="btn pc-mini" target="_blank" href="/prestacao-contas/despesas/{did}/consolidacao">🖨️ Consolidação de Pesquisa de Preço</a>
         <a class="btn pc-mini" target="_blank" href="/prestacao-contas/despesas/{did}/justificativa">🖨️ Justificativa (menos de 3 orçamentos)</a>
-        <a class="btn pc-mini" target="_blank" href="/prestacao-contas/despesas/{did}/pdf">📄 Ver PDF final desta despesa</a></div>
+        <a class="btn pc-mini" target="_blank" href="/prestacao-contas/despesas/{did}/pdf">📄 Ver PDF final desta despesa</a>
+        <form method="post" action="/prestacao-contas/despesas/{did}/excluir" style="display:inline; margin-left:auto;"
+              onsubmit="return confirm('Excluir esta despesa e todos os arquivos dela?\\n\\nNão dá para desfazer.');">
+          <button class="btn pc-mini" style="color:var(--red); border-color:#fca5a5;">🗑️ Excluir esta despesa</button></form></div>
       <div class="pc-card" style="border-color:{'#fca5a5' if nerros else '#86efac'};"><h3>{'⚠️ Pendências' if pend else '✅ Conferência'}</h3><ul class="pc-pend">{pend_html}</ul>
         {f'<div style="font-size:12px; color:var(--text-muted); margin-top:6px;">Leitura automática do PDF:<ul class="pc-pend">{leitura}</ul></div>' if leitura else ''}</div>
       <form method="post" action="/prestacao-contas/despesas/{did}">
@@ -1671,6 +1689,24 @@ def pc_despesa_tela(request: Request, did: int):
         Se a nota assinada ainda não foi digitalizada, o PDF usa a DANFE original (e fica a pendência).</p></div>
       {_PC_JS}"""
     return HTMLResponse(_ctx["render_page"]("Prestação de Contas", content, active="prestacao-contas"))
+
+
+@router.post("/prestacao-contas/despesas/excluir-lote")
+async def pc_despesas_excluir_lote(request: Request):
+    """Excluir várias despesas marcadas na lista."""
+    prof = _ctx["get_prof"](request)
+    if not _pode_prestacao(prof):
+        return RedirectResponse("/", status_code=303)
+    ano = _pc_ano(request)
+    grupo = request.query_params.get("grupo") or ""
+    form = await request.form()
+    ids = [int(x) for x in form.getlist("ids") if str(x).isdigit()]
+    conn = _pc_db()
+    n = sum(1 for did in ids if _pc_excluir_despesa(conn, did))
+    conn.commit()
+    conn.close()
+    volta = f"/prestacao-contas/despesas?ano={ano}" + (f"&grupo={grupo}" if grupo in PC_GRUPOS else "")
+    return _pc_redir(volta, f"🗑️ {n} despesa(s) excluída(s).") if n else _pc_redir(volta, erro="Nenhuma despesa marcada.")
 
 
 @router.post("/prestacao-contas/despesas/{did}")
@@ -1745,14 +1781,11 @@ async def pc_despesa_salvar(request: Request, did: int):
     return _pc_redir(f"/prestacao-contas/despesas/{did}", "Despesa salva.")
 
 
-@router.post("/prestacao-contas/despesas/{did}/excluir")
-def pc_despesa_excluir(request: Request, did: int):
-    prof = _ctx["get_prof"](request)
-    if not _pode_prestacao(prof):
-        return RedirectResponse("/", status_code=303)
-    conn = _pc_db()
-    d = conn.execute("SELECT exercicio FROM pc_despesa WHERE id = ?", (did,)).fetchone()
-    ano = d["exercicio"] if d else date.today().year
+def _pc_excluir_despesa(conn, did: int):
+    """Apaga a despesa, os itens, a composição e os arquivos dela (as certidões do fornecedor ficam — servem para outras notas)."""
+    d = conn.execute("SELECT * FROM pc_despesa WHERE id = ?", (did,)).fetchone()
+    if not d:
+        return None
     for a in conn.execute("SELECT caminho FROM pc_arquivo WHERE despesa_id = ?", (did,)).fetchall():
         try:
             os.remove(a["caminho"])
@@ -1762,9 +1795,28 @@ def pc_despesa_excluir(request: Request, did: int):
     conn.execute("DELETE FROM pc_item WHERE despesa_id = ?", (did,))
     conn.execute("DELETE FROM pc_rateio WHERE despesa_id = ?", (did,))
     conn.execute("DELETE FROM pc_despesa WHERE id = ?", (did,))
+    return d
+
+
+def _pc_volta_segura(v: str, padrao: str) -> str:
+    v = urllib.parse.unquote(v or "")
+    return v if v.startswith("/prestacao-contas") else padrao
+
+
+@router.post("/prestacao-contas/despesas/{did}/excluir")
+def pc_despesa_excluir(request: Request, did: int):
+    prof = _ctx["get_prof"](request)
+    if not _pode_prestacao(prof):
+        return RedirectResponse("/", status_code=303)
+    conn = _pc_db()
+    d = _pc_excluir_despesa(conn, did)
     conn.commit()
     conn.close()
-    return _pc_redir(f"/prestacao-contas/despesas?ano={ano}", "Despesa excluída.")
+    ano = d["exercicio"] if d else date.today().year
+    volta = _pc_volta_segura(request.query_params.get("volta"), f"/prestacao-contas/despesas?ano={ano}")
+    if not d:
+        return _pc_redir(volta, erro="Despesa não encontrada (já tinha sido excluída).")
+    return _pc_redir(volta, f"🗑️ Despesa excluída: {d['doc_tipo'] or 'NF'} {d['doc_numero'] or ''} — {d['fornecedor_nome'] or 'sem fornecedor'}.")
 
 
 @router.post("/prestacao-contas/despesas/{did}/arquivo")
