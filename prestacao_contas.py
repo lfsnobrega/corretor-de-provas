@@ -2733,8 +2733,56 @@ def pc_zip(request: Request):
 
 
 # ---------- copiar para o Drive (planilhas da SME) ----------
+def _pc_cel_limpa(v) -> str:
+    """Valor seguro para colar no Google Planilhas: sem tabulação/quebra de linha, sem aspas
+    (aspas no início desalinham as colunas) e sem =, + ou @ no começo (viraria fórmula)."""
+    v = " ".join(str(v if v is not None else "").replace("\t", " ").split())
+    v = v.replace('"', "”")
+    while v[:1] in ("=", "+", "@"):
+        v = v[1:].lstrip()
+    return v
+
+
 def _pc_tsv(celulas: list) -> str:
-    return "\t".join(str(c if c is not None else "").replace("\t", " ").replace("\n", " ") for c in celulas)
+    return "\t".join(_pc_cel_limpa(c) for c in celulas)
+
+
+def _pc_col_letra(n: int) -> str:
+    """1 → A, 27 → AA."""
+    s = ""
+    while n:
+        n, r = divmod(n - 1, 26)
+        s = chr(65 + r) + s
+    return s
+
+
+# Colunas de cada planilha da SME: (título, quantas colunas a célula mesclada ocupa, alinhamento).
+PC_COLS_DE = [("19 Item", 1, "center"), ("20 Favorecido", 6, "left"), ("21 CNPJ/CPF", 3, "center"), ("22 Especificação", 7, "left"),
+              ("23 Origem", 2, "center"), ("24 Natureza", 2, "center"), ("25 Tipo", 1, "center"), ("25 Nº", 2, "center"),
+              ("25 Data", 2, "center"), ("26 Nº Ch/OP", 2, "center"), ("26 Data", 2, "center"), ("27 Valor", 3, "center")]
+PC_COLS_RB = [("Tipo", 1, "center"), ("Nº", 1, "center"), ("Data", 1, "center"), ("Descrição", 2, "left"), ("Quant.", 1, "center"), ("Valor unit.", 1, "center")]
+PC_COLS_TD = [("Item", 1, "center"), ("Descrição", 3, "left"), ("Quant.", 1, "center"), ("NF", 1, "center"), ("Data", 1, "center"), ("Valor unit.", 1, "center")]
+
+
+def _pc_botoes_grade(rotulo: str, linhas: list, cols: list, cel_inicial: str, fonte_pt: int, aviso: str = "") -> str:
+    """Botão que copia as linhas no formato de TABELA (o Google Planilhas entende as células mescladas)
+    + plano B: copiar coluna por coluna (cola só na 1ª célula de cada mescla — nunca dá erro)."""
+    linhas = [[_pc_cel_limpa(v) for v in l] for l in linhas]
+    m = re.match(r"([A-Z]+)(\d+)", cel_inicial)
+    col0 = sum((ord(ch) - 64) * 26 ** i for i, ch in enumerate(reversed(m.group(1))))
+    lin0 = int(m.group(2))
+    grade = json.dumps({"c": [c[1] for c in cols], "a": [c[2] for c in cols], "f": fonte_pt, "r": linhas}, ensure_ascii=False)
+    btn = (f'<button type="button" class="btn pc-mini" style="font-weight:600;" onclick="pcCopiarGrade(this)" data-grade="{html.escape(grade, quote=True)}">'
+           f'📋 {html.escape(rotulo)}</button>')
+    col_btns, c = "", col0
+    for i, (tit, span, _a) in enumerate(cols):
+        txt = "\n".join(l[i] for l in linhas)
+        col_btns += (f'<button type="button" class="btn pc-mini" style="margin:2px;" onclick="pcCopiar(this)" data-txt="{html.escape(txt, quote=True)}">'
+                     f'{_pc_col_letra(c)}{lin0} · {html.escape(tit)}</button>')
+        c += span
+    return f"""<div style="margin:6px 0;">{btn} <span style="font-size:12px; color:var(--text-muted);">→ clique na célula <strong>{cel_inicial}</strong> da planilha e cole com <strong>Ctrl+V</strong>{aviso}</span>
+      <details style="margin-top:4px; font-size:12.5px;"><summary style="cursor:pointer; color:var(--text-muted);">Deu erro ou colou torto? Copie coluna por coluna (mais lento, mas sempre funciona)</summary>
+        <div style="margin:6px 0 2px;">Clique num botão, vá na planilha, clique na célula escrita no botão e cole (Ctrl+V). Repita para cada coluna.</div>{col_btns}</details></div>"""
 
 
 @router.get("/prestacao-contas/drive", response_class=HTMLResponse)
@@ -2753,19 +2801,17 @@ def pc_drive(request: Request):
     for titulo, sel in alvos:
         t = _pc_totais_conta(conn, ano, sel)
         # Bloco 3 do DE: A | B:G | H:J | K:Q | R:S | T:U | V | W:X | Y:Z | AA:AB | AC:AD | AE:AG (33 colunas, com as mescladas em branco)
-        linhas_tsv, tab = [], ""
+        linhas_de, tab = [], ""
         for n, l in enumerate(t["linhas"], 1):
             d = l["despesa"]
-            cel = [n, d["fornecedor_nome"] or "", "", "", "", "", "", _pc_fmt_cnpj(d["fornecedor_cnpj"]), "", "", d["especificacao"] or "", "", "", "", "", "", "",
-                   "FNDE", "", l["natureza"], "", d["doc_tipo"] or "NF", d["doc_numero"] or "", "", _pc_br(d["doc_data"]), "", d["pag_numero"] or "-", "",
-                   _pc_br(d["pag_data"]), "", _pc_moeda(l["valor"]), "", ""]
-            linhas_tsv.append(_pc_tsv(cel))
+            linhas_de.append([n, d["fornecedor_nome"] or "", _pc_fmt_cnpj(d["fornecedor_cnpj"]), d["especificacao"] or "", "FNDE", l["natureza"],
+                              d["doc_tipo"] or "NF", d["doc_numero"] or "", _pc_br(d["doc_data"]), d["pag_numero"] or "-", _pc_br(d["pag_data"]), _pc_moeda(l["valor"])])
             tab += "<tr>" + "".join(f'<td class="pc-cp" title="clique para copiar">{html.escape(str(v))}</td>' for v in
                                     [n, d["fornecedor_nome"], _pc_fmt_cnpj(d["fornecedor_cnpj"]), d["especificacao"], "FNDE", l["natureza"], d["doc_tipo"] or "NF",
                                      d["doc_numero"], _pc_br(d["doc_data"]), d["pag_numero"] or "-", _pc_br(d["pag_data"]), _pc_moeda(l["valor"])]) + "</tr>"
-        paginas = [linhas_tsv[i:i + 15] for i in range(0, len(linhas_tsv), 15)]
-        botoes = "".join(f'<button type="button" class="btn pc-mini" onclick="pcCopiar(this)" data-txt="{html.escape(chr(10).join(p), quote=True)}">'
-                         f'📋 Copiar itens {i * 15 + 1}–{i * 15 + len(p)} (colar na célula A{27 + i * 47})</button> ' for i, p in enumerate(paginas))
+        paginas = [linhas_de[i:i + 15] for i in range(0, len(linhas_de), 15)]
+        botoes = "".join(_pc_botoes_grade(f"Copiar itens {i * 15 + 1}–{i * 15 + len(p)}", p, PC_COLS_DE, f"A{27 + i * 47}", 7,
+                                          "" if len(paginas) == 1 else f" (página {i + 1} do demonstrativo)") for i, p in enumerate(paginas))
         b2 = [("A18", "08 Saldo reprogramado C", t["saldo_ant_c"]), ("E18", "08 Saldo reprogramado K", t["saldo_ant_k"]),
               ("H18", "09 Creditado C", t["credito_c"]), ("K18", "09 Creditado K", t["credito_k"]), ("N18", "10 Próprios C", t["proprios_c"]),
               ("R18", "10 Próprios K", t["proprios_k"]), ("U18", "11 Rendimento C", t["rend_c"]), ("X18", "11 Rendimento K", t["rend_k"]),
@@ -2777,14 +2823,14 @@ def pc_drive(request: Request):
         blocos += f"""<div class="pc-card"><h3>📗 Demonstrativo — {html.escape(titulo)}</h3>
           <div style="font-size:12.5px; margin-bottom:6px;"><strong>Bloco 2</strong> — os valores com 🔒 (saldo reprogramado e creditado) já vêm por fórmula na planilha da SME: <strong>só confira, não digite por cima</strong>. Os outros, digite/cole célula por célula:</div><div>{b2_html}</div>
           <div style="font-size:12.5px; margin:10px 0 6px;"><strong>Bloco 3</strong> — {len(t['linhas'])} linha(s). Clique no botão, vá na planilha do Drive, clique na célula indicada e cole (Ctrl+V).
-          As colunas mescladas já vão com espaços em branco para cair no lugar certo.</div>{botoes or '<em>Sem despesas.</em>'}
+          A cópia já vai no formato de tabela, respeitando as células mescladas da planilha (Favorecido de B a G, CNPJ de H a J etc.).</div>{botoes or '<em>Sem despesas.</em>'}
           <div style="overflow-x:auto; margin-top:8px;"><table class="pc-tab"><thead><tr><th>19</th><th>20 Favorecido</th><th>21 CNPJ</th><th>22 Especificação</th><th>23</th><th>24</th><th>Tipo</th><th>Nº</th><th>Data</th><th>Ch/OP</th><th>Data</th><th>27 Valor</th></tr></thead><tbody>{tab}</tbody></table></div></div>"""
     bens = _pc_bens(conn, ano, grupo)
     desc_bens = _pc_desconto_bens(conn, ano, grupo, bens)
     conn.close()
-    rb = [_pc_tsv(["NF" if (b["despesa"]["doc_tipo"] or "NF") == "NF" else b["despesa"]["doc_tipo"], b["despesa"]["doc_numero"], _pc_br(b["despesa"]["doc_data"]),
-                   b["item"]["descricao"], "", _pc_qtd(b["item"]["qtd"]), _pc_moeda(b["item"]["vunit"])]) for b in bens]
-    td = [_pc_tsv([n, b["item"]["descricao"], "", "", _pc_qtd(b["item"]["qtd"]), b["despesa"]["doc_numero"], _pc_br(b["despesa"]["doc_data"]), _pc_moeda(b["item"]["vunit"])])
+    rb = [[b["despesa"]["doc_tipo"] or "NF", b["despesa"]["doc_numero"], _pc_br(b["despesa"]["doc_data"]),
+           b["item"]["descricao"], _pc_qtd(b["item"]["qtd"]), _pc_moeda(b["item"]["vunit"])] for b in bens]
+    td = [[n, b["item"]["descricao"], _pc_qtd(b["item"]["qtd"]), b["despesa"]["doc_numero"], _pc_br(b["despesa"]["doc_data"]), _pc_moeda(b["item"]["vunit"])]
           for n, b in enumerate(bens, 1)]
     abas = "".join(f'<a href="?ano={ano}&grupo={g}" class="btn{" btn-primary" if g == grupo else ""}">{n}</a>' for g, n in PC_GRUPOS.items())
     content = _pc_nav(ano, "drive") + f"""<div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px;">{abas}</div>
@@ -2793,13 +2839,39 @@ def pc_drive(request: Request):
       Teste colando uma vez e confira; se a planilha estiver com outro layout, use a tabela abaixo (clique numa célula para copiar só aquele valor).</div>
       {blocos}
       <div class="pc-card"><h3>📗 Relação de Bens — {len(bens)} bem(ns)</h3>
-        <button type="button" class="btn pc-mini" onclick="pcCopiar(this)" data-txt="{html.escape(chr(10).join(rb), quote=True)}">📋 Copiar linhas (colar na célula A20 — vai até a coluna G; o TOTAL é fórmula)</button>
+        {_pc_botoes_grade("Copiar linhas", rb, PC_COLS_RB, "A20", 10, " — vai até a coluna G; o TOTAL (coluna H) é fórmula, não mexa") if rb else '<em>Sem bens.</em>'}
         {f'<div style="font-size:13px; margin-top:6px;">Linha <strong>DESCONTO</strong> (célula H31): <span class="pc-cp" style="cursor:pointer;"><strong>{_pc_moeda(desc_bens)}</strong></span></div>' if desc_bens else ''}</div>
       <div class="pc-card"><h3>📗 Termo de Doação — {len(bens)} bem(ns)</h3>
-        <button type="button" class="btn pc-mini" onclick="pcCopiar(this)" data-txt="{html.escape(chr(10).join(td), quote=True)}">📋 Copiar linhas (colar na célula A11 — vai até a coluna H; o TOTAL é fórmula)</button>
+        {_pc_botoes_grade("Copiar linhas", td, PC_COLS_TD, "A11", 10, " — vai até a coluna H; o TOTAL é fórmula, não mexa") if td else '<em>Sem bens.</em>'}
         {f'<div style="font-size:13px; margin-top:6px;">Linha <strong>DESCONTO</strong> (célula I28): <span class="pc-cp" style="cursor:pointer;"><strong>{_pc_moeda(desc_bens)}</strong></span></div>' if desc_bens else ''}</div>
       <script>
-      function pcCopiar(b) {{ var t = b.getAttribute('data-txt'); navigator.clipboard.writeText(t).then(function() {{ var o = b.textContent; b.textContent = '✓ Copiado!'; setTimeout(function() {{ b.textContent = o; }}, 2500); }}); }}
+      function pcOk(b) {{ if (b.dataset.o) return; b.dataset.o = b.innerHTML; b.innerHTML = '✓ Copiado! Agora cole na planilha';
+        setTimeout(function() {{ b.innerHTML = b.dataset.o; delete b.dataset.o; }}, 2500); }}
+      function pcCopiar(b) {{ var t = b.getAttribute('data-txt'); navigator.clipboard.writeText(t).then(function() {{ pcOk(b); }}, function() {{ alert('O navegador não deixou copiar. Tente de novo.'); }}); }}
+      function pcEsc(v) {{ return String(v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;'); }}
+      // Copia em dois formatos: TABELA (com as células mescladas, que o Google Planilhas usa) e texto simples (reserva).
+      function pcCopiarGrade(b) {{
+        var g = JSON.parse(b.getAttribute('data-grade'));
+        var h = '<table style="border-collapse:collapse; font-family:Arial; font-size:' + g.f + 'pt;"><tbody>', txt = [];
+        g.r.forEach(function(lin) {{
+          h += '<tr>'; var tl = [];
+          lin.forEach(function(v, i) {{
+            var s = g.c[i];
+            h += '<td' + (s > 1 ? ' colspan="' + s + '"' : '') + ' style="border:1px solid #000000; text-align:' + g.a[i] + '; vertical-align:middle; font-family:Arial; font-size:' + g.f + 'pt;">' + pcEsc(v) + '</td>';
+            tl.push(v); for (var k = 1; k < s; k++) tl.push('');
+          }});
+          h += '</tr>'; txt.push(tl.join('\\t'));
+        }});
+        h += '</tbody></table>';
+        var plano = txt.join('\\n');
+        var reserva = function() {{ navigator.clipboard.writeText(plano).then(function() {{ pcOk(b); }}); }};
+        try {{
+          if (window.ClipboardItem && navigator.clipboard.write) {{
+            navigator.clipboard.write([new ClipboardItem({{'text/html': new Blob([h], {{type: 'text/html'}}), 'text/plain': new Blob([plano], {{type: 'text/plain'}})}})])
+              .then(function() {{ pcOk(b); }}, reserva);
+          }} else {{ reserva(); }}
+        }} catch (e) {{ reserva(); }}
+      }}
       document.addEventListener('click', function(ev) {{ var td = ev.target.closest('.pc-cp'); if (!td) return;
         var s = td.querySelector('strong'); var t = (s ? s.textContent : td.textContent).trim(); navigator.clipboard.writeText(t);
         td.style.outline = '2px solid #16a34a'; setTimeout(function() {{ td.style.outline = ''; }}, 800); }});
