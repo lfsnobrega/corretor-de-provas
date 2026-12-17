@@ -187,9 +187,12 @@ def _pc_db():
             if len(dg) in (11, 14) and (nome or "").strip():
                 conn.execute("INSERT OR IGNORE INTO pc_fornecedor (cnpj, razao_social, origem) VALUES (?, ?, 'nota')", (dg, nome.strip().upper()))
         cols = {r[1] for r in conn.execute("PRAGMA table_info(pc_despesa)")}
-        for c in ("just_motivo", "just_texto", "just_data"):  # justificativa de ausência de orçamentos (11/12/2026)
+        for c in ("just_motivo", "just_texto", "just_data",  # justificativa de ausência de orçamentos (11/12/2026)
+                  "rol_destino", "rol_motivo"):  # planejado no Rol × ata de alteração do planejamento (16/12/2026)
             if c not in cols:
                 conn.execute(f"ALTER TABLE pc_despesa ADD COLUMN {c} TEXT")
+        conn.execute("""CREATE TABLE IF NOT EXISTS pc_ata_alt (exercicio INTEGER PRIMARY KEY, data TEXT, hora TEXT,
+            textos TEXT, abertura TEXT)""")
         conn.commit()
         _PC_TABELAS_OK = True
     return conn
@@ -980,7 +983,7 @@ def _pc_ass_presidente(cfg, rotulo="Presidente do CCE/APP") -> str:
 
 def _pc_nav(ano: int, ativo: str = "") -> str:
     abas = [("painel", f"/prestacao-contas?ano={ano}", "📊 Painel"), ("despesas", f"/prestacao-contas/despesas?ano={ano}", "🧾 Despesas"),
-            ("contas", f"/prestacao-contas/contas?ano={ano}", "🏦 Contas e saldos"), ("docs", f"/prestacao-contas/documentos?ano={ano}", "📄 Documentos e ZIP"),
+            ("contas", f"/prestacao-contas/contas?ano={ano}", "🏦 Contas e saldos"), ("planejamento", f"/prestacao-contas/planejamento?ano={ano}", "🧭 Rol e planejamento"), ("docs", f"/prestacao-contas/documentos?ano={ano}", "📄 Documentos e ZIP"),
             ("drive", f"/prestacao-contas/drive?ano={ano}", "📋 Copiar para o Drive"), ("fornecedores", f"/prestacao-contas/fornecedores?ano={ano}", "🏪 Fornecedores"), ("config", f"/prestacao-contas/config?ano={ano}", "⚙️ Dados da UEx")]
     anos = "".join(f'<option value="{a}"{" selected" if a == ano else ""}>{a}</option>' for a in range(date.today().year - 2, date.today().year + 2))
     botoes = "".join(f'<a href="{u}" class="btn{" btn-primary" if k == ativo else ""}">{t}</a>' for k, u, t in abas)
@@ -2226,6 +2229,8 @@ def pc_doc(request: Request, tipo: str):
         return RedirectResponse("/", status_code=303)
     if tipo == "ata":
         return pc_doc_ata(request)
+    if tipo == "ata_alt":
+        return pc_doc_ata_alt(request)
     ano = _pc_ano(request)
     grupo = request.query_params.get("grupo") or "basico"
     if grupo not in PC_GRUPOS:
@@ -2572,7 +2577,10 @@ def pc_documentos(request: Request):
     conn = _pc_db()
     contas = _pc_contas(conn, ano, grupo)
     ga = _pc_arquivos(conn, exercicio=ano, grupo=grupo)
-    ata_arqs = _pc_arquivos(conn, exercicio=ano, grupo="todos").get("ata", [])
+    _todos = _pc_arquivos(conn, exercicio=ano, grupo="todos")
+    ata_arqs = _todos.get("ata", [])
+    alt_arqs = _todos.get("ata_alt", [])
+    tem_alt = any((d.get("rol_destino") or _pc_rol_sugestao(conn, d)[0]) == "ata" for d in _pc_despesas(conn, ano, grupo))
     rol = conn.execute("SELECT * FROM pc_rol WHERE exercicio = ? AND grupo = ?", (ano, grupo)).fetchone()
     ata = conn.execute("SELECT * FROM pc_ata WHERE exercicio = ?", (ano,)).fetchone()
     vals = _pc_ata_valores(conn, ano)
@@ -2583,7 +2591,7 @@ def pc_documentos(request: Request):
     gera = {"ca": "ca", "pa": "pa", "rol": "rol", "rb": "rb", "td": "td", "ata": "ata"}
 
     def slot(slot, rot, ger=None, extra=""):
-        lst = ata_arqs if slot == "ata" else ga.get(slot, [])
+        lst = ata_arqs if slot == "ata" else (alt_arqs if slot == "ata_alt" else ga.get(slot, []))
         arqs_html = "".join(
             f'<div style="font-size:12.5px;">📎 <a href="/prestacao-contas/arquivo/{a["id"]}" target="_blank">{html.escape(a["nome_original"] or "arquivo")}</a> ({a["paginas"] or "?"} pág.) '
             f'<button class="btn pc-mini" style="color:var(--red);" form="pc-del-{a["id"]}" onclick="return confirm(\'Remover?\');">remover</button></div>' for a in lst)
@@ -2609,7 +2617,11 @@ def pc_documentos(request: Request):
     slots_html += slot("ext_cc", "8_ext_cc.pdf — Extrato da conta corrente (jan a 31/dez)")
     slots_html += slot("ext_fi", "9_ext_fi.pdf — Extrato do fundo de investimento (jan a 31/dez)")
     slots_html += slot("ata", "10_ata_fechamento_anual.pdf — Ata (uma só, vai em todas as contas)", f"/prestacao-contas/doc/ata?ano={ano}")
-    slots_html += slot("outro", "11_…pdf — Demais documentos (cada um vira 11_nome, 12_nome…)")
+    if tem_alt or alt_arqs:
+        slots_html += slot("ata_alt", "11_ata_alteracao_planejamento.pdf — Ata de alteração do planejamento (itens fora do Rol)", f"/prestacao-contas/doc/ata_alt?ano={ano}")
+        slots_html += slot("outro", "12_…pdf — Demais documentos (cada um vira 12_nome, 13_nome…)")
+    else:
+        slots_html += slot("outro", "11_…pdf — Demais documentos (cada um vira 11_nome, 12_nome…)")
     abas = "".join(f'<a href="?ano={ano}&grupo={g}" class="btn{" btn-primary" if g == grupo else ""}">{n}</a>' for g, n in PC_GRUPOS.items())
     e = lambda v: html.escape(str(v or ""), quote=True)
     aq_pad = vals.get(grupo, {}).get("aquis_padrao", "")
@@ -2630,7 +2642,8 @@ def pc_documentos(request: Request):
         <a class="btn" href="/prestacao-contas/planilhas?ano={ano}&grupo={grupo}">📗 Planilhas .xlsx preenchidas</a></div></div>
       <form method="post" action="/prestacao-contas/rol?ano={ano}" class="pc-card"><h3>📝 Rol de Materiais — {html.escape(PC_GRUPOS[grupo])}</h3>
         <input type="hidden" name="grupo" value="{grupo}">
-        <p style="font-size:12.5px; margin:0 0 6px; color:var(--text-muted);">É feito no início do ano (manual item 2). Itens do rol que não forem comprados devem ser justificados em ata.</p>
+        <p style="font-size:12.5px; margin:0 0 6px; color:var(--text-muted);">É feito no início do ano (manual item 2). Itens do rol que não forem comprados devem ser justificados em ata.
+        Para montar o Rol só com o que foi planejado e mandar o resto para a <strong>ata de alteração do planejamento</strong>, use a aba <a href="/prestacao-contas/planejamento?ano={ano}">🧭 Rol e planejamento</a>.</p>
         <div class="pc-grid"><label style="grid-column:1/-1;">Bloco 2 — Especificação dos materiais, bens e/ou serviços prioritários
           <span style="font-weight:400; font-size:12px; color:var(--text-muted);">— um item por linha, no formato <code>Descrição ; Unidade ; Quantidade</code> (unidade e quantidade podem ficar em branco: sai “-”, como no modelo)</span>
           <textarea name="especificacao" rows="8" id="pc-rol-esp" placeholder="Robótica | Item para acondicionamento de robôs ; - ; -">{html.escape(rol['especificacao'] if rol else '')}</textarea></label>
@@ -2655,7 +2668,7 @@ async def pc_documentos_arquivo(request: Request, slot: str = Form(...), arquivo
         return RedirectResponse("/", status_code=303)
     ano = _pc_ano(request)
     grupo = request.query_params.get("grupo") or "basico"
-    validos = {s for s, _, _ in PC_SLOTS_GRUPO} | {"de_cons"}
+    validos = {s for s, _, _ in PC_SLOTS_GRUPO} | {"de_cons", "ata_alt"}
     if grupo not in PC_GRUPOS or not (slot in validos or re.match(r"^de_\d+$", slot)):
         return _pc_redir(f"/prestacao-contas/documentos?ano={ano}", erro="Documento inválido.")
     dados = await arquivo.read()
@@ -2664,7 +2677,7 @@ async def pc_documentos_arquivo(request: Request, slot: str = Form(...), arquivo
         return _pc_redir(f"/prestacao-contas/documentos?ano={ano}&grupo={grupo}", erro=erro)
     conn = _pc_db()
     conn.execute("INSERT INTO pc_arquivo (exercicio, grupo, slot, rotulo, nome_original, caminho, paginas, tamanho, enviado_por) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                 (ano, "todos" if slot == "ata" else grupo, slot, arquivo.filename, arquivo.filename, caminho, pags, len(dados), prof["id"]))
+                 (ano, "todos" if slot in ("ata", "ata_alt") else grupo, slot, arquivo.filename, arquivo.filename, caminho, pags, len(dados), prof["id"]))
     conn.commit()
     conn.close()
     return _pc_redir(f"/prestacao-contas/documentos?ano={ano}&grupo={grupo}", f"Enviado ({pags} pág.).")
@@ -2686,7 +2699,10 @@ def pc_zip(request: Request):
     conn = _pc_db()
     contas = _pc_contas(conn, ano, grupo)
     ga = _pc_arquivos(conn, exercicio=ano, grupo=grupo)
-    ga["ata"] = _pc_arquivos(conn, exercicio=ano, grupo="todos").get("ata", [])
+    _todos = _pc_arquivos(conn, exercicio=ano, grupo="todos")
+    ga["ata"] = _todos.get("ata", [])
+    ga["ata_alt"] = _todos.get("ata_alt", [])
+    tem_alt = any((d.get("rol_destino") or _pc_rol_sugestao(conn, d)[0]) == "ata" for d in _pc_despesas(conn, ano, grupo))
     pend = []
     buf = BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
@@ -2722,7 +2738,11 @@ def pc_zip(request: Request):
         put("8_ext_cc", ga.get("ext_cc"), "Extrato da conta corrente")
         put("9_ext_fi", ga.get("ext_fi"), "Extrato do fundo de investimento")
         put("10_ata_fechamento_anual", ga.get("ata"), "Ata de Fechamento Anual")
-        for n, a in enumerate(ga.get("outro", []), 11):
+        prox = 11
+        if tem_alt or ga.get("ata_alt"):
+            put("11_ata_alteracao_planejamento", ga.get("ata_alt"), "Ata de alteração do planejamento (itens fora do Rol)")
+            prox = 12
+        for n, a in enumerate(ga.get("outro", []), prox):
             base = re.sub(r"[^a-z0-9]+", "_", _pc_sem_acento(os.path.splitext(a["nome_original"] or "documento")[0]).lower()).strip("_")[:40] or "documento"
             z.writestr(f"{n}_{base}.pdf", _pc_juntar_pdf([a["caminho"]]))
         z.writestr("PENDENCIAS.txt", (f"Prestação de contas {PC_GRUPOS[grupo]} {ano} — gerado em {datetime.now().strftime('%d/%m/%Y %H:%M')}\n\n"
@@ -2730,6 +2750,309 @@ def pc_zip(request: Request):
     conn.close()
     nome_zip = f"prestacao_contas_{grupo}_{ano}.zip"
     return StreamingResponse(BytesIO(buf.getvalue()), media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{nome_zip}"'})
+
+
+# ---------- Rol × planejamento (o que estava no Rol e o que vai para a ata de alteração) ----------
+PC_ROL_MOTIVOS = {  # motivo: (rótulo, texto padrão da ata — editável na tela)
+    "eletrica": ("⚡ Problemas elétricos (ar-condicionado)",
+                 "Durante o ano letivo, a Escola apresentou problemas na rede elétrica em decorrência dos aparelhos de ar-condicionado, o que comprometeu o "
+                 "funcionamento adequado das instalações e a segurança de estudantes e profissionais. Para garantir o uso seguro dos equipamentos e a continuidade "
+                 "das aulas, foi necessário adquirir materiais e/ou serviços de manutenção elétrica que não constavam do Rol de Materiais, o que exigiu a alteração "
+                 "do planejamento da Escola."),
+    "adolescencias": ("🧑‍🎓 Escola das Adolescências",
+                      "Com a entrada da Escola no programa Escola das Adolescências, surgiram novas demandas pedagógicas e de organização dos espaços voltados aos "
+                      "estudantes dos Anos Finais, que exigiram a aquisição de materiais para o desenvolvimento das ações do programa, não previstos no planejamento inicial."),
+    "grafite": ("🎨 Oficina de grafite",
+                "Diante do sucesso da oficina de grafite realizada com os estudantes, que promoveu o protagonismo juvenil, a expressão artística e o cuidado com o "
+                "espaço escolar, a Escola adquiriu materiais para a realização e a continuidade dessa atividade."),
+    "mural": ("🖼️ Mural de encerramento do ano letivo",
+              "Para o encerramento do ano letivo, foram utilizados recursos na confecção de um mural produzido pelos estudantes juntamente com o profissional "
+              "responsável, em homenagem à Escola, valorizando a identidade da comunidade escolar e dando continuidade ao trabalho iniciado na oficina de grafite."),
+    "outro": ("✏️ Outro motivo", ""),
+}
+PC_ROL_RAZOES_PADRAO = ("As prioridades deste Rol de Materiais foram definidas a partir das necessidades da Escola para o ano letivo de {ano}: a manutenção dos "
+                        "Chromebooks utilizados pelos estudantes nas atividades pedagógicas, a aquisição de impressora para a produção de materiais e avaliações, "
+                        "e a compra de materiais de escritório para o funcionamento administrativo e pedagógico da Escola.")
+# palavras que indicam cada destino (sem acento, minúsculas) — só para SUGERIR; quem decide é a escola na tela
+_PC_ROL_PALAVRAS = [
+    ("ata", "eletrica", ("eletric", "disjuntor", "fio ", "fios", "cabo flex", "cabo pp", "tomada", "quadro de distribuicao", "ar condicionado", "ar-condicionado", "split", "eletricista")),
+    ("ata", "mural", ("mural",)),
+    ("ata", "grafite", ("grafit", "spray", "graffiti")),
+    ("ata", "adolescencia", ("adolescencia",)),
+    ("rol", "", ("chromebook", "notebook", "informatica", "carregador", "teclado", "impressora", "toner", "cartucho", "escritorio", "papelaria",
+                 "papel", "caneta", "grampeador", "grampo", "clips", "envelope", "sulfite", "pasta ", "fita adesiva", "post-it", "lapis", "borracha")),
+]
+
+
+def _pc_rol_sugestao(conn, d) -> tuple:
+    """(destino, motivo) sugeridos pela descrição da despesa e dos itens. Destino: 'rol' ou 'ata'."""
+    txt = " ".join([d.get("especificacao") or "", d.get("categoria") or ""] + [i["descricao"] or "" for i in _pc_itens(conn, d["id"])])
+    txt = " " + _pc_sem_acento(txt).lower() + " "
+    for destino, motivo, palavras in _PC_ROL_PALAVRAS:
+        if any(p in txt for p in palavras):
+            return destino, ("adolescencias" if motivo == "adolescencia" else motivo)
+    return "ata", "outro"
+
+
+def _pc_rol_classif(conn, d) -> dict:
+    """Destino/motivo valendo para a despesa (o que a escola salvou ou, se não salvou, a sugestão)."""
+    sug_dest, sug_mot = _pc_rol_sugestao(conn, d)
+    dest = d.get("rol_destino") or sug_dest
+    mot = d.get("rol_motivo") or (sug_mot if not d.get("rol_destino") else "") or "outro"
+    if mot not in PC_ROL_MOTIVOS:
+        mot = "outro"
+    return {"destino": dest, "motivo": mot, "sugerido": not d.get("rol_destino")}
+
+
+def _pc_valor_pago(d) -> float:
+    return round(sum((p[1] or 0) + (p[2] or 0) for p in d.get("partes") or []), 2) or float(d.get("valor_total") or 0)
+
+
+def _pc_rol_linhas_planejadas(conn, ano, grupo) -> list:
+    """Linhas do Bloco 2 do Rol (formato 'Categoria | Item ; - ; -') só com as despesas marcadas como planejadas."""
+    out = []
+    for d in _pc_despesas(conn, ano, grupo):
+        if _pc_rol_classif(conn, d)["destino"] != "rol" or _pc_valor_pago(d) <= 0:
+            continue
+        esp = (d.get("especificacao") or "").strip()
+        cands = [esp] if esp else [i["descricao"].strip().capitalize() for i in _pc_itens(conn, d["id"]) if (i["descricao"] or "").strip()]
+        for x in cands:
+            if x and x not in out:
+                out.append(x)
+    return out
+
+
+def _pc_ata_alt_textos(conn, ano) -> tuple:
+    r = conn.execute("SELECT * FROM pc_ata_alt WHERE exercicio = ?", (ano,)).fetchone()
+    try:
+        t = json.loads(r["textos"] or "{}") if r else {}
+    except ValueError:
+        t = {}
+    return r, {k: (t.get(k) if t.get(k) is not None else v[1]) for k, v in PC_ROL_MOTIVOS.items()}
+
+
+@router.get("/prestacao-contas/planejamento", response_class=HTMLResponse)
+def pc_planejamento(request: Request):
+    prof = _ctx["get_prof"](request)
+    if not _pode_prestacao(prof):
+        return RedirectResponse("/", status_code=303)
+    ano = _pc_ano(request)
+    conn = _pc_db()
+    desps = _pc_despesas(conn, ano)
+    nums = _pc_numeros(conn, ano)
+    ata_r, textos = _pc_ata_alt_textos(conn, ano)
+    rol_prev = {g: _pc_rol_linhas_planejadas(conn, ano, g) for g in PC_GRUPOS if _pc_contas(conn, ano, g)}
+    rol_salvo = {r["grupo"]: r for r in conn.execute("SELECT * FROM pc_rol WHERE exercicio = ?", (ano,)).fetchall()}
+    classes = {d["id"]: _pc_rol_classif(conn, d) for d in desps}
+    itens = {d["id"]: _pc_itens(conn, d["id"]) for d in desps}
+    conn.close()
+    e = lambda v: html.escape(str(v or ""), quote=True)
+    curto = {"basico": "Básico", "qualidade": "Qualidade", "equidade": "Equidade"}
+    tot_rol = sum(_pc_valor_pago(d) for d in desps if classes[d["id"]]["destino"] == "rol")
+    por_mot = {}
+    for d in desps:
+        c = classes[d["id"]]
+        if c["destino"] == "ata" and _pc_valor_pago(d) > 0:
+            por_mot.setdefault(c["motivo"], []).append(d)
+    n_sug = sum(1 for d in desps if classes[d["id"]]["sugerido"])
+    linhas = ""
+    for d in desps:
+        c = classes[d["id"]]
+        its = itens[d["id"]]
+        its_txt = "; ".join((i["descricao"] or "")[:40] for i in its[:3]) + (f" (+{len(its) - 3})" if len(its) > 3 else "")
+        mot_opts = "".join(f'<option value="{k}"{" selected" if k == c["motivo"] else ""}>{html.escape(v[0])}</option>' for k, v in PC_ROL_MOTIVOS.items())
+        linhas += f"""<tr class="pc-pl-l" data-dest="{c['destino']}">
+          <td style="white-space:nowrap; font-size:12px;">{html.escape(_pc_rotulo_numero(nums.get(d['id'], {})))}<br><span style="color:var(--text-muted);">{", ".join(curto[g] for g in sorted(d['grupos'])) or "sem conta"}</span></td>
+          <td><strong>{html.escape(d['fornecedor_nome'] or 'sem fornecedor')}</strong><br><span style="font-size:12px; color:var(--text-muted);">{html.escape(d['doc_tipo'] or 'NF')} {html.escape(d['doc_numero'] or '')} · {_pc_br(d['doc_data'])}</span></td>
+          <td style="font-size:12.5px;">{html.escape(d['especificacao'] or '—')}<br><span style="color:var(--text-muted); font-size:11.5px;">{html.escape(its_txt)}</span></td>
+          <td style="text-align:right; white-space:nowrap;">R$ {_pc_moeda(_pc_valor_pago(d))}</td>
+          <td><select name="dest_{d['id']}" onchange="this.closest('tr').dataset.dest = this.value;" style="min-width:150px;">
+                <option value="rol"{" selected" if c['destino'] == 'rol' else ""}>📝 Planejado no Rol</option>
+                <option value="ata"{" selected" if c['destino'] == 'ata' else ""}>🗒️ Ata de alteração</option></select>
+              {'<div style="font-size:11px; color:#b45309;">sugestão — confira</div>' if c['sugerido'] else ''}</td>
+          <td><select name="mot_{d['id']}" class="pc-pl-mot" style="min-width:200px;">{mot_opts}</select></td></tr>"""
+    resumo_ata = "".join(f'<div>• {html.escape(PC_ROL_MOTIVOS[k][0])}: <strong>{len(v)}</strong> despesa(s) — R$ {_pc_moeda(sum(_pc_valor_pago(x) for x in v))}</div>'
+                         for k, v in por_mot.items()) or "<div>Nenhuma despesa fora do Rol.</div>"
+    rol_cards = ""
+    for g, lst in rol_prev.items():
+        r = rol_salvo.get(g)
+        atual = [x[0] for x in _pc_rol_linhas(r["especificacao"] if r else "")]
+        igual = atual == lst
+        rol_cards += f"""<div class="pc-slot" style="align-items:flex-start;"><div class="rot"><strong>{html.escape(PC_GRUPOS[g])}</strong> — {len(lst)} linha(s) planejada(s)
+            {'<span class="pc-ok">✅ o Rol salvo já está igual</span>' if igual and lst else ('<span class="pc-aviso">o Rol salvo está diferente — clique em montar</span>' if lst else '<span style="color:var(--text-muted);">(nenhuma despesa planejada nesta conta)</span>')}
+            <div style="font-size:12px; color:var(--text-muted); margin-top:3px;">{"<br>".join(html.escape(x) for x in lst[:12])}{"<br>…" if len(lst) > 12 else ""}</div></div>
+          <div style="display:flex; flex-direction:column; gap:4px;">
+            {f'<form method="post" action="/prestacao-contas/planejamento/montar-rol?ano={ano}&grupo={g}"><button class="btn pc-mini btn-primary" onclick="return confirm({html.escape(json.dumps("Substituir o Bloco 2 do Rol do " + PC_GRUPOS[g] + " pelas linhas planejadas?"), quote=True)});">📝 Montar o Rol com estes itens</button></form>' if lst else ''}
+            <a class="btn pc-mini" target="_blank" href="/prestacao-contas/doc/rol?ano={ano}&grupo={g}">🖨️ Ver o Rol</a>
+            <a class="btn pc-mini" href="/prestacao-contas/documentos?ano={ano}&grupo={g}">✏️ Editar razões / data</a></div></div>"""
+    mot_usados = [k for k in PC_ROL_MOTIVOS if k in por_mot]
+    textos_html = "".join(f"""<label style="grid-column:1/-1;">{html.escape(PC_ROL_MOTIVOS[k][0])} — {len(por_mot.get(k, []))} despesa(s)
+          <textarea name="texto_{k}" rows="4" placeholder="Escreva o motivo">{html.escape(textos[k])}</textarea></label>""" for k in mot_usados) or '<div style="font-size:13px;">Nenhuma despesa marcada para a ata.</div>'
+    abertura_pad = ("Inicialmente, foram apresentados os itens priorizados no Rol de Materiais, Bens e Serviços Prioritários do exercício — manutenção dos Chromebooks, "
+                    "aquisição de impressora e materiais de escritório —, cuja aquisição foi realizada conforme o planejado.")
+    content = _pc_nav(ano, "planejamento") + _pc_msg(request) + f"""<style>tr.pc-pl-l[data-dest="rol"] .pc-pl-mot {{ opacity:.3; pointer-events:none; }}
+        tr.pc-pl-l[data-dest="rol"] td {{ background:#f0fdf4; }}</style>
+      <div class="pc-card" style="font-size:13px;">O <strong>Rol de Materiais</strong> deve trazer o que foi <strong>planejado</strong> para o ano (manual item 2). Aqui você marca, para cada despesa,
+        se ela estava <strong>📝 planejada no Rol</strong> (ex.: manutenção dos Chromebooks, impressora, material de escritório) ou se foi uma <strong>🗒️ alteração do planejamento</strong>,
+        que vai explicada numa <strong>ata à parte</strong> do Conselho (problemas elétricos do ar-condicionado, Escola das Adolescências, oficina de grafite, mural de encerramento…).
+        O sistema já deixa uma <span style="color:#b45309;">sugestão</span> pela descrição da nota — confira e clique em <strong>Salvar</strong>.</div>
+      <div class="pc-grid" style="grid-template-columns:1fr 1fr; gap:12px;">
+        <div class="pc-card"><h3>📝 No Rol (planejado)</h3><div style="font-size:13px;"><strong>{sum(1 for d in desps if classes[d['id']]['destino'] == 'rol')}</strong> despesa(s) — R$ {_pc_moeda(tot_rol)}</div></div>
+        <div class="pc-card"><h3>🗒️ Na ata de alteração</h3><div style="font-size:13px; line-height:1.6;">{resumo_ata}</div></div></div>
+      <form method="post" action="/prestacao-contas/planejamento/salvar?ano={ano}" class="pc-card"><h3>1️⃣ Classifique as despesas de {ano}</h3>
+        {f'<div class="pc-aviso" style="font-size:12.5px; margin-bottom:6px;">{n_sug} despesa(s) ainda com sugestão automática (não salvas).</div>' if n_sug else ''}
+        <div style="overflow-x:auto;"><table class="pc-tab"><thead><tr><th>Despesa</th><th>Fornecedor / documento</th><th>Especificação / itens</th><th style="text-align:right;">Valor</th><th>Destino</th><th>Motivo (se for para a ata)</th></tr></thead>
+        <tbody>{linhas or '<tr><td colspan="6" style="padding:16px; text-align:center;">Nenhuma despesa neste exercício.</td></tr>'}</tbody></table></div>
+        <div style="margin-top:10px;"><button class="btn btn-primary">💾 Salvar classificação</button></div></form>
+      <div class="pc-card"><h3>2️⃣ Rol de Materiais — só com o planejado</h3>
+        <p style="font-size:12.5px; margin:0 0 6px; color:var(--text-muted);">“Montar” troca o Bloco 2 do Rol de cada conta pelas linhas das despesas planejadas (no formato do seu modelo: <code>Categoria | Item</code>, unidade e quantidade “-”).
+        Se as razões (Bloco 3) estiverem em branco, entra um texto sobre Chromebooks, impressora e material de escritório — dá para mudar em Documentos. A <strong>data (Bloco 4)</strong> não é preenchida: escreva a data real em que o Rol for assinado.</p>
+        {rol_cards or '<div style="font-size:13px;">Cadastre as contas em “Contas e saldos”.</div>'}</div>
+      <form method="post" action="/prestacao-contas/planejamento/ata?ano={ano}" class="pc-card"><h3>3️⃣ Ata de alteração do planejamento (uma só, vale para todas as contas)</h3>
+        <p style="font-size:12.5px; margin:0 0 6px; color:var(--text-muted);">A ata lista, para cada motivo, as despesas marcadas acima (nota, fornecedor, especificação e valor). Os textos já vêm escritos — revise e ajuste com os fatos da Escola.
+        Depois: 🖨️ imprimir → assinar → enviar em <strong>Documentos e ZIP</strong> (vira <code>11_ata_alteracao_planejamento.pdf</code> no ZIP das contas que têm despesas fora do Rol).</p>
+        <div class="pc-grid"><label>Data da reunião<input type="date" name="data" value="{e(ata_r['data'] if ata_r else '')}"></label>
+          <label>Hora<input name="hora" value="{e(ata_r['hora'] if ata_r else '')}" placeholder="14:00"></label>
+          <label style="grid-column:1/-1;">Abertura (o que estava no Rol)<textarea name="abertura" rows="3">{html.escape((ata_r['abertura'] if ata_r and ata_r['abertura'] is not None else abertura_pad))}</textarea></label>
+          {textos_html}</div>
+        <div style="margin-top:8px; display:flex; gap:8px;"><button class="btn btn-primary pc-mini">💾 Salvar textos da ata</button>
+          <a class="btn pc-mini" target="_blank" href="/prestacao-contas/doc/ata_alt?ano={ano}">🖨️ Gerar a ata para imprimir</a></div></form>"""
+    return HTMLResponse(_ctx["render_page"]("Prestação de Contas", content, active="prestacao-contas"))
+
+
+@router.post("/prestacao-contas/planejamento/salvar")
+async def pc_planejamento_salvar(request: Request):
+    prof = _ctx["get_prof"](request)
+    if not _pode_prestacao(prof):
+        return RedirectResponse("/", status_code=303)
+    ano = _pc_ano(request)
+    form = await request.form()
+    conn = _pc_db()
+    n = 0
+    for k, v in form.items():
+        m = re.match(r"^dest_(\d+)$", k)
+        if not m or v not in ("rol", "ata"):
+            continue
+        did = int(m.group(1))
+        mot = str(form.get(f"mot_{did}") or "outro")
+        mot = mot if (v == "ata" and mot in PC_ROL_MOTIVOS) else ("" if v == "rol" else "outro")
+        n += conn.execute("UPDATE pc_despesa SET rol_destino = ?, rol_motivo = ? WHERE id = ? AND exercicio = ?", (v, mot, did, ano)).rowcount
+    conn.commit()
+    conn.close()
+    return _pc_redir(f"/prestacao-contas/planejamento?ano={ano}", f"Classificação salva ({n} despesa(s)).")
+
+
+@router.post("/prestacao-contas/planejamento/montar-rol")
+def pc_planejamento_montar_rol(request: Request):
+    prof = _ctx["get_prof"](request)
+    if not _pode_prestacao(prof):
+        return RedirectResponse("/", status_code=303)
+    ano = _pc_ano(request)
+    g = request.query_params.get("grupo") or ""
+    if g not in PC_GRUPOS:
+        return _pc_redir(f"/prestacao-contas/planejamento?ano={ano}", erro="Conta inválida.")
+    conn = _pc_db()
+    lst = _pc_rol_linhas_planejadas(conn, ano, g)
+    if not lst:
+        conn.close()
+        return _pc_redir(f"/prestacao-contas/planejamento?ano={ano}", erro=f"Nenhuma despesa planejada no {PC_GRUPOS[g]}.")
+    esp = "\n".join(f"{x} ; - ; -" for x in lst)
+    r = conn.execute("SELECT * FROM pc_rol WHERE exercicio = ? AND grupo = ?", (ano, g)).fetchone()
+    raz = (r["razoes"] if r and (r["razoes"] or "").strip() else PC_ROL_RAZOES_PADRAO.format(ano=ano))
+    conn.execute("""INSERT INTO pc_rol (exercicio, grupo, especificacao, razoes, local_data) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(exercicio, grupo) DO UPDATE SET especificacao = excluded.especificacao, razoes = excluded.razoes""",
+                 (ano, g, esp, raz, r["local_data"] if r else ""))
+    conn.commit()
+    conn.close()
+    return _pc_redir(f"/prestacao-contas/planejamento?ano={ano}", f"Rol do {PC_GRUPOS[g]} montado com {len(lst)} linha(s).")
+
+
+@router.post("/prestacao-contas/planejamento/ata")
+async def pc_planejamento_ata(request: Request):
+    prof = _ctx["get_prof"](request)
+    if not _pode_prestacao(prof):
+        return RedirectResponse("/", status_code=303)
+    ano = _pc_ano(request)
+    form = await request.form()
+    conn = _pc_db()
+    _r, textos = _pc_ata_alt_textos(conn, ano)
+    for k in PC_ROL_MOTIVOS:
+        if f"texto_{k}" in form:
+            textos[k] = str(form.get(f"texto_{k}") or "").strip()[:4000]
+    conn.execute("""INSERT INTO pc_ata_alt (exercicio, data, hora, textos, abertura) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(exercicio) DO UPDATE SET data = excluded.data, hora = excluded.hora, textos = excluded.textos, abertura = excluded.abertura""",
+                 (ano, _pc_data_iso(str(form.get("data") or "")), str(form.get("hora") or "").strip()[:10], json.dumps(textos, ensure_ascii=False),
+                  str(form.get("abertura") or "").strip()[:3000]))
+    conn.commit()
+    conn.close()
+    return _pc_redir(f"/prestacao-contas/planejamento?ano={ano}", "Textos da ata salvos.")
+
+
+def pc_doc_ata_alt(request: Request):
+    """Ata do Conselho com a alteração do planejamento: as despesas fora do Rol, agrupadas por motivo."""
+    ano = _pc_ano(request)
+    conn = _pc_db()
+    cfg = _pc_config(conn)
+    ata_r, textos = _pc_ata_alt_textos(conn, ano)
+    desps = _pc_despesas(conn, ano)
+    por_mot = {}
+    for d in desps:
+        c = _pc_rol_classif(conn, d)
+        if c["destino"] == "ata" and _pc_valor_pago(d) > 0:  # despesa sem valor (rascunho) não entra na ata
+            por_mot.setdefault(c["motivo"], []).append(d)
+    grupos_usados = []
+    for lst in por_mot.values():
+        for d in lst:
+            for g in sorted(d["grupos"]):
+                if g not in grupos_usados:
+                    grupos_usados.append(g)
+    conn.close()
+    e = html.escape
+    b = lambda s: f"{e(_pc_titulo(s))}" if s else "________________________"
+    try:
+        dd = date.fromisoformat(ata_r["data"] if ata_r else "")
+        dia, mes, an = str(dd.day), PC_MESES[dd.month - 1], str(dd.year)
+    except (TypeError, ValueError):
+        dia, mes, an = "____", "__________", "______"
+    membros = [x.strip() for x in (cfg["cce_membros"] or "").splitlines() if x.strip()]
+    pessoas = (f"{b(cfg['presidente_nome'])} (Presidente), {b(cfg['cce_vice'])} (Vice-presidente), {b(cfg['cce_tesoureiro'])} (Tesoureiro), "
+               f"{b(cfg['cce_secretario'])} (Secretário)" + "".join(f", {b(x)} (Membro)" for x in membros))
+    nomes_prog = {"basico": "PDDE Básico", "qualidade": "PDDE Qualidade", "equidade": "PDDE Equidade"}
+    gs = grupos_usados or list(PC_GRUPOS)
+    progs_txt = nomes_prog[gs[0]] if len(gs) == 1 else ", ".join(nomes_prog[g] for g in gs[:-1]) + " e " + nomes_prog[gs[-1]]
+    abertura = (ata_r["abertura"] if ata_r and ata_r["abertura"] is not None else
+                "Inicialmente, foram apresentados os itens priorizados no Rol de Materiais, Bens e Serviços Prioritários do exercício — manutenção dos Chromebooks, "
+                "aquisição de impressora e materiais de escritório —, cuja aquisição foi realizada conforme o planejado.")
+    blocos, total = "", 0.0
+    for n, k in enumerate([k for k in PC_ROL_MOTIVOS if k in por_mot], 1):
+        lst = por_mot[k]
+        sub = sum(_pc_valor_pago(d) for d in lst)
+        total += sub
+        itens = "; ".join(
+            f"{e(d['doc_tipo'] or 'NF')} nº {e(d['doc_numero'] or 's/n')}, de {_pc_br(d['doc_data']) or '__/__/____'}, {e(d['fornecedor_nome'] or '')}"
+            f"{' (' + e((d['especificacao'] or '').strip()) + ')' if (d['especificacao'] or '').strip() else ''}, no valor de R$ {_pc_moeda(_pc_valor_pago(d))}"
+            f" ({', '.join(nomes_prog[g] for g in sorted(d['grupos'])) or 'conta não informada'})" for d in lst)
+        titulo = PC_ROL_MOTIVOS[k][0].split(" ", 1)[1]
+        blocos += (f'<div class="ata" style="margin-top:2.5mm; text-indent:10mm;"><b>{n}. {e(titulo)}.</b> {e(textos.get(k) or "________________________________________________")} '
+                   f'Despesa(s) realizada(s): {itens}. Subtotal: R$ {_pc_moeda(sub)}.</div>')
+    if not blocos:
+        blocos = '<div class="ata" style="margin-top:2.5mm;">(Nenhuma despesa marcada como alteração do planejamento na aba “Rol e planejamento”.)</div>'
+    assinaturas = [(cfg['presidente_nome'], 'Presidente'), (cfg['cce_vice'], 'Vice-presidente'), (cfg['cce_tesoureiro'], 'Tesoureiro(a)'),
+                   (cfg['cce_secretario'], 'Secretário(a)')] + [(x, 'Membro') for x in membros]
+    corpo = f"""<div class="pg"><div class="ata centro" style="font-weight:700; font-size:12pt; text-align:center; margin:4mm 0 2mm;">ATA DE REUNIÃO DO CONSELHO COMUNITÁRIO ESCOLAR</div>
+      <div class="ata centro" style="font-weight:700; font-size:11pt; text-align:center; margin-bottom:2mm;">ALTERAÇÃO DO PLANEJAMENTO DA APLICAÇÃO DOS RECURSOS – EXERCÍCIO DE {ano}</div>
+      <div class="ata centro" style="font-weight:700; font-size:10pt; text-align:center; margin-bottom:5mm;">Programa Dinheiro Direto na Escola - PDDE e Ações Integradas</div>
+      <div class="ata" style="text-indent:10mm;">Aos {dia} dias do mês de {mes} do ano de {an}, às {e(ata_r['hora']) if ata_r and ata_r['hora'] else '_____'} horas, reuniram-se nas dependências da
+      {e(_pc_titulo(cfg['escola_nome']))}, situada à {e(_pc_titulo(cfg['endereco']))}, {e(cfg['municipio'])}/{e(cfg['uf'])}, os membros do Conselho Comunitário Escolar, a saber: {pessoas},
+      para deliberar sobre a alteração do planejamento da aplicação dos recursos do {e(progs_txt)} no exercício de {ano}, em relação ao Rol de Materiais, Bens e Serviços Prioritários.
+      {e(abertura)} Em seguida, foi exposto que, no decorrer do ano letivo, surgiram necessidades não previstas no planejamento inicial, que exigiram a sua alteração, a saber:</div>
+      {blocos}
+      <div class="ata" style="margin-top:2.5mm; text-indent:10mm;">Após a exposição e a análise dos documentos, o Conselho Comunitário Escolar considerou que as despesas acima relacionadas são compatíveis com as
+      finalidades do Programa e foram necessárias ao funcionamento da Escola e ao desenvolvimento das atividades pedagógicas, e aprovou a alteração do planejamento e a utilização dos
+      recursos no valor total de R$ {_pc_moeda(total)}. Nada mais havendo a tratar, a presente ata foi lavrada, lida e aprovada pelos membros presentes, sendo assinada por todos para que
+      produza os efeitos legais.</div>
+      <div class="ata-ass">{"".join(f'<div>{e(_pc_titulo(n)) if n else "&nbsp;"}<br><span style="font-size:9pt;">{f}</span></div>' for n, f in assinaturas)}</div></div>"""
+    return _pc_pagina_doc("Ata de Alteração do Planejamento", corpo)
 
 
 # ---------- copiar para o Drive (planilhas da SME) ----------
