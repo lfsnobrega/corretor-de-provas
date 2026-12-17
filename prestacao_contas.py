@@ -192,7 +192,9 @@ def _pc_db():
             if c not in cols:
                 conn.execute(f"ALTER TABLE pc_despesa ADD COLUMN {c} TEXT")
         conn.execute("""CREATE TABLE IF NOT EXISTS pc_ata_alt (exercicio INTEGER PRIMARY KEY, data TEXT, hora TEXT,
-            textos TEXT, abertura TEXT)""")
+            textos TEXT, abertura TEXT, presentes TEXT)""")
+        if "presentes" not in {r[1] for r in conn.execute("PRAGMA table_info(pc_ata_alt)")}:
+            conn.execute("ALTER TABLE pc_ata_alt ADD COLUMN presentes TEXT")  # quem participou da reunião (16/12/2026)
         conn.commit()
         _PC_TABELAS_OK = True
     return conn
@@ -2822,6 +2824,31 @@ def _pc_rol_linhas_planejadas(conn, ano, grupo) -> list:
     return out
 
 
+def _pc_pessoas_conselho(cfg) -> list:
+    """Pessoas cadastradas em Dados da UEx, na ordem da ata: [(nome, função)]."""
+    out = []
+    for k, f in (("presidente_nome", "Presidente"), ("cce_vice", "Vice-presidente"), ("cce_tesoureiro", "Tesoureiro(a)"), ("cce_secretario", "Secretário(a)")):
+        if (cfg.get(k) or "").strip():
+            out.append((cfg[k].strip(), f))
+    out += [(x.strip(), "Membro") for x in (cfg.get("cce_membros") or "").splitlines() if x.strip()]
+    for l in (cfg.get("conselho_fiscal") or "").splitlines():
+        nome = l.split(";")[0].strip()
+        if nome and nome not in [o[0] for o in out]:
+            out.append((nome, "Conselho Fiscal"))
+    return out
+
+
+def _pc_ata_alt_presentes(ata_r, cfg) -> list:
+    """Quem participou da reunião de alteração do planejamento. Se ainda não foi escolhido: todo o CCE (como na ata de fechamento)."""
+    try:
+        lst = json.loads(ata_r["presentes"]) if ata_r and ata_r["presentes"] else None
+    except (ValueError, KeyError, IndexError):
+        lst = None
+    if lst is None:
+        return [p for p in _pc_pessoas_conselho(cfg) if p[1] != "Conselho Fiscal"]
+    return [(str(x[0]), str(x[1])) for x in lst if x and str(x[0]).strip()]
+
+
 def _pc_ata_alt_textos(conn, ano) -> tuple:
     r = conn.execute("SELECT * FROM pc_ata_alt WHERE exercicio = ?", (ano,)).fetchone()
     try:
@@ -2841,6 +2868,9 @@ def pc_planejamento(request: Request):
     desps = _pc_despesas(conn, ano)
     nums = _pc_numeros(conn, ano)
     ata_r, textos = _pc_ata_alt_textos(conn, ano)
+    cfg = _pc_config(conn)
+    pessoas = _pc_pessoas_conselho(cfg)
+    presentes = _pc_ata_alt_presentes(ata_r, cfg)
     rol_prev = {g: _pc_rol_linhas_planejadas(conn, ano, g) for g in PC_GRUPOS if _pc_contas(conn, ano, g)}
     rol_salvo = {r["grupo"]: r for r in conn.execute("SELECT * FROM pc_rol WHERE exercicio = ?", (ano,)).fetchall()}
     classes = {d["id"]: _pc_rol_classif(conn, d) for d in desps}
@@ -2890,6 +2920,50 @@ def pc_planejamento(request: Request):
           <textarea name="texto_{k}" rows="4" placeholder="Escreva o motivo">{html.escape(textos[k])}</textarea></label>""" for k in mot_usados) or '<div style="font-size:13px;">Nenhuma despesa marcada para a ata.</div>'
     abertura_pad = ("Inicialmente, foram apresentados os itens priorizados no Rol de Materiais, Bens e Serviços Prioritários do exercício — manutenção dos Chromebooks, "
                     "aquisição de impressora e materiais de escritório —, cuja aquisição foi realizada conforme o planejado.")
+    pes_opts = "".join(f'<option value="{e(json.dumps([n, f], ensure_ascii=False))}">{html.escape(n)} — {html.escape(f)}</option>' for n, f in pessoas)
+    presentes_html = f"""<div style="grid-column:1/-1;"><div style="font-weight:600; font-size:13px; margin-bottom:4px;">👥 Quem participou da reunião
+        <span style="font-weight:400; font-size:12px; color:var(--text-muted);">— entram no texto da ata (“a saber: …”) e nas linhas de assinatura, nesta ordem</span></div>
+      <div id="pc-pres" style="display:flex; flex-direction:column; gap:4px; margin-bottom:6px;"></div>
+      <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+        <select id="pc-pres-sel" style="width:auto; min-width:260px;"><option value="">— escolha uma pessoa do Conselho —</option>{pes_opts}</select>
+        <button type="button" class="btn pc-mini" onclick="pcPresAddSel()">➕ Adicionar</button>
+        <button type="button" class="btn pc-mini" onclick="pcPresTodos()">➕ Adicionar todo o CCE</button>
+        <span style="color:var(--text-muted); font-size:12px;">ou outra pessoa:</span>
+        <input id="pc-pres-nome" placeholder="Nome" style="width:200px;"><input id="pc-pres-func" placeholder="Função (ex.: Professor(a))" style="width:170px;">
+        <button type="button" class="btn pc-mini" onclick="pcPresAddOutro()">➕ Adicionar</button></div>
+      {'' if pessoas else '<div class="pc-aviso" style="font-size:12px; margin-top:4px;">Cadastre o Conselho em <a href="/prestacao-contas/config?ano=' + str(ano) + '">⚙️ Dados da UEx</a> para aparecer na lista.</div>'}
+      <input type="hidden" name="presentes" id="pc-pres-json"></div>
+    <script>
+    var pcPres = {json.dumps([list(p) for p in presentes], ensure_ascii=False)};
+    var pcPessoas = {json.dumps([list(p) for p in pessoas if p[1] != "Conselho Fiscal"], ensure_ascii=False)};
+    function pcPresDesenha() {{
+      var box = document.getElementById('pc-pres'); box.innerHTML = '';
+      if (!pcPres.length) box.innerHTML = '<div style="font-size:12.5px; color:var(--red);">Ninguém adicionado ainda.</div>';
+      pcPres.forEach(function(p, i) {{
+        var d = document.createElement('div');
+        d.style.cssText = 'display:flex; align-items:center; gap:6px; padding:4px 8px; border:1px solid var(--border); border-radius:6px; font-size:13px; background:#f8fafc;';
+        d.innerHTML = '<span style="color:var(--text-muted); width:20px;">' + (i + 1) + '.</span><strong></strong><span style="color:var(--text-muted);"></span>'
+          + '<span style="margin-left:auto; display:flex; gap:4px;">'
+          + '<button type="button" class="btn pc-mini" title="Subir">↑</button><button type="button" class="btn pc-mini" title="Descer">↓</button>'
+          + '<button type="button" class="btn pc-mini" style="color:var(--red);" title="Tirar">✕</button></span>';
+        d.querySelector('strong').textContent = p[0]; d.querySelectorAll('span')[1].textContent = '— ' + p[1];
+        var bs = d.querySelectorAll('button');
+        bs[0].onclick = function() {{ if (i > 0) {{ var t = pcPres[i - 1]; pcPres[i - 1] = pcPres[i]; pcPres[i] = t; pcPresDesenha(); }} }};
+        bs[1].onclick = function() {{ if (i < pcPres.length - 1) {{ var t = pcPres[i + 1]; pcPres[i + 1] = pcPres[i]; pcPres[i] = t; pcPresDesenha(); }} }};
+        bs[2].onclick = function() {{ pcPres.splice(i, 1); pcPresDesenha(); }};
+        box.appendChild(d);
+      }});
+      document.getElementById('pc-pres-json').value = JSON.stringify(pcPres);
+    }}
+    function pcPresTem(n) {{ return pcPres.some(function(p) {{ return p[0].toLowerCase() === n.toLowerCase(); }}); }}
+    function pcPresAddSel() {{ var s = document.getElementById('pc-pres-sel'); if (!s.value) return;
+      var p = JSON.parse(s.value); if (pcPresTem(p[0])) {{ alert(p[0] + ' já está na lista.'); return; }} pcPres.push(p); s.value = ''; pcPresDesenha(); }}
+    function pcPresTodos() {{ pcPessoas.forEach(function(p) {{ if (!pcPresTem(p[0])) pcPres.push(p); }}); pcPresDesenha(); }}
+    function pcPresAddOutro() {{ var n = document.getElementById('pc-pres-nome').value.trim(), f = document.getElementById('pc-pres-func').value.trim();
+      if (!n) {{ alert('Escreva o nome.'); return; }} if (pcPresTem(n)) {{ alert(n + ' já está na lista.'); return; }}
+      pcPres.push([n, f || 'Convidado(a)']); document.getElementById('pc-pres-nome').value = ''; document.getElementById('pc-pres-func').value = ''; pcPresDesenha(); }}
+    document.addEventListener('DOMContentLoaded', pcPresDesenha);
+    </script>"""
     content = _pc_nav(ano, "planejamento") + _pc_msg(request) + f"""<style>tr.pc-pl-l[data-dest="rol"] .pc-pl-mot {{ opacity:.3; pointer-events:none; }}
         tr.pc-pl-l[data-dest="rol"] td {{ background:#f0fdf4; }}</style>
       <div class="pc-card" style="font-size:13px;">O <strong>Rol de Materiais</strong> deve trazer o que foi <strong>planejado</strong> para o ano (manual item 2). Aqui você marca, para cada despesa,
@@ -2913,6 +2987,7 @@ def pc_planejamento(request: Request):
         Depois: 🖨️ imprimir → assinar → enviar em <strong>Documentos e ZIP</strong> (vira <code>11_ata_alteracao_planejamento.pdf</code> no ZIP das contas que têm despesas fora do Rol).</p>
         <div class="pc-grid"><label>Data da reunião<input type="date" name="data" value="{e(ata_r['data'] if ata_r else '')}"></label>
           <label>Hora<input name="hora" value="{e(ata_r['hora'] if ata_r else '')}" placeholder="14:00"></label>
+          {presentes_html}
           <label style="grid-column:1/-1;">Abertura (o que estava no Rol)<textarea name="abertura" rows="3">{html.escape((ata_r['abertura'] if ata_r and ata_r['abertura'] is not None else abertura_pad))}</textarea></label>
           {textos_html}</div>
         <div style="margin-top:8px; display:flex; gap:8px;"><button class="btn btn-primary pc-mini">💾 Salvar textos da ata</button>
@@ -2979,10 +3054,17 @@ async def pc_planejamento_ata(request: Request):
     for k in PC_ROL_MOTIVOS:
         if f"texto_{k}" in form:
             textos[k] = str(form.get(f"texto_{k}") or "").strip()[:4000]
-    conn.execute("""INSERT INTO pc_ata_alt (exercicio, data, hora, textos, abertura) VALUES (?, ?, ?, ?, ?)
-                    ON CONFLICT(exercicio) DO UPDATE SET data = excluded.data, hora = excluded.hora, textos = excluded.textos, abertura = excluded.abertura""",
+    try:
+        pres = [[str(x[0]).strip()[:120], str(x[1] if len(x) > 1 else "").strip()[:60] or "Convidado(a)"]
+                for x in json.loads(str(form.get("presentes") or "[]")) if isinstance(x, list) and x and str(x[0]).strip()][:40]
+        pres_json = json.dumps(pres, ensure_ascii=False)
+    except ValueError:
+        pres_json = _r["presentes"] if _r else None
+    conn.execute("""INSERT INTO pc_ata_alt (exercicio, data, hora, textos, abertura, presentes) VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(exercicio) DO UPDATE SET data = excluded.data, hora = excluded.hora, textos = excluded.textos, abertura = excluded.abertura,
+                    presentes = excluded.presentes""",
                  (ano, _pc_data_iso(str(form.get("data") or "")), str(form.get("hora") or "").strip()[:10], json.dumps(textos, ensure_ascii=False),
-                  str(form.get("abertura") or "").strip()[:3000]))
+                  str(form.get("abertura") or "").strip()[:3000], pres_json))
     conn.commit()
     conn.close()
     return _pc_redir(f"/prestacao-contas/planejamento?ano={ano}", "Textos da ata salvos.")
@@ -3014,9 +3096,10 @@ def pc_doc_ata_alt(request: Request):
         dia, mes, an = str(dd.day), PC_MESES[dd.month - 1], str(dd.year)
     except (TypeError, ValueError):
         dia, mes, an = "____", "__________", "______"
-    membros = [x.strip() for x in (cfg["cce_membros"] or "").splitlines() if x.strip()]
-    pessoas = (f"{b(cfg['presidente_nome'])} (Presidente), {b(cfg['cce_vice'])} (Vice-presidente), {b(cfg['cce_tesoureiro'])} (Tesoureiro), "
-               f"{b(cfg['cce_secretario'])} (Secretário)" + "".join(f", {b(x)} (Membro)" for x in membros))
+    presentes = _pc_ata_alt_presentes(ata_r, cfg)
+    _fx = lambda f: f.replace("(a)", "")  # no texto: "Tesoureiro", "Secretário" (como no modelo da ata)
+    pessoas = (", ".join(f"{b(n)} ({e(_fx(f))})" for n, f in presentes[:-1]) + (" e " if len(presentes) > 1 else "")
+               + (f"{b(presentes[-1][0])} ({e(_fx(presentes[-1][1]))})" if presentes else "________________________"))
     nomes_prog = {"basico": "PDDE Básico", "qualidade": "PDDE Qualidade", "equidade": "PDDE Equidade"}
     gs = grupos_usados or list(PC_GRUPOS)
     progs_txt = nomes_prog[gs[0]] if len(gs) == 1 else ", ".join(nomes_prog[g] for g in gs[:-1]) + " e " + nomes_prog[gs[-1]]
@@ -3037,13 +3120,12 @@ def pc_doc_ata_alt(request: Request):
                    f'Despesa(s) realizada(s): {itens}. Subtotal: R$ {_pc_moeda(sub)}.</div>')
     if not blocos:
         blocos = '<div class="ata" style="margin-top:2.5mm;">(Nenhuma despesa marcada como alteração do planejamento na aba “Rol e planejamento”.)</div>'
-    assinaturas = [(cfg['presidente_nome'], 'Presidente'), (cfg['cce_vice'], 'Vice-presidente'), (cfg['cce_tesoureiro'], 'Tesoureiro(a)'),
-                   (cfg['cce_secretario'], 'Secretário(a)')] + [(x, 'Membro') for x in membros]
+    assinaturas = presentes or [("", "Assinatura"), ("", "Assinatura")]
     corpo = f"""<div class="pg"><div class="ata centro" style="font-weight:700; font-size:12pt; text-align:center; margin:4mm 0 2mm;">ATA DE REUNIÃO DO CONSELHO COMUNITÁRIO ESCOLAR</div>
       <div class="ata centro" style="font-weight:700; font-size:11pt; text-align:center; margin-bottom:2mm;">ALTERAÇÃO DO PLANEJAMENTO DA APLICAÇÃO DOS RECURSOS – EXERCÍCIO DE {ano}</div>
       <div class="ata centro" style="font-weight:700; font-size:10pt; text-align:center; margin-bottom:5mm;">Programa Dinheiro Direto na Escola - PDDE e Ações Integradas</div>
       <div class="ata" style="text-indent:10mm;">Aos {dia} dias do mês de {mes} do ano de {an}, às {e(ata_r['hora']) if ata_r and ata_r['hora'] else '_____'} horas, reuniram-se nas dependências da
-      {e(_pc_titulo(cfg['escola_nome']))}, situada à {e(_pc_titulo(cfg['endereco']))}, {e(cfg['municipio'])}/{e(cfg['uf'])}, os membros do Conselho Comunitário Escolar, a saber: {pessoas},
+      {e(_pc_titulo(cfg['escola_nome']))}, situada à {e(_pc_titulo(cfg['endereco']))}, {e(cfg['municipio'])}/{e(cfg['uf'])}, {"os membros do Conselho Comunitário Escolar e demais presentes" if any(f in ("Convidado(a)",) or f not in ("Presidente", "Vice-presidente", "Tesoureiro(a)", "Secretário(a)", "Membro", "Conselho Fiscal") for _n, f in presentes) else "os membros do Conselho Comunitário Escolar"}, a saber: {pessoas},
       para deliberar sobre a alteração do planejamento da aplicação dos recursos do {e(progs_txt)} no exercício de {ano}, em relação ao Rol de Materiais, Bens e Serviços Prioritários.
       {e(abertura)} Em seguida, foi exposto que, no decorrer do ano letivo, surgiram necessidades não previstas no planejamento inicial, que exigiram a sua alteração, a saber:</div>
       {blocos}
