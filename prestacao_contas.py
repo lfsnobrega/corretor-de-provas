@@ -193,6 +193,10 @@ def _pc_db():
                 conn.execute(f"ALTER TABLE pc_despesa ADD COLUMN {c} TEXT")
         conn.execute("""CREATE TABLE IF NOT EXISTS pc_ata_alt (exercicio INTEGER PRIMARY KEY, data TEXT, hora TEXT,
             textos TEXT, abertura TEXT, presentes TEXT)""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS pc_extrato_fi (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, exercicio INTEGER, grupo TEXT, mes INTEGER, conta_txt TEXT,
+            saldo_ant REAL, aplicacoes REAL, resgates REAL, bruto REAL, ir REAL, iof REAL, liquido REAL, saldo_atual REAL,
+            caminho TEXT, nome_original TEXT, paginas INTEGER, enviado_em TEXT DEFAULT CURRENT_TIMESTAMP)""")  # extratos mensais do fundo (17/12/2026)
         if "presentes" not in {r[1] for r in conn.execute("PRAGMA table_info(pc_ata_alt)")}:
             conn.execute("ALTER TABLE pc_ata_alt ADD COLUMN presentes TEXT")  # quem participou da reunião (16/12/2026)
         conn.commit()
@@ -985,7 +989,7 @@ def _pc_ass_presidente(cfg, rotulo="Presidente do CCE/APP") -> str:
 
 def _pc_nav(ano: int, ativo: str = "") -> str:
     abas = [("painel", f"/prestacao-contas?ano={ano}", "📊 Painel"), ("despesas", f"/prestacao-contas/despesas?ano={ano}", "🧾 Despesas"),
-            ("contas", f"/prestacao-contas/contas?ano={ano}", "🏦 Contas e saldos"), ("planejamento", f"/prestacao-contas/planejamento?ano={ano}", "🧭 Rol e planejamento"), ("docs", f"/prestacao-contas/documentos?ano={ano}", "📄 Documentos e ZIP"),
+            ("contas", f"/prestacao-contas/contas?ano={ano}", "🏦 Contas e saldos"), ("planejamento", f"/prestacao-contas/planejamento?ano={ano}", "🧭 Rol e planejamento"), ("rendimentos", f"/prestacao-contas/rendimentos?ano={ano}", "📈 Rendimentos"), ("docs", f"/prestacao-contas/documentos?ano={ano}", "📄 Documentos e ZIP"),
             ("drive", f"/prestacao-contas/drive?ano={ano}", "📋 Copiar para o Drive"), ("fornecedores", f"/prestacao-contas/fornecedores?ano={ano}", "🏪 Fornecedores"), ("config", f"/prestacao-contas/config?ano={ano}", "⚙️ Dados da UEx")]
     anos = "".join(f'<option value="{a}"{" selected" if a == ano else ""}>{a}</option>' for a in range(date.today().year - 2, date.today().year + 2))
     botoes = "".join(f'<a href="{u}" class="btn{" btn-primary" if k == ativo else ""}">{t}</a>' for k, u, t in abas)
@@ -2617,7 +2621,7 @@ def pc_documentos(request: Request):
         slots_html += slot("de_cons", "6_de_consolidado.pdf — Demonstrativo de Execução", base.format("de"))
     slots_html += f'<div class="pc-slot"><div class="rot">{"✅" if not n_pend else "⏳"} <strong>7_despesa_001… — {len(desps)} despesa(s)</strong>{f" <span class=pc-erro>({n_pend} com pendência)</span>" if n_pend else ""} — montadas automaticamente a partir de cada despesa</div><a class="btn pc-mini" href="/prestacao-contas/despesas?ano={ano}&grupo={grupo}">ver</a></div>'
     slots_html += slot("ext_cc", "8_ext_cc.pdf — Extrato da conta corrente (jan a 31/dez)")
-    slots_html += slot("ext_fi", "9_ext_fi.pdf — Extrato do fundo de investimento (jan a 31/dez)")
+    slots_html += slot("ext_fi", "9_ext_fi.pdf — Extrato do fundo de investimento (jan a 31/dez) — dá para montar sozinho na aba 📈 Rendimentos, subindo os extratos mensais")
     slots_html += slot("ata", "10_ata_fechamento_anual.pdf — Ata (uma só, vai em todas as contas)", f"/prestacao-contas/doc/ata?ano={ano}")
     if tem_alt or alt_arqs:
         slots_html += slot("ata_alt", "11_ata_alteracao_planejamento.pdf — Ata de alteração do planejamento (itens fora do Rol)", f"/prestacao-contas/doc/ata_alt?ano={ano}")
@@ -2752,6 +2756,351 @@ def pc_zip(request: Request):
     conn.close()
     nome_zip = f"prestacao_contas_{grupo}_{ano}.zip"
     return StreamingResponse(BytesIO(buf.getvalue()), media_type="application/zip", headers={"Content-Disposition": f'attachment; filename="{nome_zip}"'})
+
+
+# ---------- Rendimentos: extratos mensais do fundo de investimento (BB) ----------
+_PC_MES_NOME = {_pc_sem_acento(m).upper(): i for i, m in enumerate(PC_MESES, 1)}
+_PC_GRUPO_PALAVRA = {"basico": "BASICO", "qualidade": "QUALIDADE", "equidade": "EQUIDADE"}
+
+
+def _pc_extrato_fi_ler(texto: str) -> dict:
+    """Lê o 'Resumo do mês' do extrato 'Investimentos Fundos - Mensal' do Banco do Brasil."""
+    t = _pc_sem_acento(texto)
+    m = re.search(r"Mes/ano referencia\s*([A-Za-z]+)\s*/\s*(\d{4})", t, re.I)
+    if not m or m.group(1).upper() not in _PC_MES_NOME:
+        return {}
+    out = {"mes": _PC_MES_NOME[m.group(1).upper()], "ano": int(m.group(2))}
+    c = re.search(r"Conta\s+([0-9][0-9.\-xX]*\s*[^\n]*)", t)
+    out["conta_txt"] = " ".join(c.group(1).split())[:80] if c else ""
+    i = t.lower().find("resumo do mes")
+    if i < 0:
+        return {}
+    r = t[i:]
+    num = r"(-?\s?[\d.]+,\d{2})"
+    campos = {"saldo_ant": r"Saldo anterior", "aplicacoes": r"Aplicac(?:oes|ao)\s*\(\+\)", "resgates": r"Resgates?\s*\(-\)",
+              "bruto": r"Rendimento Bruto\s*\(\+\)", "ir": r"Imposto de Renda\s*\(-\)", "iof": r"IOF\s*\(-\)",
+              "liquido": r"Rendimento Liquido", "saldo_atual": r"Saldo Atual\s*=?"}
+    for k, rot in campos.items():
+        x = re.search(rot + r"\s*" + num, r, re.I)
+        if not x:
+            if k in ("liquido", "saldo_atual"):
+                return {}
+            out[k] = 0.0
+            continue
+        out[k] = _pc_num(x.group(1).replace(" ", ""))
+    return out
+
+
+def _pc_extratos_fi(conn, ano, grupo) -> dict:
+    return {r["mes"]: r for r in conn.execute("SELECT * FROM pc_extrato_fi WHERE exercicio = ? AND grupo = ? ORDER BY mes, id", (ano, grupo)).fetchall()}
+
+
+def _pc_rend_sugestao(contas, total: float) -> list:
+    """Divide o rendimento líquido entre as contas/programas do grupo e entre custeio/capital, proporcional à receita de cada um
+    (saldo anterior + crédito + recursos próprios). Os centavos que sobram do arredondamento vão para a maior parcela."""
+    bases = []
+    for c in contas:
+        for cat in ("c", "k"):
+            bases.append([c, cat, max(0.0, (c[f"saldo_ant_{cat}"] or 0) + (c[f"credito_{cat}"] or 0) + (c[f"proprios_{cat}"] or 0)), 0.0])
+    soma = sum(b[2] for b in bases)
+    if not bases:
+        return []
+    if soma <= 0:
+        bases[0][3] = round(total, 2)
+    else:
+        for b in bases:
+            b[3] = round(total * b[2] / soma, 2)
+        dif = round(total - sum(b[3] for b in bases), 2)
+        if dif:
+            max(bases, key=lambda b: b[2])[3] = round(max(bases, key=lambda b: b[2])[3] + dif, 2)
+    return bases
+
+
+@router.get("/prestacao-contas/rendimentos", response_class=HTMLResponse)
+def pc_rendimentos(request: Request):
+    prof = _ctx["get_prof"](request)
+    if not _pode_prestacao(prof):
+        return RedirectResponse("/", status_code=303)
+    ano = _pc_ano(request)
+    conn = _pc_db()
+    grupos = [g for g in PC_GRUPOS if g != "equidade" or _pc_contas(conn, ano, g)]
+    cards = ""
+    for g in grupos:
+        ext = _pc_extratos_fi(conn, ano, g)
+        contas = _pc_contas(conn, ano, g)
+        fi_arqs = _pc_arquivos(conn, exercicio=ano, grupo=g).get("ext_fi", [])
+        linhas, avisos = "", []
+        tot = {k: 0.0 for k in ("aplicacoes", "resgates", "bruto", "ir", "iof", "liquido")}
+        ant = None
+        for mes in range(1, 13):
+            r = ext.get(mes)
+            if not r:
+                linhas += (f'<tr style="color:var(--text-muted);"><td>{PC_MESES[mes - 1].capitalize()}</td>'
+                           f'<td colspan="8" style="text-align:center;">⏳ falta o extrato deste mês</td><td></td></tr>')
+                ant = None
+                continue
+            for k in tot:
+                tot[k] += r[k] or 0
+            quebra = ant is not None and abs((r["saldo_ant"] or 0) - (ant["saldo_atual"] or 0)) > 0.009
+            if quebra:
+                avisos.append(f"O saldo anterior de {PC_MESES[mes - 1]} (R$ {_pc_moeda(r['saldo_ant'])}) não bate com o saldo final de "
+                              f"{PC_MESES[mes - 2]} (R$ {_pc_moeda(ant['saldo_atual'])}). Confira se os extratos são da mesma conta.")
+            ant = r
+            linhas += f"""<tr><td><strong>{PC_MESES[mes - 1].capitalize()}</strong></td>
+              <td class="pc-n"{' style="color:var(--red); font-weight:700;"' if quebra else ''}>{_pc_moeda(r['saldo_ant'])}</td><td class="pc-n">{_pc_moeda(r['aplicacoes'])}</td>
+              <td class="pc-n">{_pc_moeda(r['resgates'])}</td><td class="pc-n">{_pc_moeda(r['bruto'])}</td><td class="pc-n">{_pc_moeda(r['ir'])}</td>
+              <td class="pc-n">{_pc_moeda(r['iof'])}</td><td class="pc-n" style="font-weight:700; color:#15803d;">{_pc_moeda(r['liquido'])}</td>
+              <td class="pc-n">{_pc_moeda(r['saldo_atual'])}</td>
+              <td style="white-space:nowrap;"><a class="btn pc-mini" target="_blank" href="/prestacao-contas/rendimentos/{r['id']}/pdf">📄</a>
+                <form method="post" action="/prestacao-contas/rendimentos/{r['id']}/excluir?ano={ano}" style="display:inline;"
+                  onsubmit="return confirm('Tirar o extrato de {PC_MESES[mes - 1]}?');"><button class="btn pc-mini" style="color:var(--red);">🗑️</button></form></td></tr>"""
+        faltam = [PC_MESES[m - 1] for m in range(1, 13) if m not in ext]
+        contas_txt = sorted({r["conta_txt"] for r in ext.values() if r["conta_txt"]})
+        if len(contas_txt) > 1:
+            avisos.append("Há extratos de contas diferentes: " + "; ".join(contas_txt) + ".")
+        # sugestão de lançamento nos demonstrativos (campo 11 · Rendimento)
+        sug = _pc_rend_sugestao(contas, round(tot["liquido"], 2)) if ext else []
+        sug_html = ""
+        if sug:
+            linhas_sug = ""
+            for c, cat, base, v in sug:
+                atual = c[f"rend_{cat}"] or 0
+                linhas_sug += f"""<tr><td>{html.escape(_pc_nome_conta(c))}</td><td>{'Custeio' if cat == 'c' else 'Capital'}</td>
+                  <td class="pc-n">{_pc_moeda(base)}</td><td class="pc-n">{_pc_moeda(atual)}</td>
+                  <td><input name="rend_{c['id']}_{cat}" value="{_pc_moeda(v)}" style="width:110px; text-align:right;" class="pc-rend-{g}" oninput="pcRendSoma('{g}')"></td></tr>"""
+            sug_html = f"""<form method="post" action="/prestacao-contas/rendimentos/aplicar?ano={ano}&grupo={g}" style="margin-top:12px;">
+              <h4 style="margin:0 0 4px;">Lançar nos demonstrativos (campo 11 · Rendimento)</h4>
+              <div style="font-size:12px; color:var(--text-muted); margin-bottom:6px;">Sugestão: o rendimento líquido do ano dividido entre as contas e entre custeio/capital,
+                na proporção da receita de cada um (saldo anterior + crédito + recursos próprios, da aba 🏦 Contas e saldos). Você pode mudar os valores antes de lançar —
+                se a SME orientar outra divisão, siga a SME.</div>
+              <table class="pc-tab"><thead><tr><th>Conta</th><th>Categoria</th><th class="pc-n">Receita (base)</th><th class="pc-n">Lançado hoje</th><th>Lançar</th></tr></thead>
+              <tbody>{linhas_sug}</tbody></table>
+              <div style="margin-top:6px; font-size:13px;">Soma a lançar: <strong id="pc-rend-soma-{g}">R$ {_pc_moeda(sum(x[3] for x in sug))}</strong>
+                (rendimento líquido do ano: R$ {_pc_moeda(tot['liquido'])})
+                <button class="btn btn-primary pc-mini" style="margin-left:8px;" onclick="return confirm('Gravar estes valores no campo 11 (Rendimento) dos demonstrativos?');">💾 Lançar nos demonstrativos</button></div></form>"""
+        elif ext and not contas:
+            sug_html = f'<div class="pc-aviso" style="margin-top:10px; font-size:12.5px;">Cadastre as contas do {PC_GRUPOS[g]} em <a href="/prestacao-contas/contas?ano={ano}">🏦 Contas e saldos</a> para lançar o rendimento.</div>'
+        cards += f"""<div class="pc-card"><h3>{html.escape(PC_GRUPOS[g])}{' — <span style="font-weight:400; font-size:13px;">' + html.escape(contas_txt[0]) + '</span>' if len(contas_txt) == 1 else ''}</h3>
+          <form method="post" enctype="multipart/form-data" action="/prestacao-contas/rendimentos/enviar?ano={ano}&grupo={g}" style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:8px;">
+            <input type="file" name="arquivos" accept=".pdf" multiple required style="width:auto;">
+            <button class="btn btn-primary pc-mini">⬆️ Enviar extrato(s) do fundo</button>
+            <span style="font-size:12px; color:var(--text-muted);">Pode mandar vários meses de uma vez (um PDF por mês ou um PDF com vários meses). Reenviar um mês substitui o anterior.</span></form>
+          {''.join(f'<div class="pc-aviso" style="font-size:12.5px; margin-bottom:4px;">⚠️ {html.escape(a)}</div>' for a in avisos)}
+          <div style="overflow-x:auto;"><table class="pc-tab"><thead><tr><th>Mês</th><th class="pc-n">Saldo anterior</th><th class="pc-n">Aplicações (+)</th><th class="pc-n">Resgates (−)</th>
+            <th class="pc-n">Rend. bruto (+)</th><th class="pc-n">IR (−)</th><th class="pc-n">IOF (−)</th><th class="pc-n">Rend. líquido</th><th class="pc-n">Saldo final</th><th></th></tr></thead>
+            <tbody>{linhas}</tbody>
+            <tfoot><tr style="font-weight:700; background:#f0fdf4;"><td>Total {ano}</td><td></td><td class="pc-n">{_pc_moeda(tot['aplicacoes'])}</td><td class="pc-n">{_pc_moeda(tot['resgates'])}</td>
+              <td class="pc-n">{_pc_moeda(tot['bruto'])}</td><td class="pc-n">{_pc_moeda(tot['ir'])}</td><td class="pc-n">{_pc_moeda(tot['iof'])}</td>
+              <td class="pc-n" style="color:#15803d; font-size:15px;">{_pc_moeda(tot['liquido'])}</td><td class="pc-n">{_pc_moeda(ext[max(ext)]['saldo_atual']) if ext else ''}</td><td></td></tr></tfoot></table></div>
+          <div style="font-size:13px; margin-top:8px;">📈 <strong>Rendimento líquido do ano: R$ {_pc_moeda(tot['liquido'])}</strong>
+            (bruto R$ {_pc_moeda(tot['bruto'])} − IR R$ {_pc_moeda(tot['ir'])} − IOF R$ {_pc_moeda(tot['iof'])}) ·
+            {f'<span class="pc-ok">✅ 12 meses</span>' if not faltam else f'<span class="pc-aviso">faltam {len(faltam)} mês(es): {", ".join(faltam)}</span>'}</div>
+          <div style="display:flex; gap:8px; flex-wrap:wrap; margin-top:8px;">
+            {f'<a class="btn pc-mini" target="_blank" href="/prestacao-contas/rendimentos/unico?ano={ano}&grupo={g}">📄 Ver o PDF único (jan→dez)</a>' if ext else ''}
+            {f"""<form method="post" action="/prestacao-contas/rendimentos/juntar?ano={ano}&grupo={g}" style="display:inline;"><button class="btn pc-mini btn-primary"
+                onclick="return confirm({html.escape(json.dumps(('Ainda faltam: ' + ', '.join(faltam) + '. ') if faltam else ''), quote=True)} + 'Juntar os {len(ext)} extrato(s) num único 9_ext_fi.pdf e colocar em Documentos e ZIP?');">📎 Juntar em 1 PDF e colocar como 9_ext_fi.pdf</button></form>""" if ext else ''}
+            {f'<span class="pc-ok" style="font-size:12.5px;">9_ext_fi.pdf em Documentos: {fi_arqs[-1]["paginas"] or "?"} pág.</span>' if fi_arqs else ''}</div>
+          {sug_html}</div>"""
+    conn.close()
+    content = _pc_nav(ano, "rendimentos") + _pc_msg(request) + (_PC_SEM_PYPDF if not _pc_pypdf() else "") + f"""
+      <style>.pc-n {{ text-align:right; white-space:nowrap; }}</style>
+      <div class="pc-card" style="font-size:13px;">Suba aqui os extratos mensais do <strong>fundo de investimento</strong> (Banco do Brasil → Investimentos → Fundos → Extrato mensal), de janeiro a dezembro,
+        de cada conta. O sistema lê o <strong>“Resumo do mês”</strong> de cada extrato, soma o <strong>rendimento</strong> do ano, confere se o saldo de um mês emenda no do outro
+        e <strong>junta tudo em um único PDF</strong> (o <code>9_ext_fi.pdf</code> do manual).</div>
+      {cards}
+      <script>function pcRendSoma(g) {{ var s = 0; document.querySelectorAll('.pc-rend-' + g).forEach(function(i) {{
+        var v = parseFloat(i.value.replace(/\\./g, '').replace(',', '.')); if (!isNaN(v)) s += v; }});
+        document.getElementById('pc-rend-soma-' + g).textContent = 'R$ ' + s.toLocaleString('pt-BR', {{minimumFractionDigits: 2, maximumFractionDigits: 2}}); }}</script>"""
+    return HTMLResponse(_ctx["render_page"]("Prestação de Contas", content, active="prestacao-contas"))
+
+
+@router.post("/prestacao-contas/rendimentos/enviar")
+async def pc_rendimentos_enviar(request: Request):
+    prof = _ctx["get_prof"](request)
+    if not _pode_prestacao(prof):
+        return RedirectResponse("/", status_code=303)
+    ano = _pc_ano(request)
+    g = request.query_params.get("grupo") or ""
+    volta = f"/prestacao-contas/rendimentos?ano={ano}"
+    if g not in PC_GRUPOS:
+        return _pc_redir(volta, erro="Conta inválida.")
+    pypdf = _pc_pypdf()
+    if not pypdf:
+        return _pc_redir(volta, erro="Falta instalar a biblioteca pypdf no servidor.")
+    form = await request.form()
+    pasta = os.path.join(PC_DIR, str(ano), "conta_" + g, "extrato_fi")
+    os.makedirs(pasta, exist_ok=True)
+    conn = _pc_db()
+    ok, erros = [], []
+    for up in form.getlist("arquivos"):
+        if not hasattr(up, "read"):
+            continue
+        nome = up.filename or "extrato.pdf"
+        dados = await up.read()
+        try:
+            rd = pypdf.PdfReader(BytesIO(dados))
+            textos = [(p.extract_text() or "") for p in rd.pages]
+        except Exception:
+            erros.append(f"{nome}: não é um PDF válido.")
+            continue
+        # cada página com “Mês/ano referência” começa um mês; páginas sem ele continuam o mês anterior
+        grupos_pag = []
+        for i, t in enumerate(textos):
+            if re.search(r"M[eê]s/ano refer[eê]ncia", t, re.I) or not grupos_pag:
+                grupos_pag.append([i])
+            else:
+                grupos_pag[-1].append(i)
+        achou = False
+        for pags in grupos_pag:
+            info = _pc_extrato_fi_ler("\n".join(textos[i] for i in pags))
+            if not info:
+                continue
+            achou = True
+            rot = f"{PC_MESES[info['mes'] - 1]}/{info['ano']}"
+            if info["ano"] != ano:
+                erros.append(f"{nome}: o extrato é de {rot}, mas o exercício aberto é {ano}.")
+                continue
+            ct = _pc_sem_acento(info["conta_txt"]).upper()
+            outros = [p for k, p in _PC_GRUPO_PALAVRA.items() if k != g and p in ct]
+            if outros and _PC_GRUPO_PALAVRA[g] not in ct:
+                erros.append(f"{nome} ({rot}): a conta do extrato é “{info['conta_txt']}”, que não parece ser do {PC_GRUPOS[g]}. Envie no quadro certo.")
+                continue
+            w = pypdf.PdfWriter()
+            for i in pags:
+                w.add_page(rd.pages[i])
+            destino = os.path.join(pasta, f"{info['mes']:02d}_{uuid.uuid4().hex[:6]}.pdf")
+            with open(destino, "wb") as f:
+                w.write(f)
+            for velho in conn.execute("SELECT * FROM pc_extrato_fi WHERE exercicio = ? AND grupo = ? AND mes = ?", (ano, g, info["mes"])).fetchall():
+                try:
+                    os.remove(velho["caminho"])
+                except OSError:
+                    pass
+            conn.execute("DELETE FROM pc_extrato_fi WHERE exercicio = ? AND grupo = ? AND mes = ?", (ano, g, info["mes"]))
+            conn.execute("""INSERT INTO pc_extrato_fi (exercicio, grupo, mes, conta_txt, saldo_ant, aplicacoes, resgates, bruto, ir, iof, liquido, saldo_atual,
+                            caminho, nome_original, paginas) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                         (ano, g, info["mes"], info["conta_txt"], info["saldo_ant"], info["aplicacoes"], info["resgates"], info["bruto"], info["ir"],
+                          info["iof"], info["liquido"], info["saldo_atual"], destino, nome, len(pags)))
+            ok.append(f"{rot} (rend. R$ {_pc_moeda(info['liquido'])})")
+        if not achou:
+            erros.append(f"{nome}: não encontrei o “Mês/ano referência” e o “Resumo do mês”. É o extrato mensal do fundo de investimento do BB? "
+                         "(Se for foto/escaneado, baixe o PDF direto do site do banco.)")
+    conn.commit()
+    conn.close()
+    msg = ("✅ Lido(s): " + "; ".join(ok) + ".") if ok else ""
+    return _pc_redir(volta, msg, " ".join(erros)[:900])
+
+
+@router.post("/prestacao-contas/rendimentos/{eid}/excluir")
+def pc_rendimentos_excluir(request: Request, eid: int):
+    prof = _ctx["get_prof"](request)
+    if not _pode_prestacao(prof):
+        return RedirectResponse("/", status_code=303)
+    ano = _pc_ano(request)
+    conn = _pc_db()
+    r = conn.execute("SELECT * FROM pc_extrato_fi WHERE id = ?", (eid,)).fetchone()
+    if r:
+        try:
+            os.remove(r["caminho"])
+        except OSError:
+            pass
+        conn.execute("DELETE FROM pc_extrato_fi WHERE id = ?", (eid,))
+        conn.commit()
+    conn.close()
+    return _pc_redir(f"/prestacao-contas/rendimentos?ano={ano}", "Extrato retirado." if r else "")
+
+
+@router.get("/prestacao-contas/rendimentos/{eid}/pdf")
+def pc_rendimentos_pdf(request: Request, eid: int):
+    prof = _ctx["get_prof"](request)
+    if not _pode_prestacao(prof):
+        return RedirectResponse("/", status_code=303)
+    conn = _pc_db()
+    r = conn.execute("SELECT * FROM pc_extrato_fi WHERE id = ?", (eid,)).fetchone()
+    conn.close()
+    if not r or not os.path.exists(r["caminho"]):
+        return HTMLResponse("Arquivo não encontrado.", status_code=404)
+    return FileResponse(r["caminho"], media_type="application/pdf", headers={"Content-Disposition": f'inline; filename="extrato_fi_{r["mes"]:02d}.pdf"'})
+
+
+def _pc_extrato_fi_unico(conn, ano, g):
+    ext = _pc_extratos_fi(conn, ano, g)
+    return _pc_juntar_pdf([ext[m]["caminho"] for m in sorted(ext) if os.path.exists(ext[m]["caminho"])]) if ext else b""
+
+
+@router.get("/prestacao-contas/rendimentos/unico")
+def pc_rendimentos_unico(request: Request):
+    prof = _ctx["get_prof"](request)
+    if not _pode_prestacao(prof) or not _pc_pypdf():
+        return RedirectResponse("/", status_code=303)
+    ano = _pc_ano(request)
+    g = request.query_params.get("grupo") or ""
+    conn = _pc_db()
+    dados = _pc_extrato_fi_unico(conn, ano, g) if g in PC_GRUPOS else b""
+    conn.close()
+    if not dados:
+        return HTMLResponse("Nenhum extrato enviado.", status_code=404)
+    return StreamingResponse(BytesIO(dados), media_type="application/pdf", headers={"Content-Disposition": f'inline; filename="9_ext_fi_{g}_{ano}.pdf"'})
+
+
+@router.post("/prestacao-contas/rendimentos/juntar")
+def pc_rendimentos_juntar(request: Request):
+    """Junta os extratos (jan→dez) e grava como o documento 9_ext_fi.pdf da conta (substitui o que havia)."""
+    prof = _ctx["get_prof"](request)
+    if not _pode_prestacao(prof):
+        return RedirectResponse("/", status_code=303)
+    ano = _pc_ano(request)
+    g = request.query_params.get("grupo") or ""
+    volta = f"/prestacao-contas/rendimentos?ano={ano}"
+    if g not in PC_GRUPOS or not _pc_pypdf():
+        return _pc_redir(volta, erro="Não foi possível juntar.")
+    conn = _pc_db()
+    dados = _pc_extrato_fi_unico(conn, ano, g)
+    if not dados:
+        conn.close()
+        return _pc_redir(volta, erro="Nenhum extrato enviado nesta conta.")
+    pasta = os.path.join(PC_DIR, str(ano), "conta_" + g)
+    os.makedirs(pasta, exist_ok=True)
+    destino = os.path.join(pasta, f"9_ext_fi_{uuid.uuid4().hex[:6]}.pdf")
+    with open(destino, "wb") as f:
+        f.write(dados)
+    pags = len(_pc_pypdf().PdfReader(destino).pages)
+    for a in conn.execute("SELECT * FROM pc_arquivo WHERE exercicio = ? AND grupo = ? AND slot = 'ext_fi' AND despesa_id IS NULL", (ano, g)).fetchall():
+        try:
+            os.remove(a["caminho"])
+        except OSError:
+            pass
+    conn.execute("DELETE FROM pc_arquivo WHERE exercicio = ? AND grupo = ? AND slot = 'ext_fi' AND despesa_id IS NULL", (ano, g))
+    meses = len(_pc_extratos_fi(conn, ano, g))
+    conn.execute("INSERT INTO pc_arquivo (exercicio, grupo, slot, rotulo, nome_original, caminho, paginas, tamanho, enviado_por) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                 (ano, g, "ext_fi", f"Extratos do fundo — {meses} mês(es), juntados pelo sistema", "9_ext_fi.pdf", destino, pags, len(dados), prof["id"]))
+    conn.commit()
+    conn.close()
+    return _pc_redir(volta, f"📎 {PC_GRUPOS[g]}: {meses} extrato(s) juntados em um único 9_ext_fi.pdf ({pags} pág.) — já está em Documentos e ZIP.")
+
+
+@router.post("/prestacao-contas/rendimentos/aplicar")
+async def pc_rendimentos_aplicar(request: Request):
+    prof = _ctx["get_prof"](request)
+    if not _pode_prestacao(prof):
+        return RedirectResponse("/", status_code=303)
+    ano = _pc_ano(request)
+    g = request.query_params.get("grupo") or ""
+    form = await request.form()
+    conn = _pc_db()
+    n = 0
+    for c in _pc_contas(conn, ano, g):
+        vals = {}
+        for cat in ("c", "k"):
+            k = f"rend_{c['id']}_{cat}"
+            if k in form:
+                vals[cat] = round(_pc_num(str(form.get(k) or "0")), 2)
+        if vals:
+            conn.execute("UPDATE pc_conta SET rend_c = ?, rend_k = ? WHERE id = ?", (vals.get("c", c["rend_c"] or 0), vals.get("k", c["rend_k"] or 0), c["id"]))
+            n += 1
+    conn.commit()
+    conn.close()
+    return _pc_redir(f"/prestacao-contas/rendimentos?ano={ano}", f"Rendimento lançado em {n} demonstrativo(s) (campo 11). Confira em 🏦 Contas e saldos.")
 
 
 # ---------- Rol × planejamento (o que estava no Rol e o que vai para a ata de alteração) ----------
