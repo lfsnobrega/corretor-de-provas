@@ -28,6 +28,7 @@ import urllib.parse
 import unicodedata
 import horarios  # Módulo de Horários Escolares (arquivo separado, 01/11/2026)
 import prestacao_contas  # Módulo Prestação de Contas PDDE (arquivo separado, 11/12/2026)
+import bolao  # Bolão da Mega da Virada da escola (arquivo separado, 18/12/2026)
 
 app = FastAPI()
 
@@ -3151,9 +3152,11 @@ def get_current_professor(request: Request) -> Optional[dict]:
 
 # Rotas públicas (sem login)
 PUBLIC_PATHS = {"/login", "/auth/google", "/auth/google/callback", "/auth/dev-login", "/login/local", "/logout", "/acesso-pendente", "/acesso-bloqueado",
-                "/pre-matricula"}
+                "/pre-matricula", "/bolao"}
 # /pre-matricula/...: formulário PÚBLICO de pré-matrícula (responsáveis, sem login) — 27/11/2026.
-PUBLIC_PREFIXES = ("/static/", "/responder/", "/pre-matricula/")
+# /bolao e /bolao/publico/...: página PÚBLICA do bolão da Mega da Virada (sem login) — 18/12/2026.
+# A gestão do bolão fica em /gestao-bolao (com login).
+PUBLIC_PREFIXES = ("/static/", "/responder/", "/pre-matricula/", "/bolao/publico/")
 # Rotas que continuam acessíveis mesmo pra quem ainda não completou o onboarding
 # (senão o próprio onboarding fica inacessível — causaria loop de redirecionamento).
 ONBOARDING_ISENTAS = {"/onboarding", "/logout"}
@@ -9189,6 +9192,7 @@ def render_page(title: str, content: str, active: str = "", head_extra: str = ""
                 {('<div class="sidebar-section">Ocorrências Disciplinares</div>' + nav_item("/orientacao/ocorrencias/novo", "ocorrencias-novo", "📋", "Nova ocorrência") + nav_item("/orientacao/ocorrencias", "ocorrencias", "📊", "Ocorrências registradas")) if _pode_ver_ocorrencias(professor) else ""}
                 {('<div class="sidebar-section">Matrícula</div>' + nav_item("/gestao-pre-matricula", "pre-matricula", "🎒", "Pré-matrícula") + nav_item("/gestao-pre-matricula/nova", "pre-matricula-balcao", "📝", "Nova matrícula")) if _pode_prematricula(professor) else ""}
                 {prestacao_contas.itens_menu(professor, nav_item)}
+                {bolao.itens_menu(professor, nav_item)}
                 {('<div class="sidebar-section">Patrimônio</div>' + nav_item("/patrimonio", "patrimonio", "🏷️", "Patrimônio da escola")) if _pode_patrimonio(professor) else ""}
                 {nav_item("/admin/usuarios", "admin-usuarios", "👥", "Usuários") if (professor and professor.get("is_admin")) else ""}
         """
@@ -37838,3 +37842,9 @@ horarios.registrar(app, get_db=get_db, render_page=render_page, get_current_prof
 # O código do módulo fica no arquivo prestacao_contas.py (separado, a pedido de Felipe).
 # Esta linha liga as rotas /prestacao-contas/... ao sistema, usando o mesmo banco, login e layout.
 prestacao_contas.registrar(app, get_db=get_db, render_page=render_page, get_current_professor=get_current_professor)
+
+# ==========================================
+#  BOLÃO DA MEGA DA VIRADA (bolao.py) — 18/12/2026
+# ==========================================
+# Página pública /bolao (sem login) + gestão em /gestao-bolao. O código fica no arquivo bolao.py.
+bolao.registrar(app, get_db=get_db, render_page=render_page, get_current_professor=get_current_professor)
