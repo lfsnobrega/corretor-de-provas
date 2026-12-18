@@ -186,6 +186,8 @@ def _pc_db():
             dg = _pc_dig(cn)
             if len(dg) in (11, 14) and (nome or "").strip():
                 conn.execute("INSERT OR IGNORE INTO pc_fornecedor (cnpj, razao_social, origem) VALUES (?, ?, 'nota')", (dg, nome.strip().upper()))
+        if "ordem" not in {r[1] for r in conn.execute("PRAGMA table_info(pc_arquivo)")}:
+            conn.execute("ALTER TABLE pc_arquivo ADD COLUMN ordem INTEGER")  # ordem dos arquivos dentro do mesmo documento (18/12/2026)
         cols = {r[1] for r in conn.execute("PRAGMA table_info(pc_despesa)")}
         for c in ("just_motivo", "just_texto", "just_data",  # justificativa de ausência de orçamentos (11/12/2026)
                   "rol_destino", "rol_motivo"):  # planejado no Rol × ata de alteração do planejamento (16/12/2026)
@@ -568,9 +570,9 @@ def _pc_salvar_upload(dados: bytes, nome: str, pasta: str) -> tuple:
 def _pc_arquivos(conn, despesa_id=None, exercicio=None, grupo=None) -> dict:
     """{slot: [linhas]}"""
     if despesa_id:
-        rows = conn.execute("SELECT * FROM pc_arquivo WHERE despesa_id = ? ORDER BY id", (despesa_id,)).fetchall()
+        rows = conn.execute("SELECT * FROM pc_arquivo WHERE despesa_id = ? ORDER BY COALESCE(ordem, id), id", (despesa_id,)).fetchall()
     else:
-        rows = conn.execute("SELECT * FROM pc_arquivo WHERE despesa_id IS NULL AND exercicio = ? AND grupo = ? ORDER BY id",
+        rows = conn.execute("SELECT * FROM pc_arquivo WHERE despesa_id IS NULL AND exercicio = ? AND grupo = ? ORDER BY COALESCE(ordem, id), id",
                             (exercicio, grupo)).fetchall()
     out = {}
     for r in rows:
@@ -1598,8 +1600,13 @@ def pc_despesa_tela(request: Request, did: int):
         itens_a = "".join(
             f'<div style="font-size:12.5px;">📎 <a href="/prestacao-contas/arquivo/{a["id"]}" target="_blank">{html.escape(a["rotulo"] or a["nome_original"] or "arquivo")}</a>'
             f' <span style="color:var(--text-muted);">({a["paginas"] or "?"} pág.)</span>'
-            f' <button class="btn pc-mini" style="color:var(--red);" form="pc-del-{a["id"]}" onclick="return confirm(\'Remover este arquivo?\');">remover</button></div>' for a in lst)
-        forms_del = "".join(f'<form id="pc-del-{a["id"]}" method="post" action="/prestacao-contas/arquivo/{a["id"]}/excluir"></form>' for a in lst)
+            + (f' <button class="btn pc-mini" form="pc-sob-{a["id"]}" title="Passar este arquivo para antes do anterior no PDF final">↑ subir</button>' if i > 0 else "")
+            + f' <button class="btn pc-mini" style="color:var(--red);" form="pc-del-{a["id"]}" onclick="return confirm(\'Remover este arquivo?\');">remover</button></div>'
+            for i, a in enumerate(lst))
+        forms_del = "".join(f'<form id="pc-del-{a["id"]}" method="post" action="/prestacao-contas/arquivo/{a["id"]}/excluir"></form>'
+                            f'<form id="pc-sob-{a["id"]}" method="post" action="/prestacao-contas/arquivo/{a["id"]}/subir"></form>' for a in lst)
+        dica = ('<div style="font-size:11.5px; color:var(--text-muted); margin-top:3px;">Pode escolher <strong>2 arquivos de uma vez</strong> (ex.: a nota digitalizada e a folha da assinatura/atesto, '
+                'segurando Ctrl ao clicar). Todos entram no PDF final, na ordem da lista — use ↑ subir para trocar.</div>') if slot == "nf" else ""
         ok = "✅" if lst else ("➖" if slot in ("justificativa", "tombamento", "outro") else "⏳")
         if slot == "nf" and not any((a["rotulo"] or "").startswith("Nota fiscal assinada") for a in lst):
             ok = "⏳"
@@ -1610,7 +1617,7 @@ def pc_despesa_tela(request: Request, did: int):
                 ok = "⏳"
         return (f'<div class="pc-slot"><div class="rot">{ok} {html.escape(rotulo)}{itens_a}</div>'
                 f'<form method="post" action="/prestacao-contas/despesas/{did}/arquivo" enctype="multipart/form-data"><input type="hidden" name="slot" value="{slot}">'
-                f'<input type="file" name="arquivo" accept=".pdf,.jpg,.jpeg,.png" required><button class="btn pc-mini">Enviar</button></form>{forms_del}</div>')
+                f'<input type="file" name="arquivos" accept=".pdf,.jpg,.jpeg,.png" multiple required><button class="btn pc-mini">Enviar</button>{dica}</form>{forms_del}</div>')
     slots = "".join(slot_html(s, r) for s, r in PC_SLOTS_DESPESA)
     nerros = sum(1 for n, _ in pend if n == "erro")
     pend_html = ("".join(f'<li class="pc-{"erro" if n == "erro" else "aviso"}">{"❌" if n == "erro" else "⚠️"} {html.escape(t)}</li>' for n, t in pend)
@@ -1831,31 +1838,75 @@ def pc_despesa_excluir(request: Request, did: int):
 
 
 @router.post("/prestacao-contas/despesas/{did}/arquivo")
-async def pc_despesa_arquivo(request: Request, did: int, slot: str = Form(...), arquivo: UploadFile = File(...)):
+async def pc_despesa_arquivo(request: Request, did: int):
+    """Envia um ou VÁRIOS arquivos de uma vez para o mesmo documento da despesa (ex.: nota + folha de assinatura)."""
     prof = _ctx["get_prof"](request)
     if not _pode_prestacao(prof):
         return RedirectResponse("/", status_code=303)
+    form = await request.form()
+    slot = str(form.get("slot") or "")
     slots = dict(PC_SLOTS_DESPESA)
     if slot not in slots:
         return _pc_redir(f"/prestacao-contas/despesas/{did}", erro="Tipo de documento inválido.")
+    ups = [x for x in form.getlist("arquivos") + form.getlist("arquivo") if hasattr(x, "read")]
+    if not ups:
+        return _pc_redir(f"/prestacao-contas/despesas/{did}", erro="Escolha o arquivo.")
     conn = _pc_db()
     d = conn.execute("SELECT exercicio FROM pc_despesa WHERE id = ?", (did,)).fetchone()
     if not d:
         conn.close()
         return RedirectResponse("/prestacao-contas/despesas", status_code=303)
-    dados = await arquivo.read()
-    caminho, pags, erro = _pc_salvar_upload(dados, arquivo.filename, os.path.join(PC_DIR, str(d["exercicio"]), "despesas", str(did)))
-    if erro:
-        conn.close()
-        return _pc_redir(f"/prestacao-contas/despesas/{did}", erro=erro)
-    rot = arquivo.filename
-    if slot == "nf":
-        rot = "Nota fiscal assinada (frente e verso)"
-    conn.execute("INSERT INTO pc_arquivo (exercicio, despesa_id, slot, rotulo, nome_original, caminho, paginas, tamanho, enviado_por) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                 (d["exercicio"], did, slot, rot, arquivo.filename, caminho, pags, len(dados), prof["id"]))
+    ok, erros, tot_pags = 0, [], 0
+    for up in ups:
+        dados = await up.read()
+        caminho, pags, erro = _pc_salvar_upload(dados, up.filename, os.path.join(PC_DIR, str(d["exercicio"]), "despesas", str(did)))
+        if erro:
+            erros.append(f"{up.filename}: {erro}")
+            continue
+        rot = up.filename
+        if slot == "nf":
+            n_ass = conn.execute("SELECT COUNT(*) FROM pc_arquivo WHERE despesa_id = ? AND slot = 'nf' AND rotulo LIKE 'Nota fiscal assinada%'", (did,)).fetchone()[0]
+            rot = "Nota fiscal assinada (frente e verso)" if n_ass == 0 else f"Nota fiscal assinada — parte {n_ass + 1} ({up.filename})"
+        conn.execute("INSERT INTO pc_arquivo (exercicio, despesa_id, slot, rotulo, nome_original, caminho, paginas, tamanho, enviado_por) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                     (d["exercicio"], did, slot, rot, up.filename, caminho, pags, len(dados), prof["id"]))
+        ok += 1
+        tot_pags += pags or 0
     conn.commit()
     conn.close()
-    return _pc_redir(f"/prestacao-contas/despesas/{did}", f"Arquivo enviado ({pags} pág.).")
+    msg = (f"{ok} arquivo(s) enviado(s) ({tot_pags} pág.)." if ok > 1 else f"Arquivo enviado ({tot_pags} pág.).") if ok else ""
+    return _pc_redir(f"/prestacao-contas/despesas/{did}", msg, " · ".join(erros))
+
+
+@router.post("/prestacao-contas/arquivo/{aid}/subir")
+def pc_arquivo_subir(request: Request, aid: int):
+    """Troca o arquivo de lugar com o anterior do mesmo documento (muda a ordem no PDF final)."""
+    prof = _ctx["get_prof"](request)
+    if not _pode_prestacao(prof):
+        return RedirectResponse("/", status_code=303)
+    conn = _pc_db()
+    a = conn.execute("SELECT * FROM pc_arquivo WHERE id = ?", (aid,)).fetchone()
+    volta = "/prestacao-contas"
+    if a:
+        if a["despesa_id"]:
+            volta = f"/prestacao-contas/despesas/{a['despesa_id']}"
+            lst = conn.execute("SELECT id, COALESCE(ordem, id) AS k FROM pc_arquivo WHERE despesa_id = ? AND slot = ? ORDER BY COALESCE(ordem, id), id",
+                               (a["despesa_id"], a["slot"])).fetchall()
+        else:
+            volta = f"/prestacao-contas/documentos?ano={a['exercicio']}&grupo={a['grupo']}"
+            lst = conn.execute("SELECT id, COALESCE(ordem, id) AS k FROM pc_arquivo WHERE despesa_id IS NULL AND exercicio = ? AND grupo = ? AND slot = ? "
+                               "ORDER BY COALESCE(ordem, id), id", (a["exercicio"], a["grupo"], a["slot"])).fetchall()
+        ids = [r["id"] for r in lst]
+        chaves = sorted({r["k"] for r in lst})
+        if len(chaves) < len(ids):  # chaves repetidas: renumera
+            chaves = sorted(r["id"] for r in lst)
+        i = ids.index(aid) if aid in ids else 0
+        if i > 0:
+            ids[i - 1], ids[i] = ids[i], ids[i - 1]
+            for k, x in zip(chaves, ids):
+                conn.execute("UPDATE pc_arquivo SET ordem = ? WHERE id = ?", (k, x))
+            conn.commit()
+    conn.close()
+    return _pc_redir(volta, "Ordem alterada.")
 
 
 @router.get("/prestacao-contas/arquivo/{aid}")
