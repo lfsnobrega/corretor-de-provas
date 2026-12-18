@@ -62,7 +62,7 @@ def _fmt_data_br(data_iso: str) -> str:
 # ==========================================
 # Fluxo: sobe o PDF da DANFE → o sistema lê fornecedor, CNPJ, número, data, itens e valores →
 # a equipe confere, marca custeio (C) / capital (K), informa pagamento e orçamentos →
-# certidões do fornecedor (Cartão CNPJ, CND Federal, CRF/FGTS, CNDT): os sites do governo
+# certidões do fornecedor (Cartão CNPJ, CND Federal, CNDT — a CRF/FGTS deixou de ser exigida em 18/12/2026): os sites do governo
 # exigem "código de verificação" (captcha), então o sistema abre cada site com o CNPJ já
 # copiado, a equipe baixa o PDF e arrasta aqui; o sistema lê o PDF e confere CNPJ, situação
 # e validade na data do pagamento. Uma certidão vale para todas as notas do mesmo fornecedor
@@ -85,11 +85,11 @@ PC_CERTIDOES = {
              "url": "https://solucoes.receita.fazenda.gov.br/Servicos/cnpjreva/Cnpjreva_Solicitacao.asp"},
     "cnd": {"nome": "CND Federal (Receita Federal / PGFN)", "curto": "CND Federal",
             "url": "https://servicos.receitafederal.gov.br/servico/certidoes/#/home/cnpj"},
-    "fgts": {"nome": "CRF — Regularidade do FGTS (Caixa)", "curto": "CRF FGTS",
-             "url": "https://consulta-crf.caixa.gov.br/consultacrf/pages/consultaEmpregador.jsf"},
     "cndt": {"nome": "CNDT — Débitos Trabalhistas (TST)", "curto": "CNDT",
              "url": "https://cndt-certidao.tst.jus.br/gerarCertidao.faces"},
 }
+# A CRF do FGTS (Caixa) NÃO é mais exigida (18/12/2026): não aparece nas pendências, não entra no PDF da despesa
+# e, se alguém enviar o PDF dela, o sistema avisa e descarta.
 PC_SLOTS_DESPESA = [  # ordem obrigatória do 7_despesa_NNN.pdf (manual, Anexo I) + certidões no final
     ("nf", "1. Nota fiscal — frente e verso, com identificação do recurso e atesto (digitalizada depois de assinada)"),
     ("pagamento", "2. Comprovante de pagamento"),
@@ -1066,7 +1066,7 @@ def pc_painel(request: Request):
             <li>Confira os <a href="/prestacao-contas/config?ano={ano}">dados da UEx</a> (presidente, conselho fiscal, quem atesta as notas).</li>
             <li>Cadastre as <a href="/prestacao-contas/contas?ano={ano}">contas e saldos</a> do exercício {ano} (PDDE Básico, Qualidade/programas, Equidade).</li>
             <li>Clique em <strong>➕ Subir nota fiscal</strong> e envie o PDF da DANFE — o sistema lê fornecedor, itens e valores.</li>
-            <li>Em cada despesa: pagamento, orçamentos, consolidação e as 4 certidões do fornecedor.</li>
+            <li>Em cada despesa: pagamento, orçamentos, consolidação e as 3 certidões do fornecedor (Cartão CNPJ, CND Federal e CNDT).</li>
             <li>Em <strong>Documentos e ZIP</strong>: imprima, assine, digitalize, envie e baixe o ZIP no padrão do manual.</li></ol></div>"""
     content = _pc_nav(ano, "painel") + _pc_msg(request) + aviso_lib + f'<div class="pc-grid" style="grid-template-columns:repeat(auto-fill,minmax(320px,1fr));">{cards}</div>'
     return HTMLResponse(_ctx["render_page"]("Prestação de Contas", content, active="prestacao-contas"))
@@ -1483,7 +1483,7 @@ def _pc_bloco_certidoes(conn, d, ano) -> str:
             <button type="button" class="btn pc-mini" onclick="pcAbrirSite('{info['url']}', '{cnpj}', this)">🌐 Abrir site (CNPJ copiado)</button></div></div>"""
     tudo_ok = all(_pc_certidao_para(conn, cnpj, t, data_ref)[1] == "ok" for t in PC_CERTIDOES)
     if tudo_ok:
-        cards = ('<div class="pc-ok" style="grid-column:1/-1; font-size:13.5px; font-weight:700;">♻️ As 4 certidões deste fornecedor já estão no sistema e valem para esta nota — '
+        cards = ('<div class="pc-ok" style="grid-column:1/-1; font-size:13.5px; font-weight:700;">♻️ As 3 certidões deste fornecedor já estão no sistema e valem para esta nota — '
                  f'não é preciso subir de novo (regra: válidas na data ou emitidas até {PC_CERT_DIAS} dias da data do pagamento).</div>') + cards
     return f"""<div class="pc-grid" style="grid-template-columns:repeat(auto-fill,minmax(250px,1fr));">{cards}</div>
       <form method="post" action="/prestacao-contas/certidoes?ano={ano}&volta={d['id']}" enctype="multipart/form-data"
@@ -1492,7 +1492,7 @@ def _pc_bloco_certidoes(conn, d, ano) -> str:
         <input type="file" name="arquivos" accept=".pdf" multiple required style="font-size:12.5px;">
         <input type="hidden" name="cnpj" value="{cnpj}">
         <button class="btn btn-primary pc-mini">Enviar e conferir</button>
-        <span style="font-size:12px; color:var(--text-muted); flex-basis:100%;">Pode mandar as 4 de uma vez: o sistema descobre qual é qual pelo texto do PDF,
+        <span style="font-size:12px; color:var(--text-muted); flex-basis:100%;">Pode mandar as 3 de uma vez: o sistema descobre qual é qual pelo texto do PDF,
         confere se o CNPJ é deste fornecedor e se estava válida em {_pc_br(data_ref) or "(informe a data do pagamento)"}.
         A certidão fica guardada e vale para outras notas do mesmo fornecedor dentro da validade.</span></form>"""
 
@@ -1615,6 +1615,8 @@ def pc_despesa_tela(request: Request, did: int):
     nerros = sum(1 for n, _ in pend if n == "erro")
     pend_html = ("".join(f'<li class="pc-{"erro" if n == "erro" else "aviso"}">{"❌" if n == "erro" else "⚠️"} {html.escape(t)}</li>' for n, t in pend)
                  or '<li class="pc-ok">✅ Tudo certo com esta despesa.</li>')
+    # avisos gravados antes de 18/12/2026 ainda citavam a CRF do FGTS (não é mais exigida)
+    avisos_leitura = [re.sub(r"CRF FGTS, |, CRF FGTS", "", x) for x in avisos_leitura]
     leitura = "".join(f'<li>{html.escape(a)}</li>' for a in avisos_leitura)
     content = _pc_nav(ano, "despesas") + _pc_msg(request) + f"""
       <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:10px;">
@@ -1912,6 +1914,10 @@ async def pc_certidoes_enviar(request: Request):
         if not info["tipo"]:
             os.remove(caminho)
             problemas.append(f"{a.filename}: não reconheci a certidão (é o PDF baixado do site, com texto? Foto/digitalização não dá para ler).")
+            continue
+        if info["tipo"] not in PC_CERTIDOES:  # ex.: CRF do FGTS, que não é mais exigida
+            os.remove(caminho)
+            problemas.append(f"{a.filename}: é a CRF do FGTS, que não é mais exigida — não precisa enviar (arquivo descartado).")
             continue
         cn = info["cnpj"] or cnpj_esp
         if cnpj_esp and cn:
@@ -2446,7 +2452,7 @@ def _pc_caminhos_despesa(conn, d) -> list:
         out.append(a["caminho"])
     for s in ("pagamento", "consolidacao", "orc_a", "orc_b", "orc_c", "justificativa"):
         out += [a["caminho"] for a in arqs.get(s, [])]
-    for tipo in ("cnpj", "cnd", "fgts", "cndt"):
+    for tipo in PC_CERTIDOES:  # Cartão CNPJ, CND Federal, CNDT (a CRF do FGTS não é mais exigida)
         cert, sit = _pc_certidao_para(conn, d.get("fornecedor_cnpj"), tipo, _pc_data_ref(d))
         if cert and os.path.exists(cert["caminho"] or ""):
             out.append(cert["caminho"])
