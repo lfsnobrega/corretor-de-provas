@@ -3188,7 +3188,10 @@ async def auth_middleware(request: Request, call_next):
     # Apoio Educacional (Cuidadores/Agentes/Biblioteca/Apoio) só acessa a solicitação de
     # afastamento e os atestados de alunos — nenhuma outra área do sistema (25/08/2026,
     # ampliado em 27/08/2026 pros atestados de alunos).
-    if prof.get("papel") == "apoio" and not prof.get("is_admin") and not prof.get("is_gestor"):
+    # Quem a gestão liberou na Prestação de Contas (⚙️ Dados da UEx → Quem pode usar) entra no
+    # módulo mesmo sendo Apoio Educacional ou Orientação, que têm o menu restrito (21/12/2026).
+    eh_prestacao_liberada = path.startswith("/prestacao-contas") and prestacao_contas._pode_prestacao(prof)
+    if prof.get("papel") == "apoio" and not prof.get("is_admin") and not prof.get("is_gestor") and not eh_prestacao_liberada:
         if path.startswith("/administrativo/contingencia"):
             request.state.professor = prof
             token = _current_prof_ctx.set(prof)
@@ -3208,7 +3211,7 @@ async def auth_middleware(request: Request, call_next):
     # de ocorrências disciplinares — nenhuma outra área (28/08/2026, a pedido). A rota de
     # gerar documento tem um ID variável no meio (/orientacao/ocorrencias/{id}/documento),
     # por isso o cheque por prefixo/sufixo além do conjunto fixo.
-    if prof.get("papel") == "orientacao" and not prof.get("is_admin") and not prof.get("is_gestor"):
+    if prof.get("papel") == "orientacao" and not prof.get("is_admin") and not prof.get("is_gestor") and not eh_prestacao_liberada:
         if path.startswith("/administrativo/contingencia"):
             request.state.professor = prof
             token = _current_prof_ctx.set(prof)
@@ -9130,6 +9133,7 @@ def render_page(title: str, content: str, active: str = "", head_extra: str = ""
                 <div class="sidebar-section">Atestados de Alunos</div>
                 {nav_item("/administrativo/atestados-alunos/novo", "atestados-alunos-novo", "🩺", "Novo atestado")}
                 {nav_item("/administrativo/atestados-alunos", "atestados-alunos", "📋", "Atestados cadastrados")}
+                {prestacao_contas.itens_menu(professor, nav_item)}
         """
     elif eh_orientacao_restrito:
         nav_body = f"""
@@ -9141,6 +9145,7 @@ def render_page(title: str, content: str, active: str = "", head_extra: str = ""
                 <div class="sidebar-section">Ocorrências Disciplinares</div>
                 {nav_item("/orientacao/ocorrencias/novo", "ocorrencias-novo", "📋", "Nova ocorrência")}
                 {nav_item("/orientacao/ocorrencias", "ocorrencias", "📊", "Ocorrências registradas")}
+                {prestacao_contas.itens_menu(professor, nav_item)}
         """
     else:
         # "Gerar Boletim" fica visível pra qualquer profissional (como já era), mas agora
@@ -9844,16 +9849,20 @@ def home(request: Request):
         ("📊", "Ocorrências registradas", "/orientacao/ocorrencias", True),
     ]) if _pode_ver_ocorrencias(prof) else None
     eh_orientacao_restrito = bool(prof and prof.get("papel") == "orientacao" and not is_admin and not is_gestor)
+    # Atalho da Prestação de Contas na tela inicial de quem a gestão liberou (21/12/2026).
+    grupo_financeiro = ("Financeiro", "#15803d", [
+        ("💰", "Prestação de Contas", "/prestacao-contas", True),
+    ]) if (prof and not is_admin and not is_gestor and prof.get("papel") != "gestao" and prestacao_contas._pode_prestacao(prof)) else None
 
     if eh_apoio_restrito:
         # Apoio Educacional só acessa a solicitação de afastamento e atestados de alunos —
         # a tela inicial mostra só isso, sem os atalhos de áreas que ele não pode abrir
         # (25/08/2026, ampliado em 02/09/2026 pra incluir atestados).
-        grupos_config = [g for g in [grupo_administrativo, grupo_atestados_alunos] if g]
+        grupos_config = [g for g in [grupo_administrativo, grupo_atestados_alunos, grupo_financeiro] if g]
     elif eh_orientacao_restrito:
         # Orientação Educacional só acessa a solicitação de afastamento e ocorrências
         # disciplinares (02/09/2026).
-        grupos_config = [g for g in [grupo_administrativo, grupo_ocorrencias] if g]
+        grupos_config = [g for g in [grupo_administrativo, grupo_ocorrencias, grupo_financeiro] if g]
     else:
         grupos_config = [g for g in [
             ("Ação rápida", "#2563eb", [
@@ -9887,6 +9896,7 @@ def home(request: Request):
             grupo_administrativo,
             grupo_atestados_alunos,
             grupo_ocorrencias,
+            grupo_financeiro,
             ("Gestão", "#7c3aed", [
                 ("🏛️", "Painel gestão", "/painel-gestao", is_admin or is_gestor),
                 ("📢", "Avisos", "/avisos", is_admin or is_gestor),
