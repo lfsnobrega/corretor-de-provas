@@ -16670,6 +16670,15 @@ def _boletim_final_html(rfa, nome, ano, nono=False, alerta_faltas=False):
         mensagem = (f"{primeiro} está em <strong>Recuperação Final</strong> em {len(pend)} disciplina(s). Ainda dá tempo de garantir a aprovação: "
                     f"contamos com a dedicação nos estudos destes dias e com o incentivo e acompanhamento da família.")
         estilo = ("#fffbeb", "#d97706", "📚")
+    elif res == "aprovado_conselho":
+        # aprovado pelo Conselho de Classe: voto de confiança dos professores, no lugar da mensagem de proficiência (21/12/2026)
+        dcoc = [COC_NOME_COMPLETO.get(d["disc"], d["disc"]) for d in rfa["discs"] if d["sit"] in ("cocf", "coc3", "reprovado_rf")]
+        dcoc_txt = (", ".join(dcoc[:-1]) + " e " + dcoc[-1]) if len(dcoc) > 1 else (dcoc[0] if dcoc else "")
+        mensagem = (f"<strong>{primeiro}, você foi aprovado(a) pelo Conselho de Classe.</strong> Apesar de não ter alcançado a nota necessária"
+                    f"{(' em ' + html.escape(dcoc_txt)) if dcoc_txt else ' para a aprovação'}, os professores avaliaram que você merece um "
+                    f"<strong>voto de confiança</strong> para o ano letivo de {prox}. Agora é com você: esperamos que se <strong>dedique ao "
+                    f"aprendizado</strong> desde o primeiro dia, e contamos com o <strong>apoio e o acompanhamento da família</strong> nessa caminhada.")
+        estilo = ("#f5f3ff", "#7c3aed", "🤝")
     elif res in BOLETIM_FINAL_APROVADO and res != "aprovado_dep":
         # aprovado com dependência não recebe a mensagem de aprovação/proficiência — só o recado da dependência (21/12/2026)
         niveis = [_boletim_saeb_nivel(d["ma_original"])["key"] for d in rfa["discs"] if d.get("ma_original") is not None]
@@ -16829,6 +16838,10 @@ def gerar_boletim_individual(ano: int, turma_id: str, aluno_id: Optional[str] = 
         # acumulada, a pedido (24/08/2026). Usa os mesmos trimestres_com_dado da página toda,
         # pra manter as colunas iguais em todos os alunos do PDF.
         colunas_trim_header = "".join(f'<th style="padding:6px 8px; text-align:center;">{t}º Tri.</th>' for t in trimestres_com_dado)
+        # Resultado Final: quem fez Prova Final (ou teve nota alterada pelo COC) ganha as colunas "Prova Final" e "Média Final" (21/12/2026)
+        rfa_al = rf_bol.get(e["id"]) if modo_final else None
+        rf_discs = {d["disc"]: d for d in (rfa_al or {}).get("discs", [])}
+        mostra_pf = any(d["sit"] in ("aprovado_rf", "reprovado_rf", "cocf", "coc3", "rf_pendente") or d.get("rf_nc") for d in rf_discs.values())
 
         # Alerta de possível repetente: qualquer disciplina com média (T1+T2)/2 < 5,0
         # (mesma regra do dashboard) — 24/08/2026.
@@ -16871,10 +16884,31 @@ def gerar_boletim_individual(ano: int, turma_id: str, aluno_id: Optional[str] = 
                     '<span style="color:#ea580c; font-weight:600;">Proficiência Parcial</span>' if nota_texto_disc == "PA" else "—"
                 )
             faltas_disc_str = "—" if not e_numerica else str(faltas_disc_por_aluno.get(e["id"], {}).get(disc, 0))
+            colunas_pf_html = ""
+            if mostra_pf:
+                dd = rf_discs.get(disc) if e_numerica else None
+                pf_txt, mf_txt, mf_cor = "—", "—", "#111"
+                if dd:
+                    tirada = dd.get("rf_tirada")
+                    if dd.get("rf_nc") or tirada == "NC":
+                        pf_txt = '<span style="color:#b91c1c; font-weight:700;">NC</span>'
+                    elif dd["sit"] == "cocf" and tirada is not None:
+                        pf_txt = _rf_fmt(tirada)
+                    elif dd.get("rf") is not None:
+                        pf_txt = _rf_fmt(dd["rf"])
+                    elif dd["sit"] == "rf_pendente":
+                        pf_txt = '<span style="color:#b45309;">a fazer</span>'
+                    if dd.get("mf") is not None:
+                        mf_txt = _rf_fmt(dd["mf"])
+                        if dd["sit"] in ("cocf", "coc3"):
+                            mf_txt += '<span style="font-size:8.5px; font-weight:600; color:#7c3aed;"> (COC)</span>'
+                        mf_cor = "#b91c1c" if dd["sit"] == "reprovado_rf" else ("#15803d" if dd["sit"] in ("aprovado_rf", "cocf", "coc3") else "#111")
+                colunas_pf_html = (f'<td style="padding:6px 8px; border-bottom:1px solid #eee; text-align:center;">{pf_txt}</td>'
+                                   f'<td style="padding:6px 8px; border-bottom:1px solid #eee; text-align:center; font-weight:700; color:{mf_cor};">{mf_txt}</td>')
             linhas_disc += f"""<tr>
                 <td style="padding:6px 8px; border-bottom:1px solid #eee;">{disc}</td>
                 {colunas_trim_html}
-                <td style="padding:6px 8px; border-bottom:1px solid #eee; text-align:center; font-weight:700;">{nota_str}</td>
+                <td style="padding:6px 8px; border-bottom:1px solid #eee; text-align:center; font-weight:700;">{nota_str}</td>{colunas_pf_html}
                 <td style="padding:6px 8px; border-bottom:1px solid #eee; text-align:center;">{nivel_html}</td>
                 <td style="padding:6px 8px; border-bottom:1px solid #eee; text-align:center;">{faltas_disc_str}</td>
             </tr>"""
@@ -16973,7 +17007,8 @@ def gerar_boletim_individual(ano: int, turma_id: str, aluno_id: Optional[str] = 
                 <thead><tr style="background:#f5f5f5;">
                     <th style="padding:4px 6px; text-align:left;">Disciplina</th>
                     {colunas_trim_header}
-                    <th style="padding:4px 6px; text-align:center;">Média</th>
+                    <th style="padding:4px 6px; text-align:center;">{"Média anual" if mostra_pf else "Média"}</th>
+                    {'<th style="padding:4px 6px; text-align:center;">Prova Final</th><th style="padding:4px 6px; text-align:center;">Média Final</th>' if mostra_pf else ""}
                     <th style="padding:4px 6px; text-align:center;">Nível SAEB</th>
                     <th style="padding:4px 6px; text-align:center;">Faltas</th>
                 </tr></thead>
@@ -17942,6 +17977,7 @@ def _rf_calcular_turma(conn, ano, turma_id, incluir_saidas=False):
                 precisa10 = 100 - ma10
                 it["precisa"] = precisa10 / 10
                 rf = rfs.get((b["id"], disc))
+                it["rf_tirada"] = rf  # nota que o(a) aluno(a) tirou na PF (ou "NC"), mesmo se o COC alterou depois — boletim (21/12/2026)
                 if it["etapa"] == "final":
                     it.update(sit="cocf", nota_alterada=precisa10 / 10, rf=precisa10 / 10, mf=5.0)
                     obsf.append(f"Aluno nº {num} aprovado pelo Conselho de Classe Final tendo sua nota da Prova Final de "
