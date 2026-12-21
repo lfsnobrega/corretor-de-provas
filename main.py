@@ -17565,14 +17565,16 @@ RF_RESULTADOS = {
     "recuperacao": ("📝 Prova Final pendente", "#b45309", "#fef3c7"),
     "conselho": ("⚖️ Decisão do Conselho", "#7c3aed", "#ede9fe"),
     "retido": ("❌ Reprovado", "#b91c1c", "#fee2e2"),
+    "evadido": ("🚪 Evadido", "#9a3412", "#ffedd5"),  # resultado final EVA escolhido pelo Conselho (21/12/2026)
     "incompleto": ("⏳ Notas incompletas", "#475569", "#f1f5f9"),
     "fora": ("✅ Aprovado — AEE / parecer", "#15803d", "#dcfce7"),  # AEE/parecer contam sempre como aprovados (14/12/2026)
     "saida": ("↪️ Saiu da escola", "#64748b", "#f8fafc"),
 }
 RF_ORDEM_RESUMO = ["aprovado", "aprovado_rf", "aprovado_conselho", "aprovado_dep", "recuperacao", "conselho", "retido",
-                   "incompleto", "fora"]
+                   "evadido", "incompleto", "fora"]
 COC_SIGLA_FINAL = {"aprovado": "AP", "aprovado_rf": "AP", "aprovado_conselho": "AP", "aprovado_dep": "DP", "retido": "Rep",
-                   "fora": "AP"}  # AEE/parecer: sempre aprovados (14/12/2026)
+                   "fora": "AP",  # AEE/parecer: sempre aprovados (14/12/2026)
+                   "evadido": "EVA"}  # Evadido, escolhido pelo Conselho (21/12/2026)
 
 # Situações do e-cidade (legenda do relatório "Conselho de Classe") — 09/12/2026
 ECIDADE_SITUACOES = {
@@ -18027,6 +18029,8 @@ def _rf_calcular_turma(conn, ano, turma_id, incluir_saidas=False):
             res = "aprovado_dep"
         elif manual == "REP":
             res = "retido"
+        elif manual == "EVA":
+            res = "evadido"
         elif fora:
             res = "fora"
         elif any(s == "incompleta" for s in sits) or not discs:
@@ -18045,6 +18049,8 @@ def _rf_calcular_turma(conn, ano, turma_id, incluir_saidas=False):
         if dependencias:
             obsf.append(f"Aluno nº {num} aprovado com Dependência em {', '.join(COC_NOME_COMPLETO[x] for x in dependencias)} "
                         "(progressão parcial — conferir o limite de dois componentes, incluindo dependências de anos anteriores).")
+        if res == "evadido":
+            obsf.append(f"Aluno nº {num} considerado Evadido (EVA) pelo Conselho de Classe.")
         if decd.get("observacao"):
             obsf.append(f"Aluno nº {num}: {decd['observacao']}")
         motivos = []
@@ -18063,6 +18069,8 @@ def _rf_calcular_turma(conn, ano, turma_id, incluir_saidas=False):
             curta.append({"reclassificado": "Reclass.", "dl1044": "DL 1.044", "lei6202": "Lei 6.202", "lei14952": "Lei 14.952"}[fsit])
         if decd.get("nao_fez_pf") or any(d.get("rf_nc") for d in discs):
             curta.append("Não fez PF (NC)")
+        if res == "evadido":
+            curta.append("EVA — Evadido")
         if dependencias:
             curta.append("Dep.: " + ", ".join(COC_ATA_ABREV[x] for x in dependencias))
         if fora:
@@ -18189,7 +18197,7 @@ def boletim_resultado_final(request: Request, ano: Optional[int] = None, turma_i
     cards = ""
     for k in RF_ORDEM_RESUMO:
         rot, cor, fundo = RF_RESULTADOS[k]
-        if not contagem[k] and k in ("aprovado_conselho", "aprovado_dep", "retido", "fora", "incompleto"):
+        if not contagem[k] and k in ("aprovado_conselho", "aprovado_dep", "retido", "evadido", "fora", "incompleto"):
             continue
         cards += (f'<div class="rf-card" style="border-color:{cor}55;background:{fundo};"><div class="rf-card-n" style="color:{cor};">{contagem[k]}</div>'
                   f'<div class="rf-card-t">{rot}</div></div>')
@@ -18484,7 +18492,8 @@ def coc_aluno(request: Request, aluno_id: int, ano: Optional[int] = None, msg: s
                       for k, v in COC_CURRICULOS_EE.items())
     res_opts = "".join(f'<option value="{k}"{" selected" if (dec.get("resultado") or "") == k else ""}>{v}</option>'
                        for k, v in (("", "Automático (pelas regras)"), ("AP", "AP — Aprovado pelo Conselho"),
-                                    ("AP/D", "AP/D — Aprovado com Dependência"), ("REP", "REP — Reprovado")))
+                                    ("AP/D", "AP/D — Aprovado com Dependência"), ("REP", "REP — Reprovado"),
+                                    ("EVA", "EVA — Evadido")))
     obs_todas = a["obs3"] + a["obsf"]
     prev_obs = "".join(f"<li>{html.escape(o)}</li>" for o in obs_todas) or '<li class="rf-muted">Nenhuma observação gerada.</li>'
     freq_txt = (f'{_rf_fmt(a["freq"], 1)}% — {a["faltas"]} falta(s) de {a["aulas"]} aulas (limite {a["limite"]})'
@@ -18568,7 +18577,7 @@ async def coc_aluno_salvar(request: Request, aluno_id: int):
     fs = str(form.get("freq_situacao") or "")
     fs = fs if fs in COC_FREQ_SITUACOES else ""
     res = str(form.get("resultado") or "")
-    res = res if res in ("AP", "AP/D", "REP") else ""
+    res = res if res in ("AP", "AP/D", "REP", "EVA") else ""
     ee = str(form.get("curriculo_ee") or "")
     ee = ee if ee in COC_CURRICULOS_EE else ""
     vals = (res, fs, str(form.get("periodo_ini") or "")[:10] or None, str(form.get("periodo_fim") or "")[:10] or None,
@@ -18840,9 +18849,10 @@ def _coc_participantes_lista(txt):
 
 
 def _coc_resumo(alunos):
-    ativos = [a for a in alunos if a["resultado"] != "saida"]
+    ativos = [a for a in alunos if a["resultado"] not in ("saida", "evadido")]  # evadido (EVA) não conta como avaliado
     transf = sum(1 for a in alunos if a["resultado"] == "saida" and a["sigla_saida"] in ("TRANSF", "SAÍDA"))
-    evad = sum(1 for a in alunos if a["resultado"] == "saida" and a["sigla_saida"] in ("EVA", "DES"))
+    evad = (sum(1 for a in alunos if a["resultado"] == "saida" and a["sigla_saida"] in ("EVA", "DES"))
+            + sum(1 for a in alunos if a["resultado"] == "evadido"))
     aval = len(ativos)
     direto = sum(1 for a in ativos if a["final"] == "AP" and not a["teve_pf"])
     pf_sem = sum(1 for a in ativos if a["final"] == "AP" and a["teve_pf"])
@@ -18968,7 +18978,8 @@ def _coc_ata_html(conn, ano, turma, so_rec=False, so_assinaturas=False):
             rec = "NC" if d.get("rf_nc") else (_rf_fmt(d["rf"]) if d["rf"] is not None else "")
             mf = _rf_fmt(d["mf"]) if d["mf"] is not None else ""
             tds += f'<td class="c">{ma}</td><td class="c">{rec}</td><td class="c">{mf}</td>'
-        rf_ = "".join(f'<td class="c">{"X" if a["final"] == s else ""}</td>' for s in ("Rep", "AP", "DP"))
+        rf_ = ('<td colspan="3" class="c"><b>EVA</b></td>' if a["final"] == "EVA"
+               else "".join(f'<td class="c">{"X" if a["final"] == s else ""}</td>' for s in ("Rep", "AP", "DP")))
         trs += (f'<tr><td class="c">{num}</td><td class="n">{html.escape(a["nome"])}</td>{r3}{tds}{rf_}'
                 f'<td class="ob">{html.escape(a["obs_curta"])}</td></tr>')
     rs = _coc_resumo(alunos)
@@ -19185,7 +19196,8 @@ def coc_reclassificacoes_tela(request: Request, ano: Optional[int] = None, turma
         ano = _coc_ano_padrao(conn)
     turmas = conn.execute("SELECT id, nome FROM turmas WHERE ano_letivo = ? ORDER BY nome", (ano,)).fetchall()
     linhas = ""
-    n_reclass = n_pend = n_amparo = 0
+    n_reclass = n_pend = n_amparo = n_manual = 0
+    rot_manual = {"AP": "AP — Aprovado pelo Conselho", "AP/D": "AP/D — Aprovado com Dependência", "REP": "REP — Reprovado", "EVA": "EVA — Evadido"}
     for t in turmas:
         if turma_id and t["id"] != turma_id:
             continue
@@ -19193,9 +19205,17 @@ def coc_reclassificacoes_tela(request: Request, ano: Optional[int] = None, turma
             if a["resultado"] == "saida" or a["freq"] is None or not a.get("freq_bruta_baixa"):
                 continue
             fs = a["freq_situacao"]
+            manual = ((a.get("decisao") or {}).get("resultado") or "")  # resultado final escolhido à mão no Conselho
             if a["usou_abono"] and not fs:
                 continue  # o abono de atestado já resolveu: não precisa reclassificar
-            if fs == "reclassificado":
+            if not fs and manual in rot_manual:
+                # 21/12/2026: o Conselho já lançou o resultado final manualmente — traz esse resultado para cá
+                n_manual += 1
+                _r, cor_m, fundo_m = RF_RESULTADOS.get(a["resultado"], ("", "#475569", "#f1f5f9"))
+                sit = (f'<span style="display:inline-block;padding:2px 9px;border-radius:999px;background:{fundo_m};color:{cor_m};font-weight:700;">'
+                       f'✔ {html.escape(rot_manual[manual])}</span><div style="font-size:11px;color:var(--text-muted);">resultado final lançado manualmente no Conselho</div>')
+                acao = ""
+            elif fs == "reclassificado":
                 n_reclass += 1
                 sit = '<span style="color:#15803d;font-weight:700;">✅ Reclassificado</span>'
                 acao = (f'<a class="btn btn-primary" style="padding:3px 10px;font-size:12px;" target="_blank" '
@@ -19211,9 +19231,12 @@ def coc_reclassificacoes_tela(request: Request, ano: Optional[int] = None, turma
             freq_txt = f'{_rf_fmt(a["freq"], 1)}%'
             if a["abono"]:
                 freq_txt += f'<div style="font-size:11px;color:#0f766e;">🩺 com abono: {_rf_fmt(a["freq_abono"], 1)}%</div>' if a["freq_abono"] is not None else ""
+            rot_res, cor_res, _f = RF_RESULTADOS.get(a["resultado"], (a["resultado"], "#475569", ""))
             linhas += (f'<tr><td>{html.escape(str(t["nome"]))}</td><td class="c">{a["numero"] if a["numero"] is not None else ""}</td>'
                        f'<td><strong>{html.escape(a["nome"])}</strong></td><td class="c">{a["faltas"]} / {a["aulas"]}</td>'
                        f'<td class="c" style="font-weight:700;color:var(--red);">{freq_txt}</td><td>{sit}</td>'
+                       f'<td style="color:{cor_res};font-weight:600;white-space:nowrap;">{html.escape(rot_res)}'
+                       f'{(" · " + html.escape(a["final"])) if a.get("final") else ""}</td>'
                        f'<td style="white-space:nowrap;"><a class="btn" style="padding:3px 10px;font-size:12px;" href="/conselho/aluno/{a["id"]}?ano={ano}">⚖️ Decidir</a> {acao}</td></tr>')
     conn.close()
     turma_opts = '<option value="">Todas as turmas</option>' + "".join(
@@ -19234,11 +19257,12 @@ def coc_reclassificacoes_tela(request: Request, ano: Optional[int] = None, turma
       <div class="card" style="padding:8px 14px;"><strong style="color:#15803d;font-size:20px;">{n_reclass}</strong> reclassificado(s)</div>
       <div class="card" style="padding:8px 14px;"><strong style="color:#b91c1c;font-size:20px;">{n_pend}</strong> aguardando decisão</div>
       <div class="card" style="padding:8px 14px;"><strong style="color:#0f766e;font-size:20px;">{n_amparo}</strong> com amparo legal</div>
+      <div class="card" style="padding:8px 14px;"><strong style="color:#7c3aed;font-size:20px;">{n_manual}</strong> com resultado final lançado manualmente</div>
     </div>
     <div class="card" style="padding:0;overflow-x:auto;">
       <table class="rc-tab"><thead><tr><th>Turma</th><th class="c">Nº</th><th>Estudante</th><th class="c">Faltas / aulas</th><th class="c">Frequência</th>
-        <th>Situação</th><th></th></tr></thead>
-      <tbody>{linhas or '<tr><td colspan="7" style="padding:14px;color:var(--text-muted);">Nenhum aluno abaixo de 75% de frequência. Se as faltas do 3º trimestre ainda não foram importadas do e-cidade, importe primeiro.</td></tr>'}</tbody></table>
+        <th>Situação</th><th>Resultado final</th><th></th></tr></thead>
+      <tbody>{linhas or '<tr><td colspan="8" style="padding:14px;color:var(--text-muted);">Nenhum aluno abaixo de 75% de frequência. Se as faltas do 3º trimestre ainda não foram importadas do e-cidade, importe primeiro.</td></tr>'}</tbody></table>
     </div>"""
     return HTMLResponse(render_page("Reclassificação", content, active="conselho-reclassificacao"))
 
@@ -21029,7 +21053,7 @@ def _ent_montar(conn, ano):
     for a in alunos:
         t = turmas[a["turma_id"]]
         res = resultado.get(a["id"], "")
-        retido = res == "retido"
+        retido = res in ("retido", "evadido")  # evadido (EVA), se voltar, refaz a mesma série (21/12/2026)
         base = str(t["nome"]) if retido else _ent_proj_nome(t["nome"])
         vs = votos.get(a["id"], [])
         manter = sum(1 for v in vs if v["indicacao"] == "manter")
