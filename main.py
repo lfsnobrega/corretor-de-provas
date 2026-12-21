@@ -16670,7 +16670,8 @@ def _boletim_final_html(rfa, nome, ano, nono=False, alerta_faltas=False):
         mensagem = (f"{primeiro} está em <strong>Recuperação Final</strong> em {len(pend)} disciplina(s). Ainda dá tempo de garantir a aprovação: "
                     f"contamos com a dedicação nos estudos destes dias e com o incentivo e acompanhamento da família.")
         estilo = ("#fffbeb", "#d97706", "📚")
-    elif res in BOLETIM_FINAL_APROVADO:
+    elif res in BOLETIM_FINAL_APROVADO and res != "aprovado_dep":
+        # aprovado com dependência não recebe a mensagem de aprovação/proficiência — só o recado da dependência (21/12/2026)
         niveis = [_boletim_saeb_nivel(d["ma_original"])["key"] for d in rfa["discs"] if d.get("ma_original") is not None]
         n = len(niveis) or 1
         altos = sum(1 for k in niveis if k in ("n3", "n4"))
@@ -16747,7 +16748,7 @@ def _boletim_final_html(rfa, nome, ano, nono=False, alerta_faltas=False):
                 da criança e do adolescente</strong> (Conselho Tutelar), pelo elevado número de faltas, sendo chamada a prestar <strong>esclarecimentos
                 perante a autoridade judiciária</strong> (Estatuto da Criança e do Adolescente — Lei nº 8.069/1990, art. 56, II).</div>
             </div>"""
-    if nono and (res in BOLETIM_FINAL_APROVADO or res == "fora"):
+    if nono and (res in BOLETIM_FINAL_APROVADO or res == "fora") and res != "aprovado_dep":
         mensagem += f"""
             <div style="background:#f0f9ff; border:1.5px solid #0284c7; border-radius:8px; padding:6px 10px; margin-bottom:6px; font-size:11px; line-height:1.4; display:flex; gap:8px; align-items:flex-start;">
                 <div style="font-size:20px; line-height:1;">🎓</div><div><strong>Boa sorte na nova caminhada, {primeiro}!</strong> Você conclui o Ensino Fundamental
