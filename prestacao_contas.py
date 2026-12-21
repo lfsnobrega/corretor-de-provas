@@ -128,8 +128,31 @@ PC_MESES = ["janeiro", "fevereiro", "março", "abril", "maio", "junho", "julho",
 _PC_TABELAS_OK = False
 
 
-def _pode_prestacao(prof) -> bool:
+def _pc_e_gestao(prof) -> bool:
+    """Administrador, gestor ou papel "gestão": entra sempre e é quem libera o acesso para outras pessoas."""
     return bool(prof and (prof.get("is_admin") or prof.get("is_gestor") or prof.get("papel") == "gestao"))
+
+
+_PC_ACESSO_IDS = None  # ids das pessoas liberadas pela gestão (lido do banco uma vez e atualizado ao liberar/retirar)
+
+
+def _pc_acesso_ids() -> set:
+    global _PC_ACESSO_IDS
+    if _PC_ACESSO_IDS is None:
+        try:
+            conn = _pc_db()
+            _PC_ACESSO_IDS = {r[0] for r in conn.execute("SELECT professor_id FROM pc_acesso").fetchall()}
+            conn.close()
+        except Exception:
+            return set()
+    return _PC_ACESSO_IDS
+
+
+def _pode_prestacao(prof) -> bool:
+    """Gestão sempre; outras pessoas só se a gestão liberou (⚙️ Dados da UEx → Quem pode usar) — 21/12/2026."""
+    if _pc_e_gestao(prof):
+        return True
+    return bool(prof and prof.get("id") and (prof.get("status") or "ativo") == "ativo" and prof["id"] in _pc_acesso_ids())
 
 
 def _pc_db():
@@ -217,6 +240,8 @@ def _pc_db():
             caminho TEXT, nome_original TEXT, paginas INTEGER, enviado_em TEXT DEFAULT CURRENT_TIMESTAMP)""")  # extratos mensais do fundo (17/12/2026)
         if "presentes" not in {r[1] for r in conn.execute("PRAGMA table_info(pc_ata_alt)")}:
             conn.execute("ALTER TABLE pc_ata_alt ADD COLUMN presentes TEXT")  # quem participou da reunião (16/12/2026)
+        conn.execute("""CREATE TABLE IF NOT EXISTS pc_acesso (professor_id INTEGER PRIMARY KEY, liberado_por INTEGER,
+            liberado_em TEXT DEFAULT CURRENT_TIMESTAMP)""")  # pessoas liberadas pela gestão (21/12/2026)
         conn.commit()
         _PC_TABELAS_OK = True
     return conn
@@ -1091,6 +1116,79 @@ def pc_painel(request: Request):
 
 
 # ---------- dados da UEx ----------
+def _pc_acesso_card(conn, ano) -> str:
+    """Quadro "Quem pode usar a Prestação de Contas" (só a gestão vê e mexe)."""
+    profs = conn.execute("SELECT * FROM professores ORDER BY nome COLLATE NOCASE").fetchall()
+    lib = {r["professor_id"]: r for r in conn.execute("SELECT * FROM pc_acesso").fetchall()}
+    nomes = {p["id"]: p["nome"] for p in profs}
+    k = lambda p, c: (p[c] if c in p.keys() else None)
+    auto = [p for p in profs if (k(p, "status") or "ativo") == "ativo" and (p["is_admin"] or k(p, "is_gestor") or k(p, "papel") == "gestao")]
+    linhas = ""
+    for p in profs:
+        if p["id"] not in lib:
+            continue
+        r = lib[p["id"]]
+        inativo = (k(p, "status") or "ativo") != "ativo"
+        linhas += f"""<tr><td><strong>{html.escape(p['nome'] or '')}</strong>{' <span class="pc-aviso">(usuário inativo — sem acesso)</span>' if inativo else ''}
+            <div style="font-size:12px; color:var(--text-muted);">{html.escape(p['email'] or '')}</div></td>
+          <td style="font-size:12px;">{_pc_br(str(r['liberado_em'] or '')[:10])}{(' por ' + html.escape(nomes.get(r['liberado_por'], ''))) if r['liberado_por'] in nomes else ''}</td>
+          <td><form method="post" action="/prestacao-contas/acesso/retirar?ano={ano}" onsubmit="return confirm('Retirar o acesso de {html.escape((p['nome'] or '').replace(chr(39), ' '), quote=True)} à Prestação de Contas?');">
+            <input type="hidden" name="professor_id" value="{p['id']}"><button class="btn pc-mini" style="color:var(--red);">🚫 Retirar acesso</button></form></td></tr>"""
+    ids_auto = {p["id"] for p in auto}
+    opts = "".join(f'<option value="{p["id"]}">{html.escape(p["nome"] or "")} — {html.escape(p["email"] or "")}</option>'
+                   for p in profs if p["id"] not in lib and p["id"] not in ids_auto and (k(p, "status") or "ativo") == "ativo")
+    return f"""<div class="pc-card" style="border-color:#93c5fd;"><h3>👥 Quem pode usar a Prestação de Contas</h3>
+      <p style="font-size:12.5px; color:var(--text-muted); margin:0 0 8px;">A gestão entra sempre: {html.escape(", ".join(p["nome"] for p in auto) or "—")}.
+        Libere aqui outras pessoas (ex.: secretária, tesoureira do CCE). Quem for liberado vê o item “Prestação de Contas” no menu e pode fazer tudo no módulo
+        (cadastrar e excluir despesas, gerar documentos e planilhas) — só não vê este quadro de acesso. O acesso cai sozinho se o usuário for desativado.</p>
+      {f'<table class="pc-tab" style="margin-bottom:10px;"><thead><tr><th>Pessoa liberada</th><th>Liberado em</th><th></th></tr></thead><tbody>{linhas}</tbody></table>' if linhas else '<p style="font-size:13px;"><em>Ninguém além da gestão por enquanto.</em></p>'}
+      <form method="post" action="/prestacao-contas/acesso/liberar?ano={ano}" style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+        <select name="professor_id" required style="max-width:480px;"><option value="">— escolha a pessoa (usuários cadastrados no sistema) —</option>{opts}</select>
+        <button class="btn btn-primary pc-mini">✅ Liberar acesso</button></form>
+      <div style="font-size:12px; color:var(--text-muted); margin-top:6px;">A pessoa precisa já ter entrado no sistema pelo menos uma vez (estar em 👥 Usuários) para aparecer na lista.</div></div>"""
+
+
+@router.post("/prestacao-contas/acesso/liberar")
+async def pc_acesso_liberar(request: Request):
+    global _PC_ACESSO_IDS
+    prof = _ctx["get_prof"](request)
+    ano = _pc_ano(request)
+    if not _pc_e_gestao(prof):
+        return _pc_redir(f"/prestacao-contas/config?ano={ano}", erro="Só a gestão pode liberar acesso.") if _pode_prestacao(prof) else RedirectResponse("/", status_code=303)
+    form = await request.form()
+    pid = str(form.get("professor_id") or "")
+    if not pid.isdigit():
+        return _pc_redir(f"/prestacao-contas/config?ano={ano}", erro="Escolha a pessoa.")
+    conn = _pc_db()
+    p = conn.execute("SELECT nome FROM professores WHERE id = ?", (int(pid),)).fetchone()
+    if p:
+        conn.execute("INSERT OR IGNORE INTO pc_acesso (professor_id, liberado_por) VALUES (?, ?)", (int(pid), prof["id"]))
+        conn.commit()
+    conn.close()
+    _PC_ACESSO_IDS = None
+    return _pc_redir(f"/prestacao-contas/config?ano={ano}", f"✅ Acesso liberado para {p['nome']}. A Prestação de Contas já aparece no menu dessa pessoa (se ela estiver com o sistema aberto, basta recarregar a página)." if p else "",
+                     "" if p else "Usuário não encontrado.")
+
+
+@router.post("/prestacao-contas/acesso/retirar")
+async def pc_acesso_retirar(request: Request):
+    global _PC_ACESSO_IDS
+    prof = _ctx["get_prof"](request)
+    ano = _pc_ano(request)
+    if not _pc_e_gestao(prof):
+        return _pc_redir(f"/prestacao-contas/config?ano={ano}", erro="Só a gestão pode retirar acesso.") if _pode_prestacao(prof) else RedirectResponse("/", status_code=303)
+    form = await request.form()
+    pid = str(form.get("professor_id") or "")
+    conn = _pc_db()
+    p = conn.execute("SELECT nome FROM professores WHERE id = ?", (int(pid),)).fetchone() if pid.isdigit() else None
+    if pid.isdigit():
+        conn.execute("DELETE FROM pc_acesso WHERE professor_id = ?", (int(pid),))
+        conn.commit()
+    conn.close()
+    _PC_ACESSO_IDS = None
+    return _pc_redir(f"/prestacao-contas/config?ano={ano}", f"🚫 Acesso retirado{(' de ' + p['nome']) if p else ''}.")
+
+
 @router.get("/prestacao-contas/config", response_class=HTMLResponse)
 def pc_config_tela(request: Request):
     prof = _ctx["get_prof"](request)
@@ -1100,6 +1198,7 @@ def pc_config_tela(request: Request):
     conn = _pc_db()
     cfg = _pc_config(conn)
     modelos = {k: os.path.exists(os.path.join(PC_DIR, "modelos", f"{k}.xlsx")) for k in ("de", "rb", "td", "livro")}
+    acesso_html = _pc_acesso_card(conn, ano) if _pc_e_gestao(prof) else ""
     conn.close()
     e = lambda k: html.escape(cfg.get(k, ""), quote=True)
     def campo(k, rot, ph=""):
@@ -1112,7 +1211,7 @@ def pc_config_tela(request: Request):
         f'<input type="file" name="arquivo" accept=".xlsx" required><button class="btn pc-mini">Enviar</button></form></div>'
         for k, rot in (("de", "Demonstrativo de Execução (DE)"), ("rb", "Relação de Bens (RB)"), ("td", "Termo de Doação (TD)"),
                        ("livro", "Livro Caixa (modelo oficial, 12 abas — opcional: sem ele o sistema monta no mesmo formato)")))
-    content = _pc_nav(ano, "config") + _pc_msg(request) + f"""
+    content = _pc_nav(ano, "config") + _pc_msg(request) + acesso_html + f"""
     <form method="post" action="/prestacao-contas/config?ano={ano}">
     <div class="pc-card"><h3>🏫 Unidade Executora (UEx)</h3><div class="pc-grid">
         {campo("uex_nome", "Razão social da UEx")}{campo("uex_cnpj", "CNPJ da UEx")}{campo("escola_nome", "Nome da escola")}
