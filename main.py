@@ -16695,6 +16695,18 @@ def _boletim_final_html(rfa, nome, ano, nono=False, alerta_faltas=False):
             <div style="background:{estilo[0]}; border:1.5px solid {estilo[1]}; border-radius:8px; padding:6px 10px; margin-bottom:6px; font-size:11px; line-height:1.4; display:flex; gap:8px; align-items:flex-start;">
                 <div style="font-size:20px; line-height:1;">{estilo[2]}</div><div>{mensagem}</div>
             </div>"""
+    # aprovado com dependência: cursa a(s) disciplina(s) no contraturno no ano seguinte (21/12/2026)
+    if res == "aprovado_dep":
+        deps = [COC_NOME_COMPLETO.get(x, x) for x in (rfa.get("dependencias") or [])]
+        deps_txt = (", ".join(deps[:-1]) + " e " + deps[-1]) if len(deps) > 1 else (deps[0] if deps else "")
+        mensagem += f"""
+            <div style="background:#fef2f2; border:1.5px solid #dc2626; border-radius:8px; padding:5px 10px; margin-bottom:6px; font-size:10.8px; line-height:1.4;">
+                ⚠️ <strong>Aprovação com Dependência{(" em " + html.escape(deps_txt)) if deps_txt else ""}.</strong>
+                Em {prox}, {primeiro} deverá cursar {"essa disciplina" if len(deps) == 1 else "essas disciplinas" if deps else "a(s) disciplina(s) em dependência"}
+                <strong>no contraturno, em um regime especial de aprendizagem</strong>.
+                <strong style="color:#b91c1c;">Atenção: caso não seja aprovado(a) na{"" if len(deps) == 1 else "s"} disciplina{"" if len(deps) == 1 else "s"} em dependência,
+                ficará reprovado(a) na série.</strong>
+            </div>"""
     # recado de frequência (todos) + alerta de faltas (6º ao 8º ano)
     if res != "saida" and rfa.get("faltas") is not None:
         faltas = int(rfa.get("faltas") or 0)
