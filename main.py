@@ -18908,10 +18908,43 @@ def _coc_relatorio_rec_html(alunos, turma, ano):
     </section>"""
 
 
-def _coc_ata_html(conn, ano, turma, so_rec=False):
+# Folha de assinaturas da Equipe Pedagógica e da Direção nas atas do COC (21/12/2026).
+# Os nomes vêm do cargo cadastrado em 👥 Usuários (nada de nome fixo no código — o repositório é público).
+COC_ASSINATURAS_EQUIPE = [("Orientação Educacional", "Orientador Educacional"), ("Supervisão Educacional", "Supervisor Educacional"),
+                          ("Direção Geral", "Diretor Geral"), ("Direção Adjunta", "Diretor Adjunto")]
+
+
+def _coc_folha_assinaturas_html(conn, ano, turma, ata=None):
+    ata = ata or {}
+    linhas = ""
+    for funcao, cargo in COC_ASSINATURAS_EQUIPE:
+        pessoas = conn.execute("""SELECT * FROM professores WHERE cargo = ? AND COALESCE(status, 'ativo') = 'ativo'
+                                  ORDER BY nome COLLATE NOCASE""", (cargo,)).fetchall()
+        for p in (pessoas or [None]):
+            nome = html.escape(p["nome"]) if p else ""
+            mat = _matricula_professor(p) if p else ""
+            linhas += (f'<tr><td class="fun">{funcao}</td><td>{nome}</td><td class="c">{html.escape(mat if mat != "—" else "")}</td>'
+                       f'<td class="assl"></td><td class="c">____/____/______</td></tr>')
+    datas = " e ".join(x for x in (f"3º trimestre: {_coc_data_br(ata.get('data_coc3'))}" if ata.get("data_coc3") else "",
+                                   f"Final: {_coc_data_br(ata.get('data_final'))}" if ata.get("data_final") else "") if x)
+    return f"""
+    <section class="ata-pag">
+      {_coc_cabecalho_oficial()}
+      <div class="ata-tit">FOLHA DE ASSINATURAS — EQUIPE PEDAGÓGICA E DIREÇÃO</div>
+      <p class="fa-txt">Conselho de Classe do 3º Trimestre e Final — {ano} · Turma <b>{html.escape(str(turma["nome"]))}</b>
+        · {_ent_serie(turma["nome"]) or ""}º ano do Ensino Fundamental{(" · " + datas) if datas else ""}.</p>
+      <p class="fa-txt">Declaramos que acompanhamos o Conselho de Classe desta turma e conferimos os resultados registrados nesta ata.</p>
+      <table class="fa"><thead><tr><th style="width:19%;">FUNÇÃO</th><th style="width:28%;">NOME</th><th style="width:11%;">MATRÍCULA</th>
+        <th>ASSINATURA</th><th style="width:13%;">DATA</th></tr></thead><tbody>{linhas}</tbody></table>
+    </section>"""
+
+
+def _coc_ata_html(conn, ano, turma, so_rec=False, so_assinaturas=False):
     calc = _rf_calcular_turma(conn, ano, turma["id"], incluir_saidas=True)
     if so_rec:
         return _coc_relatorio_rec_html(calc["alunos"], turma, ano)
+    if so_assinaturas:
+        return _coc_folha_assinaturas_html(conn, ano, turma, calc["ata"])
     alunos, ata = calc["alunos"], calc["ata"]
     discs = COC_ATA_ORDEM
     cab1 = "".join(f'<th colspan="3">{COC_ATA_ABREV[d]}</th>' for d in discs)
@@ -18992,6 +19025,7 @@ def _coc_ata_html(conn, ano, turma, so_rec=False):
       <div class="obs"><b>Observações COC 3º Trimestre:</b><ol>{li3}</ol></div>
       <div class="obs"><b>Observações Conselho de Classe Final:</b><ol>{lif}</ol></div>
     </section>
+    {_coc_folha_assinaturas_html(conn, ano, turma, ata)}
     {_coc_relatorio_rec_html(alunos, turma, ano)}"""
 
 
@@ -19014,6 +19048,11 @@ _COC_CSS_ATA = _COC_CSS_OFICIAL + """
     table.ass { width:100%; border-collapse:collapse; font-size:11.5px; } table.ass th, table.ass td { border:1px solid #555; padding:5px 6px; height:18px; }
     table.ass .sep { border-left:3px solid #000; }
     .obs { font-size:11.5px; margin-top:8px; } .obs ol { margin:3px 0 0; padding-left:18px; }
+    .fa-txt { font-size:12.5px; margin:6px 0; }
+    table.fa { width:100%; border-collapse:collapse; font-size:12.5px; margin-top:14px; }
+    table.fa th { background:#e5e7eb; border:1px solid #555; padding:6px; }
+    table.fa td { border:1px solid #555; padding:6px 8px; height:42px; }
+    table.fa td.fun { font-weight:700; } table.fa td.c { text-align:center; } table.fa td.assl { min-width:260px; }
     @media screen {
       body { background:#f1f5f9; }
       .ata-pag { background:#fff; margin:12px auto; box-shadow:0 1px 6px rgba(0,0,0,.12); border-radius:6px; padding:16px 20px; overflow-x:auto; }
@@ -19028,7 +19067,7 @@ _COC_CSS_ATA = _COC_CSS_OFICIAL + """
 
 @app.get("/conselho/ata", response_class=HTMLResponse)
 def coc_ata(request: Request, ano: Optional[int] = None, turma_id: Optional[str] = None, imprimir: Optional[int] = None,
-            todas: Optional[int] = None, msg: str = "", so_rec: Optional[int] = None):
+            todas: Optional[int] = None, msg: str = "", so_rec: Optional[int] = None, so_ass: Optional[int] = None):
     prof = get_current_professor(request)
     if not _coc_eh_gestao(prof):
         return RedirectResponse("/boletim/resultado-final", status_code=303)
@@ -19042,7 +19081,7 @@ def coc_ata(request: Request, ano: Optional[int] = None, turma_id: Optional[str]
     turma = next((t for t in turmas if t["id"] == turma_id), None)
     if imprimir:
         alvo = turmas if todas else ([turma] if turma else [])
-        corpo = "".join(_coc_ata_html(conn, ano, t, so_rec=bool(so_rec)) for t in alvo)
+        corpo = "".join(_coc_ata_html(conn, ano, t, so_rec=bool(so_rec), so_assinaturas=bool(so_ass)) for t in alvo)
         conn.close()
         titulo = f"Atas do Conselho — {ano}" if todas else f"Ata do Conselho — Turma {turma['nome'] if turma else ''} — {ano}"
         return HTMLResponse(f"""<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><title>{html.escape(titulo)}</title>
@@ -19074,6 +19113,8 @@ def coc_ata(request: Request, ano: Optional[int] = None, turma_id: Optional[str]
       <a class="btn btn-primary" target="_blank" href="/conselho/ata?ano={ano}&turma_id={turma_id or ''}&imprimir=1">🖨️ Imprimir ata desta turma</a>
       <a class="btn" target="_blank" href="/conselho/ata?ano={ano}&imprimir=1&todas=1">🖨️ Imprimir atas de todas as turmas</a>
       <a class="btn" target="_blank" href="/conselho/ata?ano={ano}&turma_id={turma_id or ''}&imprimir=1&so_rec=1">📝 Só o relatório de Recuperação Final</a>
+      <a class="btn" target="_blank" href="/conselho/ata?ano={ano}&turma_id={turma_id or ''}&imprimir=1&so_ass=1">✍️ Só a folha de assinaturas (equipe e direção)</a>
+      <a class="btn" target="_blank" href="/conselho/ata?ano={ano}&imprimir=1&todas=1&so_ass=1">✍️ Folhas de assinaturas de todas as turmas</a>
       <a class="btn" target="_blank" href="/conselho/reclassificacao?ano={ano}&turma_id={turma_id or ''}">📄 Anexo III desta turma ({len(reclass)})</a>
       <a class="btn" target="_blank" href="/conselho/reclassificacao?ano={ano}">📄 Anexo III — escola toda</a>
     </form>
