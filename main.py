@@ -2839,6 +2839,9 @@ def init_db():
         UNIQUE(aluno_id, disciplina_id, ano),
         FOREIGN KEY (aluno_id) REFERENCES alunos(id) ON DELETE CASCADE
     )""")
+    # NC = não compareceu à Prova Final (21/12/2026): a nota fica "NC" e a média final repete a média anual.
+    if "nc" not in {r[1] for r in conn.execute("PRAGMA table_info(boletim_recuperacao_final)")}:
+        conn.execute("ALTER TABLE boletim_recuperacao_final ADD COLUMN nc INTEGER NOT NULL DEFAULT 0")
     conn.execute("""CREATE TABLE IF NOT EXISTS boletim_resultado_final (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         aluno_id INTEGER NOT NULL,
@@ -15436,7 +15439,8 @@ def _dash_resultado_ano_html(conn, ano, turma_id, ano_esc):
             ds = [d for d in a["discs"] if d["sit"] in ("rf_pendente", "aprovado_rf", "reprovado_rf")]
             itens = " · ".join(
                 f'<span style="white-space:nowrap;"><strong>{COC_ATA_ABREV.get(d["disc"], d["disc"])}</strong> {_rf_fmt(d["ma"])} → '
-                + (f'<span style="color:#b45309;font-weight:700;">precisa {_rf_fmt(d["precisa"])}</span>' if d["rf"] is None
+                + ('PF NC (média repete) ❌' if d.get("rf_nc")
+                   else f'<span style="color:#b45309;font-weight:700;">precisa {_rf_fmt(d["precisa"])}</span>' if d["rf"] is None
                    else f'PF {_rf_fmt(d["rf"])} ({"✅" if d["sit"] == "aprovado_rf" else "❌"})') + '</span>' for d in ds)
             lis += (f'<li style="margin-bottom:3px;"><strong>{html.escape(a["nome"])}</strong> '
                     f'<span style="font-size:11px;color:var(--text-muted);">nº {a["numero"] if a["numero"] is not None else "—"} · {len(ds)} disciplina(s)</span><br>'
@@ -17852,9 +17856,11 @@ def _rf_calcular_turma(conn, ano, turma_id, incluir_saidas=False):
     oferecidas = [d for d in COC_ATA_ORDEM
                   if any(v[0] is not None or v[1] for b in ativos for v in dados.get(b["id"], {"notas": {}})["notas"].get(d, {}).values())]
     rfs = {}
-    for r in conn.execute("""SELECT rf.aluno_id, d.nome AS disc, rf.nota FROM boletim_recuperacao_final rf
+    for r in conn.execute("""SELECT rf.aluno_id, d.nome AS disc, rf.nota, COALESCE(rf.nc, 0) AS nc FROM boletim_recuperacao_final rf
                              JOIN disciplinas d ON d.id = rf.disciplina_id WHERE rf.ano = ?""", (ano,)):
-        if r["nota"] is not None:
+        if r["nc"]:
+            rfs[(r["aluno_id"], _boletim_normalizar_disciplina(r["disc"]))] = "NC"  # não compareceu
+        elif r["nota"] is not None:
             rfs[(r["aluno_id"], _boletim_normalizar_disciplina(r["disc"]))] = r["nota"]
     aprov = {(r["aluno_id"], r["disciplina"]): r["etapa"] for r in conn.execute(
         "SELECT aluno_id, disciplina, etapa FROM coc_aprovacao_disc WHERE ano = ?", (ano,))}
@@ -17897,7 +17903,7 @@ def _rf_calcular_turma(conn, ano, turma_id, incluir_saidas=False):
             it = {"disc": disc, "tris": [tri.get(t, (None, None))[0] for t in (1, 2, 3)], "tri_usados": tri_disc,
                   "faltam": [t for t in tri_disc if t not in vals],
                   "externas": [t for t in (1, 2, 3) if (b["id"], disc, t) in externas],
-                  "soma": None, "ma": None, "ma10": None, "precisa": None, "rf": None, "mf": None, "sit": "incompleta",
+                  "soma": None, "ma": None, "ma10": None, "precisa": None, "rf": None, "rf_nc": False, "mf": None, "sit": "incompleta",
                   "etapa": aprov.get((b["id"], disc)), "nota_alterada": None, "ma_original": None, "novo_t3": None}
             if it["faltam"] or not tri_disc:
                 if not tri_disc:
@@ -17926,6 +17932,9 @@ def _rf_calcular_turma(conn, ano, turma_id, incluir_saidas=False):
                     obsf.append(f"Aluno nº {num} aprovado pelo Conselho de Classe Final tendo sua nota da Prova Final de "
                                 f"{COC_NOME_COMPLETO[disc]} alterada para {_d10(precisa10)} ficando com Média Final 5,0 "
                                 f"(cinco vírgula zero), conforme Ata do COC datada de {dataf}.")
+                elif rf == "NC" or (rf is None and decd.get("nao_fez_pf")):
+                    # Não compareceu à Prova Final: nota "NC" e a média final repete a média anual (21/12/2026)
+                    it.update(rf_nc=True, mf=ma10 / 10, sit="aprovado_rf" if ma10 >= 50 else "reprovado_rf")
                 elif rf is None:
                     it["sit"] = "rf_pendente"
                 else:
@@ -17978,7 +17987,12 @@ def _rf_calcular_turma(conn, ano, turma_id, incluir_saidas=False):
                             f"frequência anual registrada em 75%, mediante apresentação de atestado médico no período de {periodo}.",
             }
             obsf.append(f"Aluno nº {num}: " + textos[fsit])
-        if decd.get("nao_fez_pf"):
+        nc_discs = [d["disc"] for d in discs if d.get("rf_nc")]
+        if nc_discs:
+            obsf.append(f"Aluno nº {num} não compareceu para realizar a Prova Final de "
+                        + ", ".join(COC_NOME_COMPLETO[x] for x in nc_discs)
+                        + " (NC), permanecendo como Média Final a média anual.")
+        elif decd.get("nao_fez_pf"):
             obsf.append(f"Aluno nº {num} não compareceu para realizar a prova Final.")
         if fora and decd.get("curriculo_ee") in COC_TEXTO_EE:
             obsf.append(f"Aluno nº {num}: " + COC_TEXTO_EE[decd["curriculo_ee"]])
@@ -18047,8 +18061,8 @@ def _rf_calcular_turma(conn, ano, turma_id, incluir_saidas=False):
             curta.append("COC Final")
         if freq_baixa and fsit:
             curta.append({"reclassificado": "Reclass.", "dl1044": "DL 1.044", "lei6202": "Lei 6.202", "lei14952": "Lei 14.952"}[fsit])
-        if decd.get("nao_fez_pf"):
-            curta.append("Não fez PF")
+        if decd.get("nao_fez_pf") or any(d.get("rf_nc") for d in discs):
+            curta.append("Não fez PF (NC)")
         if dependencias:
             curta.append("Dep.: " + ", ".join(COC_ATA_ABREV[x] for x in dependencias))
         if fora:
@@ -18106,7 +18120,8 @@ def _rf_celula_html(d, link_rf=""):
         extra = f'<div class="rf-sub rf-coc">COC Final: PF → {_rf_fmt(d["nota_alterada"])} · final 5,0</div>'
     else:
         cor = "rf-ok" if d["sit"] == "aprovado_rf" else "rf-ruim"
-        extra = (f'<div class="rf-sub {cor}">PF {_rf_fmt_nota(d["rf"])} → final {_rf_fmt(d["mf"])}</div>' if d["rf"] is not None
+        extra = (f'<div class="rf-sub {cor}">PF NC (não compareceu) → final {_rf_fmt(d["mf"])}</div>' if d.get("rf_nc")
+                 else f'<div class="rf-sub {cor}">PF {_rf_fmt_nota(d["rf"])} → final {_rf_fmt(d["mf"])}</div>' if d["rf"] is not None
                  else '<div class="rf-sub rf-ruim">não fez a PF</div>')
     if link_rf:
         extra = f'<a href="{link_rf}" style="text-decoration:none;">{extra}</a>'
@@ -18183,7 +18198,7 @@ def boletim_resultado_final(request: Request, ano: Optional[int] = None, turma_i
         n = sum(1 for a in alunos for d in a["discs"] if d["disc"] == d_nome and d["sit"] in ("rf_pendente", "aprovado_rf", "reprovado_rf", "cocf")
                 and a["resultado"] not in ("fora", "saida"))
         if n:
-            lanc = sum(1 for a in alunos for d in a["discs"] if d["disc"] == d_nome and d["rf"] is not None and a["resultado"] not in ("fora", "saida"))
+            lanc = sum(1 for a in alunos for d in a["discs"] if d["disc"] == d_nome and (d["rf"] is not None or d.get("rf_nc")) and a["resultado"] not in ("fora", "saida"))
             url = f"/boletim/resultado-final/recuperacao?ano={ano}&turma_id={turma_id}&disciplina={urllib.parse.quote(d_nome)}"
             atalhos_rf += (f'<a class="btn" href="{url}" style="font-size:12px;">📝 {d_nome} <span style="color:var(--text-muted);">'
                            f'({lanc}/{n} lançadas)</span></a>')
@@ -18288,8 +18303,8 @@ def boletim_rf_form(request: Request, turma_id: int, disciplina: str, ano: Optio
     ano = ano or turma["ano_letivo"]
     pode = _rf_pode_lancar(conn, prof, turma_id, disc)
     calc = _rf_calcular_turma(conn, ano, turma_id)
-    rfs_brutas = {r["aluno_id"]: r["nota"] for r in conn.execute(
-        """SELECT rf.aluno_id, rf.nota FROM boletim_recuperacao_final rf JOIN disciplinas d ON d.id = rf.disciplina_id
+    rfs_brutas = {r["aluno_id"]: ("NC" if r["nc"] else r["nota"]) for r in conn.execute(
+        """SELECT rf.aluno_id, rf.nota, COALESCE(rf.nc, 0) AS nc FROM boletim_recuperacao_final rf JOIN disciplinas d ON d.id = rf.disciplina_id
            WHERE rf.ano = ? AND d.nome = ?""", (ano, disc))}
     conn.close()
     linhas = ""
@@ -18303,10 +18318,10 @@ def boletim_rf_form(request: Request, turma_id: int, disciplina: str, ano: Optio
         n += 1
         tris = "".join(f'<td class="c">{_rf_fmt_nota(v)}</td>' for v in d["tris"])
         bruta = rfs_brutas.get(a["id"])
-        valor = "" if bruta is None else _rf_fmt(bruta)
-        campo = (f'<input type="text" name="rf_{a["id"]}" value="{valor}" inputmode="decimal" maxlength="4" '
-                 f'pattern="(10([,.]0)?|[0-9]([,.][0-9])?)" title="Nota de 0 a 10 com uma casa decimal (ex.: 5,8)" placeholder="0 a 10" '
-                 f'data-ma10="{d["ma10"]}" oninput="rfPrev(this)" style="width:90px;margin:0;"{"" if pode else " disabled"}>')
+        valor = "" if bruta is None else ("NC" if bruta == "NC" else _rf_fmt(bruta))
+        campo = (f'<input type="text" name="rf_{a["id"]}" value="{valor}" maxlength="4" '
+                 f'pattern="(10([,.]0)?|[0-9]([,.][0-9])?|[Nn][Cc])" title="Nota de 0 a 10 com uma casa decimal (ex.: 5,8) — ou NC se não compareceu" placeholder="0 a 10 ou NC" '
+                 f'data-ma10="{d["ma10"]}" oninput="rfPrev(this)" style="width:110px;margin:0;"{"" if pode else " disabled"}>')
         extra = ' <div style="font-size:11px;color:#6d28d9;">aprovado pelo COC Final</div>' if d["sit"] == "cocf" else ""
         linhas += (f'<tr><td class="c" style="color:var(--text-muted);">{a["numero"] if a["numero"] is not None else ""}</td>'
                    f'<td><strong>{html.escape(a["nome"])}</strong>{extra}</td>{tris}'
@@ -18325,7 +18340,8 @@ def boletim_rf_form(request: Request, turma_id: int, disciplina: str, ano: Optio
     </style>
     <div class="page-header"><h1>📝 Prova Final — {html.escape(disc)} · Turma {html.escape(str(turma["nome"]))} ({ano})</h1>
       <p class="subtitle">Prova valendo 10,0. Aprovado na disciplina se (média anual + Prova Final) ÷ 2 chegar a 5,0, sem arredondar —
-      a coluna “Precisa tirar” mostra a nota mínima (10 − média anual). Notas com 1 casa decimal. Deixe em branco quem ainda não fez.</p></div>
+      a coluna “Precisa tirar” mostra a nota mínima (10 − média anual). Notas com 1 casa decimal. Deixe em branco quem ainda não fez.
+      <strong>Quem não compareceu à prova: digite NC</strong> — a média final repete a média anual e consta “NC” nas atas.</p></div>
     {aviso}
     <form method="post" action="/boletim/resultado-final/recuperacao">
       <input type="hidden" name="turma_id" value="{turma_id}"><input type="hidden" name="ano" value="{ano}">
@@ -18344,6 +18360,9 @@ def boletim_rf_form(request: Request, turma_id: int, disciplina: str, ano: Optio
     function rfPrev(inp) {{
         var cel = inp.closest('tr').querySelector('.rf-prev');
         var v = inp.value.replace(',', '.');
+        if (v.trim().toUpperCase() === 'NC') {{
+            var maT = (parseInt(inp.dataset.ma10, 10) / 10).toFixed(1).replace('.', ',');
+            cel.innerHTML = '<span style="color:var(--red);font-weight:700;">NC — não compareceu (média final ' + maT + ', repete a média anual)</span>'; return; }}
         if (v === '' || isNaN(parseFloat(v))) {{ cel.innerHTML = '<span style="color:var(--text-muted);font-size:12px;">aguardando a nota</span>'; return; }}
         var rf10 = Math.floor(parseFloat(v) * 10 + 1e-6), ma10 = parseInt(inp.dataset.ma10, 10);
         var mf10 = Math.floor((ma10 + rf10) / 2), ok = mf10 >= 50;
@@ -18381,6 +18400,12 @@ async def boletim_rf_salvar(request: Request):
         if txt == "":
             conn.execute("DELETE FROM boletim_recuperacao_final WHERE aluno_id = ? AND disciplina_id = ? AND ano = ?", (aid, did, ano))
             continue
+        if txt.upper().replace("/", "") == "NC":  # não compareceu à Prova Final (21/12/2026)
+            conn.execute("""INSERT INTO boletim_recuperacao_final (aluno_id, disciplina_id, ano, nota, nc, lancado_por, lancado_em)
+                            VALUES (?,?,?,NULL,1,?,CURRENT_TIMESTAMP)
+                            ON CONFLICT(aluno_id, disciplina_id, ano) DO UPDATE SET nota = NULL, nc = 1,
+                                lancado_por = excluded.lancado_por, lancado_em = CURRENT_TIMESTAMP""", (aid, did, ano, prof["id"]))
+            continue
         try:
             nota = float(txt)
         except ValueError:
@@ -18388,7 +18413,7 @@ async def boletim_rf_salvar(request: Request):
         nota = min(max(_rf_decimos(nota) / 10, 0.0), 10.0)
         conn.execute("""INSERT INTO boletim_recuperacao_final (aluno_id, disciplina_id, ano, nota, lancado_por, lancado_em)
                         VALUES (?,?,?,?,?,CURRENT_TIMESTAMP)
-                        ON CONFLICT(aluno_id, disciplina_id, ano) DO UPDATE SET nota = excluded.nota,
+                        ON CONFLICT(aluno_id, disciplina_id, ano) DO UPDATE SET nota = excluded.nota, nc = 0,
                             lancado_por = excluded.lancado_por, lancado_em = CURRENT_TIMESTAMP""",
                      (aid, did, ano, nota, prof["id"]))
     conn.commit()
@@ -18436,7 +18461,8 @@ def coc_aluno(request: Request, aluno_id: int, ano: Optional[int] = None, msg: s
                    "cocf": '<span class="rf-coc">aprovado pelo COC Final</span>',
                    "rf_pendente": f'<span class="rf-pend">Prova Final (precisa {_rf_fmt(d["precisa"])})</span>',
                    "aprovado_rf": f'<span style="color:#15803d;font-weight:600;">aprovado na PF ({_rf_fmt(d["rf"])} → {_rf_fmt(d["mf"])})</span>',
-                   "reprovado_rf": (f'<span class="rf-ruim">abaixo de 5,0 após a PF ({_rf_fmt(d["rf"])} → {_rf_fmt(d["mf"])})</span>'
+                   "reprovado_rf": (f'<span class="rf-ruim">não compareceu à PF (NC) — média final {_rf_fmt(d["mf"])}</span>' if d.get("rf_nc")
+                                    else f'<span class="rf-ruim">abaixo de 5,0 após a PF ({_rf_fmt(d["rf"])} → {_rf_fmt(d["mf"])})</span>'
                                     if d["rf"] is not None else '<span class="rf-ruim">não fez a PF</span>')}[d["sit"]]
         opc = ""
         if d["ma_original"] is not None and d["ma_original"] < 5.0 and not d["faltam"]:
@@ -18450,7 +18476,7 @@ def coc_aluno(request: Request, aluno_id: int, ano: Optional[int] = None, msg: s
             </select>"""
         linhas += (f'<tr><td><strong>{COC_NOME_COMPLETO[d["disc"]]}</strong></td>{tris}'
                    f'<td class="c"><strong>{_rf_fmt(d["ma_original"]) if d["ma_original"] is not None else "—"}</strong></td>'
-                   f'<td class="c">{_rf_fmt(d["rf"]) if d["rf"] is not None else "—"}</td>'
+                   f'<td class="c">{"NC" if d.get("rf_nc") else (_rf_fmt(d["rf"]) if d["rf"] is not None else "—")}</td>'
                    f'<td class="c">{_rf_fmt(d["mf"]) if d["mf"] is not None else "—"}</td><td>{sit}</td><td>{opc}</td></tr>')
     fs_opts = "".join(f'<option value="{k}"{" selected" if (dec.get("freq_situacao") or "") == k else ""}>{html.escape(v)}</option>'
                       for k, v in COC_FREQ_SITUACOES.items())
@@ -18502,7 +18528,7 @@ def coc_aluno(request: Request, aluno_id: int, ano: Optional[int] = None, msg: s
           <div style="font-weight:700;margin-bottom:6px;">🎓 Resultado</div>
           <label style="margin:0 0 6px;">Resultado final<select name="resultado">{res_opts}</select></label>
           <label style="margin:0 0 6px;display:flex;gap:6px;align-items:center;"><input type="checkbox" name="nao_fez_pf"{" checked" if dec.get("nao_fez_pf") else ""}>
-            Não compareceu à Prova Final</label>
+            Não compareceu à Prova Final <span style="font-weight:400;font-size:12px;color:var(--text-muted);">(as provas finais sem nota viram NC e a média final repete a média anual)</span></label>
           <label style="margin:0 0 6px;">Educação Especial — currículo<select name="curriculo_ee">{ee_opts}</select></label>
           <label style="margin:0;">Observação para a ata (opcional)<textarea name="observacao" rows="2" maxlength="500">{html.escape(dec.get("observacao") or "")}</textarea></label>
         </div>
@@ -18563,22 +18589,9 @@ async def coc_aluno_salvar(request: Request, aluno_id: int):
 
 
 # ---------------- FREQUÊNCIA / REPROVADOS POR FALTA ----------------
-@app.get("/conselho/frequencia", response_class=HTMLResponse)
-def coc_frequencia(request: Request, ano: Optional[int] = None, turma_id: Optional[str] = None, mostrar: str = "abaixo",
-                   msg: str = ""):
-    prof = get_current_professor(request)
-    if not prof:
-        return RedirectResponse("/login", status_code=303)
-    sou_gestao = _coc_eh_gestao(prof)
-    turma_id = int(turma_id) if turma_id and str(turma_id).strip().isdigit() else None
-    conn = get_db()
-    if ano is None:
-        ano = _coc_ano_padrao(conn)
+def _coc_freq_lista(conn, ano, turma_id, mostrar, limite_liq, aulas):
+    """Alunos da tela de frequência, já filtrados. 'nao_just' = faltas sem as justificadas por atestado (21/12/2026)."""
     turmas = conn.execute("SELECT id, nome FROM turmas WHERE ano_letivo = ? ORDER BY nome", (ano,)).fetchall()
-    dias = _coc_dias(conn, ano)
-    per = _coc_periodos(conn, ano)
-    aulas = _coc_aulas(dias)
-    limite = _coc_limite_faltas(aulas["total"])
     lista = []
     for t in turmas:
         if turma_id and t["id"] != turma_id:
@@ -18587,14 +18600,40 @@ def coc_frequencia(request: Request, ano: Optional[int] = None, turma_id: Option
             if a["resultado"] == "saida" or a["freq"] is None:
                 continue
             a["turma_nome"] = str(t["nome"])
+            a["nao_just"] = max(0, (a["faltas"] or 0) - (a["abono"] or 0))
             lista.append(a)
-    conn.close()
     limite80 = (aulas["total"] * 20) // 100
     if mostrar == "atencao":
         lista = [a for a in lista if a["faltas"] > limite80]
+    elif mostrar == "liquidas":
+        lista = [a for a in lista if a["nao_just"] > limite_liq]
     elif mostrar != "todos":
         lista = [a for a in lista if a["freq_bruta_baixa"]]
-    lista.sort(key=lambda a: (-a["faltas"], a["nome"]))
+    if mostrar == "liquidas":
+        lista.sort(key=lambda a: (-a["nao_just"], a["turma_nome"], a["nome"]))
+    else:
+        lista.sort(key=lambda a: (-a["faltas"], a["nome"]))
+    return turmas, lista, limite80
+
+
+@app.get("/conselho/frequencia", response_class=HTMLResponse)
+def coc_frequencia(request: Request, ano: Optional[int] = None, turma_id: Optional[str] = None, mostrar: str = "abaixo",
+                   msg: str = "", limite_liq: Optional[str] = None):
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    sou_gestao = _coc_eh_gestao(prof)
+    turma_id = int(turma_id) if turma_id and str(turma_id).strip().isdigit() else None
+    limite_liq = int(limite_liq) if limite_liq and str(limite_liq).strip().isdigit() else 50
+    conn = get_db()
+    if ano is None:
+        ano = _coc_ano_padrao(conn)
+    dias = _coc_dias(conn, ano)
+    per = _coc_periodos(conn, ano)
+    aulas = _coc_aulas(dias)
+    limite = _coc_limite_faltas(aulas["total"])
+    turmas, lista, limite80 = _coc_freq_lista(conn, ano, turma_id, mostrar, limite_liq, aulas)
+    conn.close()
     ordem_disc = ["Português", "Matemática", "Ciências", "História", "Geografia", "Inglês", "Arte", "Ed. Física"]
     linhas = ""
     for a in lista:
@@ -18616,14 +18655,17 @@ def coc_frequencia(request: Request, ano: Optional[int] = None, turma_id: Option
                    f'<td><strong>{html.escape(a["nome"])}</strong></td>{tri}<td class="c"><strong>{a["faltas"]}</strong></td>'
                    f'<td class="c" style="font-weight:700;{"color:var(--red);" if a["freq_baixa"] else ""}">{_rf_fmt(a["freq"], 1)}%</td>'
                    f'<td class="c">{max(0, a["faltas"] - a["limite"]) or "—"}</td>'
-                   f'<td class="c" style="color:#0f766e;">{a["abono"] or "—"}</td><td style="font-size:11.5px;">{pior}</td>'
+                   f'<td class="c" style="color:#0f766e;">{a["abono"] or "—"}</td>'
+                   f'<td class="c" style="font-weight:700;{"color:var(--red);" if a["nao_just"] > limite_liq else ""}">{a["nao_just"]}</td><td style="font-size:11.5px;">{pior}</td>'
                    f'<td>{situacao}</td><td class="no-print">{acao}</td></tr>')
     if not linhas:
-        linhas = '<tr><td colspan="12" style="padding:14px;color:var(--text-muted);">Nenhum aluno nesta seleção.</td></tr>'
+        linhas = '<tr><td colspan="14" style="padding:14px;color:var(--text-muted);">Nenhum aluno nesta seleção.</td></tr>'
     turma_opts = '<option value="">Todas as turmas</option>' + "".join(
         f'<option value="{t["id"]}"{" selected" if t["id"] == turma_id else ""}>Turma {html.escape(str(t["nome"]))}</option>' for t in turmas)
     mostrar_opts = "".join(f'<option value="{k}"{" selected" if mostrar == k else ""}>{v}</option>' for k, v in (
-        ("abaixo", "Só quem está abaixo de 75% (reprovados por falta)"), ("atencao", "Abaixo de 80% (inclui atenção)"), ("todos", "Todos os alunos")))
+        ("abaixo", "Só quem está abaixo de 75% (reprovados por falta)"), ("atencao", "Abaixo de 80% (inclui atenção)"),
+        ("liquidas", "Mais de N faltas NÃO justificadas (sem as abonadas por atestado)"), ("todos", "Todos os alunos")))
+    q_planilha = urllib.parse.urlencode({"ano": ano, "turma_id": turma_id or "", "mostrar": mostrar, "limite_liq": limite_liq})
     tabela_aulas = "".join(f'<tr><td>{COC_NOME_COMPLETO[d]}</td><td class="c">{COC_AULAS_SEMANA[d]}</td><td class="c">{int(aulas["por_disc"][d])}</td></tr>'
                            for d in ordem_disc)
     form_dias = ""
@@ -18647,6 +18689,7 @@ def coc_frequencia(request: Request, ano: Optional[int] = None, turma_id: Option
       .rf-muted {{ color:var(--text-muted); }}
       @media print {{ .sidebar, .no-print {{ display:none !important; }} }}
     </style>
+    {f'<div style="font-size:17px;font-weight:700;margin-bottom:6px;">📋 Estudantes com mais de {limite_liq} faltas não justificadas — {ano} ({len(lista)} estudante(s))</div>' if mostrar == "liquidas" else ""}
     <div class="page-header"><h1>🗓️ Frequência — reprovados por falta ({ano})</h1>
       <p class="subtitle">Frequência anual = (aulas do ano − faltas) ÷ aulas do ano. Mínimo 75%: com {aulas["total"]} aulas no ano,
       reprova por falta quem tem <strong>mais de {limite} faltas</strong> (mais de 25% de faltas). 🩺 <strong>Atestados médicos</strong> registrados
@@ -18658,11 +18701,14 @@ def coc_frequencia(request: Request, ano: Optional[int] = None, turma_id: Option
       <input type="hidden" name="ano" value="{ano}">
       <label style="margin:0;flex:1 1 170px;">Turma<select name="turma_id" onchange="this.form.submit()">{turma_opts}</select></label>
       <label style="margin:0;flex:2 1 280px;">Mostrar<select name="mostrar" onchange="this.form.submit()">{mostrar_opts}</select></label>
+      {f'<label style="margin:0;width:150px;">Mais de quantas faltas?<input type="number" name="limite_liq" min="0" max="999" value="{limite_liq}" onchange="this.form.submit()"></label>' if mostrar == "liquidas" else f'<input type="hidden" name="limite_liq" value="{limite_liq}">'}
       <button type="button" class="btn" onclick="window.print()">🖨️ Imprimir</button>
+      <a class="btn" href="/conselho/frequencia/planilha?{q_planilha}">⬇️ Baixar planilha (.xlsx)</a>
+      {'' if mostrar == "liquidas" else f'<a class="btn" href="/conselho/frequencia?ano={ano}&mostrar=liquidas&limite_liq=50">📋 Mais de 50 faltas não justificadas</a>'}
     </form>
     <div class="card" style="padding:0;overflow-x:auto;margin-bottom:14px;">
       <table class="fr-tab"><thead><tr><th>Turma</th><th class="c">Nº</th><th>Estudante</th><th class="c">Faltas 1º</th><th class="c">2º</th><th class="c">3º</th>
-        <th class="c">Total</th><th class="c">Frequência</th><th class="c">Faltas acima do limite</th><th class="c">🩺 Abonadas (atestado)</th><th>Componentes com mais faltas</th><th>Situação</th><th class="no-print"></th></tr></thead>
+        <th class="c">Total</th><th class="c">Frequência</th><th class="c">Faltas acima do limite</th><th class="c">🩺 Justificadas (atestado)</th><th class="c">Não justificadas</th><th>Componentes com mais faltas</th><th>Situação</th><th class="no-print"></th></tr></thead>
       <tbody>{linhas}</tbody></table>
     </div>
     <div class="card no-print" style="padding:12px 14px;">
@@ -18675,6 +18721,63 @@ def coc_frequencia(request: Request, ano: Optional[int] = None, turma_id: Option
       <div style="font-size:11.5px;color:var(--text-muted);margin-top:6px;">Aluno recebido por transferência no meio do ano: a conta usa o ano inteiro — confira o caso no Conselho.</div>
     </div>"""
     return HTMLResponse(render_page("Frequência — Conselho", content, active="conselho-frequencia"))
+
+
+@app.get("/conselho/frequencia/planilha")
+def coc_frequencia_planilha(request: Request, ano: Optional[int] = None, turma_id: Optional[str] = None, mostrar: str = "abaixo",
+                            limite_liq: Optional[str] = None):
+    """Planilha (.xlsx) com os alunos da seleção da tela de frequência (21/12/2026)."""
+    prof = get_current_professor(request)
+    if not prof:
+        return RedirectResponse("/login", status_code=303)
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+    turma_id = int(turma_id) if turma_id and str(turma_id).strip().isdigit() else None
+    limite_liq = int(limite_liq) if limite_liq and str(limite_liq).strip().isdigit() else 50
+    conn = get_db()
+    if ano is None:
+        ano = _coc_ano_padrao(conn)
+    aulas = _coc_aulas(_coc_dias(conn, ano))
+    _turmas, lista, _l80 = _coc_freq_lista(conn, ano, turma_id, mostrar, limite_liq, aulas)
+    conn.close()
+    titulos = {"abaixo": "Abaixo de 75% de frequência", "atencao": "Abaixo de 80% de frequência",
+               "liquidas": f"Mais de {limite_liq} faltas não justificadas", "todos": "Todos os alunos"}
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Frequência"
+    ws.append([f"E.M. Walmir de Freitas Monteiro — Frequência {ano} — {titulos.get(mostrar, '')}"])
+    ws["A1"].font = Font(bold=True, size=13)
+    ws.append([f"Faltas justificadas = abonadas por atestado médico registrado no sistema. Gerado em {datetime.now().strftime('%d/%m/%Y %H:%M')}."])
+    ws.append([])
+    cab = ["Turma", "Nº", "Estudante", "Faltas 1º tri", "Faltas 2º tri", "Faltas 3º tri", "Total de faltas", "Justificadas (atestado)",
+           "Não justificadas", "Frequência (%)", "Situação"]
+    ws.append(cab)
+    for c in ws[4]:
+        c.font = Font(bold=True, color="FFFFFF")
+        c.fill = PatternFill("solid", fgColor="1F4E78")
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+    for a in lista:
+        if a["freq_baixa"]:
+            sit = COC_FREQ_SITUACOES.get(a["freq_situacao"], "").split(" (")[0] if a["freq_situacao"] else "Reprovado por falta"
+        elif a["usou_abono"]:
+            sit = "OK com abono de atestado"
+        else:
+            sit = "Frequência OK"
+        ws.append([a["turma_nome"], a["numero"], a["nome"], a["faltas_tri"].get(1, 0), a["faltas_tri"].get(2, 0), a["faltas_tri"].get(3, 0),
+                   a["faltas"], a["abono"] or 0, a["nao_just"], (int(a["freq"] * 10) / 10) if a["freq"] is not None else None, sit])
+    for col, w in zip("ABCDEFGHIJK", (8, 5, 40, 11, 11, 11, 12, 14, 14, 13, 26)):
+        ws.column_dimensions[col].width = w
+    ws.freeze_panes = "A5"
+    ws.auto_filter.ref = f"A4:K{max(4, 4 + len(lista))}"
+    ws.append([])
+    ws.append([f"Total: {len(lista)} estudante(s)"])
+    ws.cell(ws.max_row, 1).font = Font(bold=True)
+    buf = BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    nome = f"frequencia_{ano}_{'mais_de_' + str(limite_liq) + '_faltas_nao_justificadas' if mostrar == 'liquidas' else mostrar}.xlsx"
+    return StreamingResponse(buf, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                             headers={"Content-Disposition": f'attachment; filename="{nome}"'})
 
 
 @app.post("/conselho/frequencia/dias")
@@ -18778,6 +18881,8 @@ def _coc_relatorio_rec_html(alunos, turma, ano):
             extra = ""
             if d["sit"] == "cocf":
                 extra = '<div class="sub">aprovado pelo COC Final</div>'
+            elif d.get("rf_nc"):
+                extra = f'<div class="sub">PF NC → MF {_rf_fmt(d["mf"])}</div>'
             elif d["rf"] is not None:
                 extra = f'<div class="sub">PF {_rf_fmt(d["rf"])} → MF {_rf_fmt(d["mf"])}</div>'
             tds += f'<td class="c"><b>{_rf_fmt(d["ma"])}</b> → <b class="prec">{_rf_fmt(d["precisa"])}</b>{extra}</td>'
@@ -18827,7 +18932,7 @@ def _coc_ata_html(conn, ano, turma, so_rec=False):
                 tds += '<td></td><td></td><td></td>'
                 continue
             ma = _rf_fmt(d["ma"])
-            rec = _rf_fmt(d["rf"]) if d["rf"] is not None else ""
+            rec = "NC" if d.get("rf_nc") else (_rf_fmt(d["rf"]) if d["rf"] is not None else "")
             mf = _rf_fmt(d["mf"]) if d["mf"] is not None else ""
             tds += f'<td class="c">{ma}</td><td class="c">{rec}</td><td class="c">{mf}</td>'
         rf_ = "".join(f'<td class="c">{"X" if a["final"] == s else ""}</td>' for s in ("Rep", "AP", "DP"))
