@@ -29,6 +29,7 @@ import unicodedata
 import horarios  # Módulo de Horários Escolares (arquivo separado, 01/11/2026)
 import prestacao_contas  # Módulo Prestação de Contas PDDE (arquivo separado, 11/12/2026)
 import bolao  # Bolão da Mega da Virada da escola (arquivo separado, 18/12/2026)
+import avaliacao_institucional  # Avaliação Institucional 2027 da equipe, anônima (arquivo separado, 22/12/2026)
 
 app = FastAPI()
 
@@ -9200,6 +9201,7 @@ def render_page(title: str, content: str, active: str = "", head_extra: str = ""
                 {('<div class="sidebar-section">Ocorrências Disciplinares</div>' + nav_item("/orientacao/ocorrencias/novo", "ocorrencias-novo", "📋", "Nova ocorrência") + nav_item("/orientacao/ocorrencias", "ocorrencias", "📊", "Ocorrências registradas")) if _pode_ver_ocorrencias(professor) else ""}
                 {('<div class="sidebar-section">Matrícula</div>' + nav_item("/gestao-pre-matricula", "pre-matricula", "🎒", "Pré-matrícula") + nav_item("/gestao-pre-matricula/nova", "pre-matricula-balcao", "📝", "Nova matrícula")) if _pode_prematricula(professor) else ""}
                 {prestacao_contas.itens_menu(professor, nav_item)}
+                {avaliacao_institucional.itens_menu(professor, nav_item)}
                 {bolao.itens_menu(professor, nav_item)}
                 {('<div class="sidebar-section">Patrimônio</div>' + nav_item("/patrimonio", "patrimonio", "🏷️", "Patrimônio da escola")) if _pode_patrimonio(professor) else ""}
                 {nav_item("/admin/usuarios", "admin-usuarios", "👥", "Usuários") if (professor and professor.get("is_admin")) else ""}
@@ -22704,12 +22706,12 @@ def pagina_resposta_aluno(codigo: str, aplicacao_id: int):
 
     entrega = conn.execute("SELECT * FROM entregas WHERE aplicacao_id = ? AND aluno_id = ?", (aplicacao_id, aluno["id"])).fetchone()
     if entrega:
-        conn.close()
         if mostrar_resultado:
-            score, total = _calcular_nota(conn, aplicacao_id, aluno["id"])
+            score, total = _calcular_nota(conn, aplicacao_id, aluno["id"])  # antes de fechar o banco (corrigido 22/12/2026)
             corpo_resultado = f'<p style="font-size:32px; font-weight:600; margin: 24px 0;">Nota: {score}/{total}</p>'
         else:
             corpo_resultado = '<p style="margin: 24px 0;">Sua entrega foi registrada com sucesso.</p>'
+        conn.close()
         return HTMLResponse(_pagina_simples(
             "Prova entregue",
             f"""
@@ -38071,6 +38073,14 @@ horarios.registrar(app, get_db=get_db, render_page=render_page, get_current_prof
 # O código do módulo fica no arquivo prestacao_contas.py (separado, a pedido de Felipe).
 # Esta linha liga as rotas /prestacao-contas/... ao sistema, usando o mesmo banco, login e layout.
 prestacao_contas.registrar(app, get_db=get_db, render_page=render_page, get_current_professor=get_current_professor)
+
+# ==========================================
+#  AVALIAÇÃO INSTITUCIONAL 2027 (arquivo separado: avaliacao_institucional.py — 22/12/2026)
+# ==========================================
+# Questionário anônimo da equipe em /responder/avaliacao-institucional/{codigo} (sem login: "/responder/"
+# já está em PUBLIC_PREFIXES) e painel da gestão em /avaliacao-institucional. O registrar() põe as rotas
+# do módulo no começo da lista, para não serem confundidas com /responder/{codigo}/{aplicacao_id} das provas.
+avaliacao_institucional.registrar(app, get_db=get_db, render_page=render_page, get_current_professor=get_current_professor)
 
 # ==========================================
 #  BOLÃO DA MEGA DA VIRADA (bolao.py) — 18/12/2026
