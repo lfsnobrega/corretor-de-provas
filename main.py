@@ -9905,6 +9905,7 @@ def home(request: Request):
             ("Gestão", "#7c3aed", [
                 ("🏛️", "Painel gestão", "/painel-gestao", is_admin or is_gestor),
                 ("📢", "Avisos", "/avisos", is_admin or is_gestor),
+                ("🧭", "Avaliação Institucional", "/avaliacao-institucional", is_admin or is_gestor),  # 22/12/2026
                 ("👤", "Usuários", "/admin/usuarios", is_admin),
             ]),
         ] if g]
