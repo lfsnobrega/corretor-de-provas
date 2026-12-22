@@ -436,8 +436,30 @@ def _resultados(conn) -> dict:
 
     abertas = [[a["texto"] for a in conn.execute("SELECT texto FROM ai_aberta WHERE ano = ? AND pergunta = ? ORDER BY id", (ANO, i)).fetchall()]
                for i in range(len(ABERTAS))]
+
+    # ---- Dados extras para a análise visual (22/12/2026). Só leitura: nada é gravado nem apagado. ----
+    # Distribuição das notas de cada frase (quantas pessoas deram 1, 2, 3, 4 e 5), só com MINIMO ou mais respostas.
+    todos_nums = [f[0] for _, _, f in todas]
+    dist = {}
+    for n in todos_nums:
+        c = [0, 0, 0, 0, 0]
+        for r in resp:
+            v = r["notas"].get(str(n))
+            if v in (1, 2, 3, 4, 5):
+                c[v - 1] += 1
+        dist[n] = c if sum(c) >= MINIMO else None
+    # Média de cada dimensão, no geral e por função (cada grupo só aparece com MINIMO ou mais pessoas).
+    dims = []
+    for dim, _ in DIMENSOES:
+        nums = [n for i in indicadores if i["dim"] == dim for n in i["nums"]]
+        dims.append({"dim": dim, "media": _media(resp, nums),
+                     **{k: _media(por[k], nums) for k in FUNCOES}})
+    notas_todas = [v for r in resp for v in r["notas"].values()]
+    concorda = round(100 * sum(v >= 4 for v in notas_todas) / len(notas_todas)) if notas_todas and total >= MINIMO else None
     return {"total": total, "indicadores": indicadores, "linhas": linhas,
-            "acoes": conta("acoes", ACOES), "plano": conta("plano", PLANO_2025), "abertas": abertas}
+            "acoes": conta("acoes", ACOES), "plano": conta("plano", PLANO_2025), "abertas": abertas,
+            "dist": dist, "dims": dims, "geral": _media(resp, todos_nums), "concorda": concorda,
+            "por_funcao": {k: len(v) for k, v in por.items()}}
 
 
 # ==========================================
@@ -445,14 +467,63 @@ def _resultados(conn) -> dict:
 # ==========================================
 
 CSS_PAINEL = """<style>
-.ai-c{background:var(--card-bg,#fff);border:1px solid #dbe1ea;border-radius:12px;padding:18px;margin:0 0 16px;overflow-x:auto}
-.ai-c h2{font-size:18px;margin:0 0 10px} .ai-t{width:100%;border-collapse:collapse;font-size:14.5px}
+.ai-c{background:var(--card-bg,#fff);border:1px solid var(--border,#dbe1ea);border-radius:12px;padding:18px;margin:0 0 16px;overflow-x:auto}
+.ai-c h2{font-size:18px;margin:0 0 4px} .ai-c .ai-sub{color:var(--text-muted,#526077);font-size:13.5px;margin:0 0 14px}
+.ai-t{width:100%;border-collapse:collapse;font-size:14.5px}
 .ai-t th,.ai-t td{padding:8px 10px;border-bottom:1px solid #e5e9f0;text-align:left;vertical-align:top} .ai-t .num{text-align:right;white-space:nowrap}
-.ai-s{display:inline-block;padding:2px 9px;border-radius:99px;font-size:13px;font-weight:600;white-space:nowrap;background:#e8ecf2;color:#475569}
+.ai-s{display:inline-block;padding:2px 9px;border-radius:99px;font-size:12.5px;font-weight:600;white-space:nowrap;background:#e8ecf2;color:#475569}
 .ai-s.f{background:#dcfce7;color:#14532d} .ai-s.a{background:#fef3c7;color:#713f12} .ai-s.p{background:#fee2e2;color:#7f1d1d}
 .ai-b{display:inline-block;background:#2549c9;color:#fff!important;border:0;border-radius:8px;padding:10px 16px;font:inherit;font-weight:600;cursor:pointer;text-decoration:none}
-.ai-b.v{background:#b42318} .ai-l{width:100%;padding:10px;border:1px solid #b6c0d0;border-radius:8px;font:inherit;margin:0 0 10px;box-sizing:border-box}
-.ai-q{white-space:pre-wrap;border-left:3px solid #b6c0d0;padding:4px 0 4px 12px;margin:0 0 10px;overflow-wrap:anywhere}
+.ai-b.v{background:#b42318} .ai-b.s{background:#fff;color:#2549c9!important;border:1.5px solid #2549c9}
+.ai-l{width:100%;padding:10px;border:1px solid #b6c0d0;border-radius:8px;font:inherit;margin:0 0 10px;box-sizing:border-box}
+.ai-q{white-space:pre-wrap;border-left:3px solid #9db8f2;background:var(--bg-subtle,#f6f8fc);border-radius:0 8px 8px 0;padding:8px 12px;margin:0 0 8px;overflow-wrap:anywhere;font-size:14.5px}
+/* análise visual (22/12/2026) */
+.ai-nav{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 16px} .ai-nav a{font-size:13px;padding:5px 11px;border-radius:99px;background:#eef2fb;color:#1e3a8a;text-decoration:none;font-weight:600}
+.ai-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin:0 0 16px}
+.ai-k{background:var(--card-bg,#fff);border:1px solid var(--border,#dbe1ea);border-radius:12px;padding:14px 16px}
+.ai-k small{display:block;color:var(--text-muted,#526077);font-size:13px;font-weight:600} .ai-k b{display:block;font-size:32px;line-height:1.15;margin:4px 0 6px}
+.ai-k span{font-size:13px;color:var(--text-muted,#526077)}
+.ai-pilha{display:flex;gap:2px;height:12px;border-radius:6px;overflow:hidden;margin:4px 0 6px} .ai-pilha i{display:block;height:100%}
+.ai-lin{display:grid;grid-template-columns:minmax(150px,1.2fr) minmax(140px,2fr) 40px 100px;gap:6px 12px;align-items:center;padding:7px 0;border-bottom:1px solid #eef1f6}
+.ai-lin:last-child{border-bottom:0} .ai-lin .num{text-align:right;font-weight:700;font-variant-numeric:tabular-nums}
+.ai-lin .ai-gr{grid-column:2/-1;font-size:12.5px;color:var(--text-muted,#526077);margin-top:-2px}
+.ai-rg{position:relative;height:16px;border-radius:8px;background:#eef1f6}
+.ai-rg::after{content:"";position:absolute;inset:-3px 0;pointer-events:none;background:linear-gradient(to right,transparent calc(50% - 1px),rgba(15,23,42,.35) calc(50% - 1px),rgba(15,23,42,.35) 50%,transparent 50%,transparent calc(75% - 1px),rgba(15,23,42,.35) calc(75% - 1px),rgba(15,23,42,.35) 75%,transparent 75%)}
+.ai-rg i{display:block;height:100%;border-radius:8px;min-width:6px} .ai-rg.fina{height:9px} .ai-rg.vz{background:repeating-linear-gradient(45deg,#eef1f6 0 6px,#f8fafc 6px 12px)}
+.ai-eixo{display:grid;grid-template-columns:minmax(150px,1.2fr) minmax(140px,2fr) 40px 100px;gap:0 12px;font-size:11.5px;color:var(--text-muted,#526077)}
+.ai-eixo div{position:relative;height:30px} .ai-eixo em{position:absolute;top:2px;transform:translateX(-50%);font-style:normal;white-space:nowrap;text-align:center;line-height:1.25}
+.ai-dim{font-size:13px;font-weight:700;color:#1e3a8a;text-transform:uppercase;letter-spacing:.03em;margin:14px 0 2px} .ai-dim:first-of-type{margin-top:0}
+.ai-2col{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:16px}
+.ai-fr{display:grid;grid-template-columns:minmax(180px,1fr) minmax(170px,1.15fr) 62px;gap:4px 12px;align-items:center;padding:8px 0;border-bottom:1px solid #eef1f6;font-size:14px}
+.ai-fr:last-child{border-bottom:0} .ai-fr .num{text-align:right;font-weight:700;font-variant-numeric:tabular-nums} .ai-fr .num small{display:block;font-weight:500;font-size:11px;color:var(--text-muted,#526077)}
+.ai-lk{display:flex;gap:2px;height:22px;border-radius:6px;overflow:hidden} .ai-lk i{display:flex;align-items:center;justify-content:center;font-style:normal;font-size:11px;font-weight:700;height:100%;min-width:2px}
+.ai-lk.vz{background:repeating-linear-gradient(45deg,#eef1f6 0 6px,#f8fafc 6px 12px);font-size:12px;color:#64748b;align-items:center;padding:0 8px}
+.ai-leg{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:12.5px;color:var(--text-muted,#526077);margin:0 0 10px} .ai-leg span{display:inline-flex;align-items:center;gap:5px}
+.ai-leg i{display:inline-block;width:13px;height:13px;border-radius:3px}
+.ai-top{display:flex;gap:10px;align-items:flex-start;padding:9px 0;border-bottom:1px solid #eef1f6;font-size:14px} .ai-top:last-child{border-bottom:0} .ai-top>div{flex:1;min-width:0}
+.ai-top b{flex:none;min-width:44px;text-align:center;border-radius:8px;padding:5px 0;color:#fff;font-variant-numeric:tabular-nums}
+.ai-cmp{display:grid;grid-template-columns:minmax(180px,1.3fr) minmax(150px,1.6fr) 70px;gap:4px 12px;align-items:center;padding:9px 0;border-bottom:1px solid #eef1f6;font-size:14px}
+.ai-cmp:last-child{border-bottom:0} .ai-cmp .bars{display:grid;gap:4px} .ai-cmp .bars>div{display:grid;grid-template-columns:36px 1fr 30px;gap:6px;align-items:center;font-size:12px;color:var(--text-muted,#526077)}
+.ai-delta{font-weight:700;text-align:right;white-space:nowrap} .ai-delta.up{color:#15803d} .ai-delta.dn{color:#b42318} .ai-delta.eq{color:#64748b}
+.ai-hb{display:grid;grid-template-columns:minmax(170px,1.3fr) minmax(120px,2fr) 92px;gap:4px 12px;align-items:center;padding:6px 0;font-size:14px}
+.ai-hb .tr{height:14px;border-radius:7px;background:#eef1f6} .ai-hb .tr i{display:block;height:100%;border-radius:7px;background:#2549c9;min-width:3px}
+.ai-hb .num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap} .ai-hb.nenhuma{color:var(--text-muted,#526077)} .ai-hb.nenhuma .tr i{background:#94a3b8}
+.ai-cont{display:inline-block;background:#eef2fb;color:#1e3a8a;border-radius:99px;font-size:12.5px;font-weight:700;padding:2px 10px;margin-left:6px;vertical-align:middle}
+details.ai-c summary{cursor:pointer;font-weight:700;font-size:16px} .ai-so-imp{display:none;color:#475569;font-size:13px;margin:-6px 0 14px}
+@media screen and (max-width:760px){
+  .ai-ex-t{display:none}
+  .ai-lin,.ai-eixo{grid-template-columns:1fr 40px 96px} .ai-lin>:first-child{grid-column:1/-1;font-weight:600} .ai-lin .ai-gr{grid-column:1/-1}
+  .ai-eixo>:first-child{display:none} .ai-eixo>div:nth-child(2){grid-column:1}
+  .ai-fr,.ai-cmp{grid-template-columns:1fr 62px} .ai-fr>:first-child,.ai-cmp>:first-child{grid-column:1/-1}
+  .ai-hb{grid-template-columns:1fr 88px} .ai-hb>:first-child{grid-column:1/-1}
+}
+@media print{
+  @page{size:A4;margin:12mm}
+  body{-webkit-print-color-adjust:exact;print-color-adjust:exact}
+  .sidebar,.mobile-topbar,.mobile-backdrop,.no-print{display:none!important}
+  .main{margin:0!important;padding:0!important;max-width:none!important}
+  .ai-so-imp{display:block!important} .ai-c,.ai-k{break-inside:avoid;box-shadow:none} .ai-c.longo{break-inside:auto} .ai-fr,.ai-lin,.ai-top,.ai-cmp{break-inside:avoid}
+}
 </style>"""
 
 
@@ -477,10 +548,163 @@ def _qr(url: str) -> str:
         return ""
 
 
+# ---- Peças da análise visual (22/12/2026) ----
+COR_SIT = {"Ponto forte": "#15803d", "Atenção": "#d97706", "Prioridade": "#dc2626"}
+# Escala de concordância: vermelho (discordo) — cinza (meio) — azul (concordo). Cor do texto dentro de cada faixa.
+LIKERT = [("#b42318", "#ffffff"), ("#f4a8a0", "#3b0a06"), ("#e2e6ec", "#334155"), ("#9db8f2", "#0b1f5c"), ("#2549c9", "#ffffff")]
+LIKERT_NOMES = ["1 · Discordo totalmente", "2", "3", "4", "5 · Concordo totalmente"]
+
+
+def _regua(m, cls: str = "") -> str:
+    """Barra de 1 a 5, na cor da situação. As linhas finas marcam 3 (Atenção) e 4 (Ponto forte)."""
+    if m is None:
+        return f'<div class="ai-rg {cls} vz" title="Menos de {MINIMO} respostas"></div>'
+    s = _situacao(m)
+    return f'<div class="ai-rg {cls}" title="{s}: média {_num(m)} de 5"><i style="width:{(m - 1) / 4 * 100:.1f}%;background:{COR_SIT[s]}"></i></div>'
+
+
+def _eixo() -> str:
+    marcas = [(1, "1"), (2, "2"), (3, '3<span class="ai-ex-t"><br>Atenção</span>'), (4, '4<span class="ai-ex-t"><br>Ponto forte</span>'), (5, "5")]
+    em = "".join(f'<em style="left:{(v - 1) * 25}%">{t}</em>' for v, t in marcas)
+    return f'<div class="ai-eixo" aria-hidden="true"><div></div><div>{em}</div><div></div><div></div></div>'
+
+
+def _likert(c) -> str:
+    if not c:
+        return f'<div class="ai-lk vz">menos de {MINIMO} respostas</div>'
+    tot = sum(c)
+    partes = ""
+    for i, q in enumerate(c):
+        if not q:
+            continue
+        p = 100 * q / tot
+        fundo, tinta = LIKERT[i]
+        rot = f"{round(p)}%" if p >= 9 else ""
+        partes += f'<i style="width:{p:.2f}%;background:{fundo};color:{tinta}" title="Nota {i + 1}: {q} pessoa(s), {round(p)}%">{rot}</i>'
+    return f'<div class="ai-lk" role="img" aria-label="Notas 1 a 5: {", ".join(map(str, c))} pessoas">{partes}</div>'
+
+
+def _pct_concorda(c):
+    return round(100 * (c[3] + c[4]) / sum(c)) if c else None
+
+
 def _html_resultados(r: dict) -> str:
     if r["total"] < MINIMO:
         return f'<div class="ai-c"><h2>Resultados</h2><p>Os resultados aparecem a partir de {MINIMO} respostas.</p></div>'
     e = html.escape
+    pf = r["por_funcao"]
+    n_sit = {s: sum(_situacao(i["media"]) == s for i in r["indicadores"]) for s in COR_SIT}
+    n_ind = sum(n_sit.values()) or 1
+    pilha_ind = "".join(f'<i style="width:{100 * n / n_ind:.1f}%;background:{COR_SIT[s]}" title="{s}: {n}"></i>' for s, n in n_sit.items() if n)
+    nomes_func = {"prof": "Professores", "func": "Funcionários", "gest": "Direção, supervisão e orientação"}
+    curto_func = {"prof": "Prof.", "func": "Func.", "gest": "Gestão"}
+
+    # 1) Resumo em números
+    resumo = f"""
+    <div class="ai-kpis" id="ai-resumo">
+      <div class="ai-k"><small>Respostas</small><b>{r["total"]}</b>
+        <span>{" · ".join(f"{nomes_func[k]}: {pf[k]}" for k in FUNCOES)}</span></div>
+      <div class="ai-k"><small>Média geral (de 1 a 5)</small><b style="color:{COR_SIT[_situacao(r["geral"])] if r["geral"] is not None else "inherit"}">{_num(r["geral"])}</b>
+        {_selo(r["geral"])}</div>
+      <div class="ai-k"><small>Notas 4 ou 5 (concordam)</small><b>{r["concorda"] if r["concorda"] is not None else "–"}%</b>
+        <span>de todas as notas dadas nas 54 frases</span></div>
+      <div class="ai-k"><small>Indicadores da Secretaria ({sum(n_sit.values())})</small>
+        <div class="ai-pilha" role="img" aria-label="{n_sit["Ponto forte"]} pontos fortes, {n_sit["Atenção"]} em atenção, {n_sit["Prioridade"]} prioridades">{pilha_ind}</div>
+        <span>🟢 {n_sit["Ponto forte"]} ponto(s) forte(s) · 🟡 {n_sit["Atenção"]} atenção · 🔴 {n_sit["Prioridade"]} prioridade(s)</span></div>
+    </div>"""
+
+    # 2) Panorama por dimensão (geral + por função)
+    lin_dim = ""
+    for d in r["dims"]:
+        grupos = " · ".join(f"{curto_func[k]} {_num(d[k])}" for k in FUNCOES)
+        lin_dim += (f'<div class="ai-lin"><div>{e(d["dim"])}</div>{_regua(d["media"])}<div class="num">{_num(d["media"])}</div><div>{_selo(d["media"])}</div>'
+                    f'<div class="ai-gr">{grupos}</div></div>')
+    dimensoes = f"""
+    <div class="ai-c" id="ai-dim"><h2>Panorama por dimensão</h2>
+      <p class="ai-sub">Média de todas as frases de cada dimensão. Abaixo de cada barra, a média de cada grupo
+      (o traço – aparece quando o grupo tem menos de {MINIMO} pessoas).</p>
+      {lin_dim}{_eixo()}</div>"""
+
+    # 3) Indicadores da Secretaria, agrupados por dimensão
+    lin_ind, dim_atual = "", None
+    for i in r["indicadores"]:
+        if i["dim"] != dim_atual:
+            dim_atual = i["dim"]
+            lin_ind += f'<div class="ai-dim">{e(dim_atual)}</div>'
+        lin_ind += (f'<div class="ai-lin"><div>{e(i["ind"])} <span style="color:var(--text-muted,#64748b);font-size:12px;">(frases {", ".join(map(str, i["nums"]))})</span></div>'
+                    f'{_regua(i["media"])}<div class="num">{_num(i["media"])}</div><div>{_selo(i["media"])}</div></div>')
+    indicadores = f"""
+    <div class="ai-c longo" id="ai-ind"><h2>Os {len(r["indicadores"])} indicadores da Secretaria</h2>
+      <p class="ai-sub">🟢 Ponto forte: 4 ou mais · 🟡 Atenção: de 3 a 3,9 · 🔴 Prioridade: abaixo de 3.</p>
+      {lin_ind}{_eixo()}</div>"""
+
+    # 4) Destaques: as 5 frases mais altas e as 5 mais baixas
+    com_media = [x for x in r["linhas"] if x["media"] is not None]
+
+    def top(lista):
+        return "".join(f'<div class="ai-top"><b style="background:{COR_SIT[_situacao(x["media"])]}">{_num(x["media"])}</b>'
+                       f'<div><div>{x["n"]}. {e(x["texto"])}</div><div style="margin-top:6px">{_likert(r["dist"].get(x["n"]))}</div></div></div>'
+                       for x in lista)
+    melhores = sorted(com_media, key=lambda x: (-x["media"], x["n"]))[:5]
+    piores = sorted(com_media, key=lambda x: (x["media"], x["n"]))[:5]
+    destaques = f"""
+    <div class="ai-2col" id="ai-dest">
+      <div class="ai-c"><h2>✅ As 5 frases mais bem avaliadas</h2><p class="ai-sub">O que a equipe reconhece como forte.</p>{top(melhores)}</div>
+      <div class="ai-c"><h2>⚠️ As 5 frases com as notas mais baixas</h2><p class="ai-sub">Ponto de partida para o plano de 2027.</p>{top(piores)}</div>
+    </div>"""
+
+    # 5) Comparação com 2025
+    cmp_html = ""
+    for x in [x for x in r["linhas"] if x["n2025"] is not None]:
+        a, b = x["n2025"], x["media"]
+        if x["dif"] is None:
+            delta = '<div class="ai-delta eq">–</div>'
+        else:
+            cls, seta = ("up", "▲") if x["dif"] > 0 else ("dn", "▼") if x["dif"] < 0 else ("eq", "=")
+            delta = f'<div class="ai-delta {cls}">{seta} {_num(abs(x["dif"])) if x["dif"] else ""}</div>'
+        barra_2025 = f'<div class="ai-rg fina"><i style="width:{(a - 1) / 4 * 100:.1f}%;background:#94a3b8"></i></div>'
+        cmp_html += (f'<div class="ai-cmp"><div>{x["n"]}. {e(x["texto"])}</div><div class="bars">'
+                     f'<div><span>2025</span>{barra_2025}<span>{_num(float(a))}</span></div>'
+                     f'<div><span>{ANO}</span>{_regua(b, "fina")}<span>{_num(b)}</span></div></div>{delta}</div>')
+    comparacao = f"""
+    <div class="ai-c" id="ai-2025"><h2>O que mudou desde 2025</h2>
+      <p class="ai-sub">Frases que também estavam na avaliação de 2025. Barra cinza: 2025. Barra colorida: {ANO}.</p>{cmp_html}</div>""" if cmp_html else ""
+
+    # 6) Frase a frase: como a equipe distribuiu as notas
+    leg = "".join(f'<span><i style="background:{LIKERT[i][0]}"></i>{t}</span>' for i, t in enumerate(LIKERT_NOMES))
+    fr_html = ""
+    for _, titulo, _, frases in SECOES:
+        fr_html += f'<div class="ai-dim" style="margin-top:16px">{e(titulo)}</div>'
+        for f in frases:
+            c = r["dist"].get(f[0])
+            pc = _pct_concorda(c)
+            fr_html += (f'<div class="ai-fr"><div>{f[0]}. {e(f[2])}</div>{_likert(c)}'
+                        f'<div class="num">{"–" if pc is None else str(pc) + "%"}<small>{"" if c is None else str(sum(c)) + " resp."}</small></div></div>')
+    frases = f"""
+    <div class="ai-c longo" id="ai-frases"><h2>Frase a frase: como a equipe deu as notas</h2>
+      <p class="ai-sub">Cada barra mostra quantas pessoas deram cada nota. À direita, quantos deram 4 ou 5 (concordam)
+      e quantas pessoas responderam à frase (quem deixou em branco não entra).</p>
+      <div class="ai-leg">{leg}</div>{fr_html}</div>"""
+
+    # 7) Ações de 2026 e melhorias previstas em 2025
+    def barras(dados):
+        ult = len(dados) - 1
+        ordem = sorted(range(ult), key=lambda i: -dados[i][1]) + [ult]
+        return "".join(f'<div class="ai-hb{" nenhuma" if i == ult else ""}"><div>{e(dados[i][0])}</div>'
+                       f'<div class="tr"><i style="width:{dados[i][2]}%"></i></div><div class="num"><b>{dados[i][1]}</b> ({dados[i][2]}%)</div></div>'
+                       for i in ordem)
+    acoes = f"""
+    <div class="ai-2col" id="ai-acoes">
+      <div class="ai-c"><h2>Participação nas ações de 2026</h2><p class="ai-sub">Pessoas que marcaram cada ação (% de todas as respostas).</p>{barras(r["acoes"])}</div>
+      <div class="ai-c"><h2>Melhorias de 2025 que a equipe viu acontecer</h2><p class="ai-sub">Pessoas que viram cada melhoria prevista no plano de 2025.</p>{barras(r["plano"])}</div>
+    </div>"""
+
+    # 8) Respostas escritas
+    ab = "".join(f'<div class="ai-c longo"><h2>{e(t)}<span class="ai-cont">{len(r["abertas"][i])}</span></h2>'
+                 + ("".join(f'<p class="ai-q">{e(x)}</p>' for x in r["abertas"][i]) or "<p>Nenhuma resposta.</p>") + "</div>"
+                 for i, t in enumerate(ABERTAS))
+
+    # 9) Tabelas com todos os números (as mesmas de antes), recolhidas
     ind = "".join(f'<tr><td>{e(i["dim"])}</td><td>{e(i["ind"])}</td><td class="num">{_num(i["media"])}</td><td>{_selo(i["media"])}</td>'
                   f'<td>{", ".join(map(str, i["nums"]))}</td></tr>' for i in r["indicadores"])
     lin = ""
@@ -488,21 +712,21 @@ def _html_resultados(r: dict) -> str:
         dif = "" if x["dif"] is None else f'{x["dif"]:+.1f}'.replace(".", ",")
         lin += (f'<tr><td class="num">{x["n"]}</td><td>{e(x["texto"])}</td><td class="num">{_num(x["media"])}</td><td class="num">{_num(x["prof"])}</td>'
                 f'<td class="num">{_num(x["func"])}</td><td class="num">{"" if x["n2025"] is None else x["n2025"]}</td><td class="num">{dif}</td></tr>')
-
-    def contagem(titulo, dados):
-        return (f'<div class="ai-c"><h2>{e(titulo)}</h2><table class="ai-t">'
-                + "".join(f'<tr><td>{e(o)}</td><td class="num">{n} ({p}%)</td></tr>' for o, n, p in dados) + "</table></div>")
-
-    ab = "".join(f'<div class="ai-c"><h2>{e(t)}</h2>' + ("".join(f'<p class="ai-q">{e(x)}</p>' for x in r["abertas"][i]) or "<p>Nenhuma resposta.</p>") + "</div>"
-                 for i, t in enumerate(ABERTAS))
-    return f"""
-    <div class="ai-c"><h2>Por indicador da Secretaria</h2>
-      <p>Ponto forte: 4 ou mais. Atenção: de 3 a 3,9. Prioridade: abaixo de 3.</p>
-      <table class="ai-t"><thead><tr><th>Dimensão</th><th>Indicador</th><th class="num">Média</th><th>Situação</th><th>Frases</th></tr></thead><tbody>{ind}</tbody></table></div>
-    <div class="ai-c"><h2>Por frase</h2><p>O traço (–) indica menos de {MINIMO} respostas.</p>
+    tabelas = f"""
+    <details class="ai-c no-print" id="ai-tabelas"><summary>📋 Tabelas com todos os números</summary>
+      <h2 style="margin-top:14px">Por indicador da Secretaria</h2>
+      <table class="ai-t"><thead><tr><th>Dimensão</th><th>Indicador</th><th class="num">Média</th><th>Situação</th><th>Frases</th></tr></thead><tbody>{ind}</tbody></table>
+      <h2 style="margin-top:18px">Por frase</h2><p>O traço (–) indica menos de {MINIMO} respostas.</p>
       <table class="ai-t"><thead><tr><th class="num">Nº</th><th>Frase</th><th class="num">Média geral</th><th class="num">Professores</th><th class="num">Funcionários</th>
-      <th class="num">2025</th><th class="num">Mudança</th></tr></thead><tbody>{lin}</tbody></table></div>
-    {contagem("Participação nas ações de 2026", r["acoes"])}{contagem("Melhorias previstas em 2025 que a equipe viu acontecer", r["plano"])}{ab}"""
+      <th class="num">2025</th><th class="num">Mudança</th></tr></thead><tbody>{lin}</tbody></table></details>"""
+
+    nav = "".join(f'<a href="#{a}">{t}</a>' for a, t in (
+        ("ai-resumo", "Resumo"), ("ai-dim", "Dimensões"), ("ai-ind", "Indicadores"), ("ai-dest", "Destaques"),
+        ("ai-2025", "Comparação com 2025"), ("ai-frases", "Frase a frase"), ("ai-acoes", "Ações e melhorias"),
+        ("ai-escritas", "Respostas escritas"), ("ai-tabelas", "Tabelas")) if a != "ai-2025" or comparacao)
+    return (f'<nav class="ai-nav no-print" aria-label="Partes da análise">{nav}</nav>'
+            + resumo + dimensoes + indicadores + destaques + comparacao + frases + acoes
+            + f'<div id="ai-escritas">{ab}</div>' + tabelas)
 
 
 @router.get("/avaliacao-institucional", response_class=HTMLResponse)
@@ -531,14 +755,22 @@ def ai_painel(request: Request, msg: str = ""):
     else:
         acao = f"""<p>Situação: <strong>fechada</strong>. Respostas recebidas: <strong>{total}</strong>.</p>
         <form method="post" action="/avaliacao-institucional/abrir"><button class="ai-b">{"Reabrir" if total else "Abrir"} avaliação</button></form>"""
-    corpo = f'{CSS_PAINEL}<h1>Avaliação Institucional {ANO}</h1>{aviso}<div class="ai-c">{acao}</div>'
+    from datetime import datetime
+    so_impressao = (f'<p class="ai-so-imp">E.M. Walmir de Freitas Monteiro · Resultados com {total} respostas · '
+                    f'relatório impresso em {datetime.now().strftime("%d/%m/%Y")}</p>')
+    corpo = f'{CSS_PAINEL}<h1>Avaliação Institucional {ANO}</h1>{so_impressao}{aviso}<div class="ai-c no-print">{acao}</div>'
     if res:
         if total >= MINIMO:
-            corpo += '<p><a class="ai-b" href="/avaliacao-institucional/exportar">Baixar resultados em Excel</a></p>'
-        corpo += _html_resultados(res) + """
-        <div class="ai-c"><h2>Apagar todas as respostas</h2><p>Use para limpar os testes antes da coleta real. Não dá para desfazer.</p>
+            corpo += ('<p class="no-print" style="display:flex;flex-wrap:wrap;gap:8px;">'
+                      '<a class="ai-b" href="/avaliacao-institucional/exportar">📥 Baixar resultados em Excel</a>'
+                      '<button type="button" class="ai-b s" onclick="window.print()">🖨️ Imprimir ou salvar em PDF</button></p>')
+        # "Apagar" fica recolhido e com aviso reforçado, para não ser usado por engano depois da coleta real (22/12/2026).
+        corpo += _html_resultados(res) + f"""
+        <details class="ai-c no-print"><summary style="color:#b42318;">⚠️ Apagar todas as respostas (só para limpar testes)</summary>
+        <p style="margin-top:12px;"><strong>Atenção:</strong> as {total} respostas gravadas serão apagadas para sempre, e não dá para desfazer.
+        Se esta já é a coleta de verdade, <strong>não use este botão</strong>. Se precisar, baixe o Excel antes.</p>
         <form method="post" action="/avaliacao-institucional/apagar"><label for="ai-ap">Digite APAGAR para confirmar</label>
-        <input class="ai-l" id="ai-ap" name="palavra" autocomplete="off"><button class="ai-b v">Apagar respostas</button></form></div>"""
+        <input class="ai-l" id="ai-ap" name="palavra" autocomplete="off"><button class="ai-b v">Apagar respostas</button></form></details>"""
     return HTMLResponse(_ctx["render_page"]("Avaliação Institucional", corpo, active="avaliacao-institucional"))
 
 
