@@ -16341,6 +16341,53 @@ def _produtividade_stats_turma(conn, trimestre, ano, turma_id):
     }
 
 
+# Educação Digital na Produtividade (23/12/2026): é conceito, não nota. PS = proficiência adequada,
+# PA = proficiência parcial, PI = proficiência insuficiente. O "equivalente" a "acima de 5,0" é o PS.
+# Mesmas regras das outras disciplinas: AEE, transferidos/cancelados e remanejados não entram.
+PRODUTIVIDADE_ED_CONCEITOS = [("PS", "Adequada", "#15803d"), ("PA", "Parcial", "#d97706"), ("PI", "Insuficiente", "#b91c1c")]
+
+
+def _produtividade_ed_turma(conn, trimestre, ano, turma_id):
+    alunos = conn.execute("""
+        SELECT id FROM alunos
+        WHERE turma_id = ? AND COALESCE(status, 'ativo') = 'ativo' AND COALESCE(remanejado, 0) = 0
+          AND COALESCE(educacao_especial, 0) = 0
+    """, (turma_id,)).fetchall()
+    ids = [a["id"] for a in alunos]
+    cont = {k: 0 for k, _, _ in PRODUTIVIDADE_ED_CONCEITOS}
+    if ids:
+        ph = ",".join("?" * len(ids))
+        rows = conn.execute(f"""
+            SELECT bm.aluno_id, d.nome AS disc, bm.nota_texto FROM boletim_medias bm
+            JOIN disciplinas d ON d.id = bm.disciplina_id
+            WHERE bm.trimestre = ? AND bm.ano = ? AND bm.aluno_id IN ({ph})
+        """, [trimestre, ano] + ids).fetchall()
+        conceito = {}
+        for r in rows:
+            if _boletim_normalizar_disciplina(r["disc"]) != "Educação Digital":
+                continue
+            v = str(r["nota_texto"] or "").strip().upper()
+            if v in cont:
+                conceito[r["aluno_id"]] = v
+        for v in conceito.values():
+            cont[v] += 1
+    com = sum(cont.values())
+    return {"cont": cont, "com_conceito": com, "sem_conceito": len(ids) - com,
+            "pct": {k: (round(n / com * 100) if com else 0) for k, n in cont.items()}}
+
+
+def _produtividade_ed_barra(ed, altura=10):
+    """Barra empilhada PS / PA / PI (verde, laranja, vermelho), com o rótulo de cada parte no título."""
+    if not ed["com_conceito"]:
+        return ""
+    partes = "".join(
+        f'<div title="{k} ({rot}): {ed["cont"][k]} aluno(s), {ed["pct"][k]}%" style="width:{ed["cont"][k] / ed["com_conceito"] * 100:.1f}%;'
+        f'background:{cor};height:100%;"></div>'
+        for k, rot, cor in PRODUTIVIDADE_ED_CONCEITOS if ed["cont"][k])
+    return (f'<div style="display:flex;gap:2px;height:{altura}px;border-radius:4px;overflow:hidden;background:var(--border);'
+            f'-webkit-print-color-adjust:exact;print-color-adjust:exact;">{partes}</div>')
+
+
 def _produtividade_cores(pct):
     """(cor do texto, fundo, borda) — mesmos limiares do original: ≥70 verde, ≥50 amarelo, senão vermelho."""
     if pct >= 70:
@@ -16395,6 +16442,7 @@ def boletim_produtividade(request: Request, trimestre: Optional[int] = None, ano
             conn.close()
             return RedirectResponse(f"/boletim/produtividade?trimestre={trimestre}&ano={ano}", status_code=303)
         st = _produtividade_stats_turma(conn, trimestre, ano, turma_id)
+        ed = _produtividade_ed_turma(conn, trimestre, ano, turma_id)
         conn.close()
         if st["total"] == 0:
             corpo = '<div class="empty">Sem alunos nesta turma.</div>'
@@ -16431,6 +16479,31 @@ def boletim_produtividade(request: Request, trimestre: Optional[int] = None, ano
                     f'<span style="font-size:10px;color:var(--text-muted);background:var(--card);padding:2px 8px;border-radius:6px;">x̄ {media_str}</span>'
                     f'</div></div>'
                 )
+            # Educação Digital (conceito) — 23/12/2026
+            if ed["com_conceito"]:
+                c, bg, bd = _produtividade_cores(ed["pct"]["PS"])
+                linhas_ed = "".join(
+                    f'<div style="display:flex;justify-content:space-between;font-size:11px;margin-top:3px;">'
+                    f'<span><span style="display:inline-block;width:9px;height:9px;border-radius:2px;background:{cor};margin-right:5px;'
+                    f'-webkit-print-color-adjust:exact;print-color-adjust:exact;"></span><b>{k}</b> {rot}</span>'
+                    f'<span style="font-weight:700;">{ed["cont"][k]} <span style="font-weight:400;color:var(--text-muted);">({ed["pct"][k]}%)</span></span></div>'
+                    for k, rot, cor in PRODUTIVIDADE_ED_CONCEITOS)
+                sem_txt = (f'<div style="font-size:10px;color:var(--text-muted);margin-top:4px;">{ed["sem_conceito"]} aluno(s) sem conceito lançado</div>'
+                           if ed["sem_conceito"] else "")
+                badges += (
+                    f'<div style="background:{bg};border:1px solid {bd};border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:4px;-webkit-print-color-adjust:exact;print-color-adjust:exact;">'
+                    f'<div style="font-size:11px;font-weight:700;color:{c};text-transform:uppercase;letter-spacing:.05em;">Educação Digital</div>'
+                    f'<div style="display:flex;align-items:baseline;gap:6px;margin-top:4px;">'
+                    f'<span style="font-size:32px;font-weight:800;color:{c};line-height:1;">{ed["cont"]["PS"]}</span>'
+                    f'<span style="font-size:13px;color:var(--text-muted);">/ {ed["com_conceito"]}</span></div>'
+                    f'<div style="font-size:11px;color:var(--text-muted);">alunos com PS (adequada)</div>'
+                    f'<div style="margin-top:8px;">{_produtividade_ed_barra(ed, 8)}</div>'
+                    f'{linhas_ed}{sem_txt}</div>'
+                )
+            else:
+                badges += ('<div style="background:var(--bg-subtle);border:1px dashed var(--border);border-radius:12px;padding:16px;font-size:12px;color:var(--text-muted);">'
+                           '<div style="font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;margin-bottom:6px;">Educação Digital</div>'
+                           'Nenhum conceito (PS/PA/PI) lançado neste trimestre.</div>')
             aviso_desc = ""
             if st["descritivos"] > 0:
                 aviso_desc = (
@@ -16439,6 +16512,9 @@ def boletim_produtividade(request: Request, trimestre: Optional[int] = None, ano
                     f'<span style="font-size:16px;">📋</span><span><strong>{st["descritivos"]} aluno(s) com adaptação curricular (AEE)</strong> '
                     f'não são computados nas contagens acima por serem avaliados por relatório descritivo.</span></div>'
                 )
+            aviso_desc += ('<p style="font-size:11px;color:var(--text-muted);margin-top:10px;">Educação Digital é avaliada por conceito: '
+                           '<b>PS</b> = proficiência adequada, <b>PA</b> = parcial, <b>PI</b> = insuficiente. O número grande e a cor contam o <b>PS</b>. '
+                           'Ela não entra em “Acima de 5,0 em todas as disciplinas”, que considera só as 8 disciplinas com nota.</p>')
             corpo = (
                 f'<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-bottom:20px;">{cards_html}</div>'
                 f'<div style="font-size:10px;font-weight:700;color:var(--text-muted);text-transform:uppercase;letter-spacing:.08em;margin-bottom:12px;display:flex;align-items:center;gap:8px;">'
@@ -16450,7 +16526,9 @@ def boletim_produtividade(request: Request, trimestre: Optional[int] = None, ano
     else:
         # Visão geral: uma linha por turma, com o % de alunos acima de 5,0 em cada disciplina
         cab = "".join(f'<th style="padding:8px 6px;text-align:center;font-size:11px;">{d}</th>' for d in BOLETIM_DISC_NUMERICAS)
+        cab += '<th style="padding:8px 6px;text-align:center;font-size:11px;min-width:96px;">Educação Digital<div style="font-weight:400;font-size:10px;">% com PS</div></th>'
         linhas = ""
+        tot_ed = {k: 0 for k, _, _ in PRODUTIVIDADE_ED_CONCEITOS}
         for t in turmas:
             st = _produtividade_stats_turma(conn, trimestre, ano, t["id"])
             if st["total"] == 0:
@@ -16464,6 +16542,17 @@ def boletim_produtividade(request: Request, trimestre: Optional[int] = None, ano
                     c, bg, bd = _produtividade_cores(d["pct"])
                     cels += (f'<td style="padding:8px 6px;text-align:center;background:{bg};color:{c};font-weight:700;-webkit-print-color-adjust:exact;print-color-adjust:exact;">'
                              f'{d["pct"]}%<div style="font-size:10px;font-weight:400;color:var(--text-muted);">{d["acima"]}/{d["com_nota"]}</div></td>')
+            ed = _produtividade_ed_turma(conn, trimestre, ano, t["id"])
+            for k in tot_ed:
+                tot_ed[k] += ed["cont"][k]
+            if not ed["com_conceito"]:
+                cels += '<td style="padding:8px 6px;text-align:center;color:var(--text-muted);">—</td>'
+            else:
+                c, bg, bd = _produtividade_cores(ed["pct"]["PS"])
+                cels += (f'<td style="padding:8px 6px;text-align:center;background:{bg};color:{c};font-weight:700;-webkit-print-color-adjust:exact;print-color-adjust:exact;">'
+                         f'{ed["pct"]["PS"]}%<div style="font-size:10px;font-weight:400;color:var(--text-muted);white-space:nowrap;">'
+                         f'PS {ed["cont"]["PS"]} · PA {ed["cont"]["PA"]} · PI {ed["cont"]["PI"]}</div>'
+                         f'<div style="margin-top:3px;">{_produtividade_ed_barra(ed, 5)}</div></td>')
             c_t = _produtividade_cores(st["pct_todas"])[0]
             aee_txt = " · " + str(st["descritivos"]) + " AEE" if st["descritivos"] else ""
             linhas += (
@@ -16486,7 +16575,19 @@ def boletim_produtividade(request: Request, trimestre: Optional[int] = None, ano
                 f'<tbody>{linhas}</tbody></table></div>'
                 f'<p style="font-size:11px;color:var(--text-muted);margin-top:10px;">Clique no nome da turma para ver o detalhe por disciplina (com a média x̄). '
                 f'Percentual = alunos com nota acima de 5,0 ÷ alunos com nota na disciplina. Alunos AEE, transferidos e remanejados não entram.</p>'
+                f'<p style="font-size:11px;color:var(--text-muted);margin-top:4px;"><b>Educação Digital</b> é avaliada por conceito: '
+                f'<b>PS</b> = proficiência adequada, <b>PA</b> = parcial, <b>PI</b> = insuficiente. O percentual da coluna é de alunos com <b>PS</b> '
+                f'÷ alunos com conceito lançado. Ela não entra em “Acima de 5,0 em todas”, que considera só as 8 disciplinas com nota.</p>'
             )
+            tot_com = sum(tot_ed.values())
+            if tot_com:
+                resumo_ed = " · ".join(f'<b>{k}</b> {rot.lower()}: {tot_ed[k]} ({round(tot_ed[k] / tot_com * 100)}%)'
+                                       for k, rot, _ in PRODUTIVIDADE_ED_CONCEITOS)
+                barra_tot = _produtividade_ed_barra({"cont": tot_ed, "com_conceito": tot_com,
+                                                     "pct": {k: round(n / tot_com * 100) for k, n in tot_ed.items()}}, 12)
+                corpo = (f'<div style="border:1px solid var(--border);border-radius:10px;padding:12px 14px;margin-bottom:14px;">'
+                         f'<div style="font-size:12px;font-weight:700;margin-bottom:6px;">💻 Educação Digital — escola toda ({tot_com} alunos com conceito)</div>'
+                         f'{barra_tot}<div style="font-size:12px;margin-top:6px;">{resumo_ed}</div></div>') + corpo
         titulo_card = "Todas as turmas"
 
     content = f"""
